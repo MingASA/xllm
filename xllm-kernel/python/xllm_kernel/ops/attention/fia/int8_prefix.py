@@ -1,92 +1,61 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""Use paged CANN IFA to extend native-precision suffix attention with ordinary GQA history."""
+"""Combine CANN suffix and paged-prefix attention in packed token order."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
-import triton
-import triton.language as tl
 
 if TYPE_CHECKING:
     from xllm_kernel.ops.attention.fia import FusedAttention
 
 
 class PrefixRows(NamedTuple):
-    gather: torch.Tensor
-    scatter: torch.Tensor
+    query: torch.Tensor | None
+    unpad: torch.Tensor | None
+    active: torch.Tensor | None
     pages: torch.Tensor
     lengths: list[int]
     group: int
 
 
 def prepare_prefix_rows(ends: list[int], lengths: list[int], ratio: int, pages: torch.Tensor) -> PrefixRows | None:
-    # IFA permits up to 64 query heads per KV head. Queries for the same
-    # sequence attend an identical, fully visible history, so they can share a row.
+    # Queries from one sequence share the entire past. IFA supports 64 query heads per KV head.
     group = max(1, 64 // ratio)
-    starts, counts, sequences, prefix_lengths = [], [], [], []
-    start = 0
-    for seq, (end, length) in enumerate(zip(ends, lengths, strict=True)):
-        n = end - start
-        history = length - n
+    spans, sequences, histories = [], [], []
+    start = active_count = 0
+    for i, (end, length) in enumerate(zip(ends, lengths, strict=True)):
+        count = end - start
+        history = length - count
         if history < 0:
             raise ValueError("KV length must include every current query token")
-        if history:
-            for offset in range(start, end, group):
-                size = min(group, end - offset)
-                starts.append(offset)
-                counts.append(size)
-                sequences.append(seq)
-                prefix_lengths.append(history)
+        if count and history:
+            groups = (count + group - 1) // group
+            spans.append((start, count, groups * group))
+            sequences.extend([i] * groups)
+            histories.extend([history] * groups)
+            active_count += count
         start = end
-    if not sequences:
+    if not spans:
         return None
-    # Upload only one short row per group, and gather its block table once for all layers.
-    plan = torch.tensor([starts, counts, sequences], dtype=torch.int32, device=pages.device)
-    lane = torch.arange(group, dtype=torch.int32, device=pages.device)
-    rows = plan[0, :, None] + lane
-    valid = lane < plan[1, :, None]
-    gather = torch.where(valid, rows, plan[0, :, None]).flatten()
-    scatter = torch.where(valid, rows, -1).flatten()
-    return PrefixRows(gather, scatter, pages.index_select(0, plan[2]), prefix_lengths, group)
 
+    def indices(items: list[int]) -> torch.Tensor:
+        return torch.tensor(items, dtype=torch.long, device=pages.device)
 
-@triton.jit
-def _merge_prefix(
-    OUT,
-    LSE,
-    PREFIX,
-    PREFIX_LSE,
-    ROWS,
-    NROWS,
-    H: tl.constexpr,
-    HK: tl.constexpr,
-    DIM: tl.constexpr,
-    G: tl.constexpr,
-    D: tl.constexpr,
-    M: tl.constexpr,
-    WIDE: tl.constexpr,
-):
-    row = tl.program_id(0) * M + tl.arange(0, M)
-    pos = row // H
-    head = row % H
-    token = tl.load(ROWS + pos, row < NROWS, -1)
-    live = token >= 0
-    # CANN returns prefix heads in (KV head, query lane, GQA head) order.
-    if WIDE:
-        token, pos = token.to(tl.int64), pos.to(tl.int64)
-    a = token * H + head
-    b = ((pos // G * HK + head // (H // HK)) * G + pos % G) * (H // HK) + head % (H // HK)
-    d = tl.arange(0, D)
-    mask = live[:, None] & (d[None, :] < DIM)
-    suffix = tl.load(OUT + a[:, None] * DIM + d[None, :], mask, 0).to(tl.float32)
-    prior = tl.load(PREFIX + b[:, None] * DIM + d[None, :], mask, 0).to(tl.float32)
-    l0 = tl.load(LSE + a, live, 0)
-    l1 = tl.load(PREFIX_LSE + b, live, 0)
-    # exp(l1) / (exp(l0) + exp(l1)) is the prefix share of the joint softmax.
-    weight = tl.sigmoid(l1 - l0)
-    tl.store(OUT + a[:, None] * DIM + d[None, :], suffix + (prior - suffix) * weight[:, None], mask)
+    active = None
+    if active_count != ends[-1]:
+        active = indices([row for start, count, _ in spans for row in range(start, start + count)])
+    query = active
+    unpad = None
+    if active_count != len(sequences) * group:
+        packed, valid = [], []
+        for start, count, padded in spans:
+            valid.extend(range(len(packed), len(packed) + count))
+            packed.extend(range(start, start + count))
+            packed.extend([start] * (padded - count))
+        query, unpad = indices(packed), indices(valid)
+    return PrefixRows(query, unpad, active, pages.index_select(0, indices(sequences)), histories, group)
 
 
 def extend_prefix_attention(
@@ -98,28 +67,31 @@ def extend_prefix_attention(
     plan: PrefixRows,
     out: torch.Tensor,
     lse: torch.Tensor,
-) -> None:
+) -> torch.Tensor:
     _, h, d = q.shape
     kv, group = k.size(1), plan.group
-    grouped = q.index_select(0, plan.gather).view(-1, group, kv, h // kv, d)
-    grouped = grouped.transpose(1, 2).reshape(-1, group * h, 1, d)
+    packed = q if plan.query is None else q.index_select(0, plan.query)
+    grouped = packed.reshape(-1, group, kv, h // kv, d).transpose(1, 2).reshape(-1, group * h, 1, d)
     options = dict(
         options, num_heads=group * h, block_table=plan.pages, actual_seq_lengths_kv=plan.lengths, softmax_lse_flag=True
     )
-    prior, prior_lse = fia(grouped, k, v, **options)
-    rows = plan.scatter.numel() * h
-    _merge_prefix[(triton.cdiv(rows, 16),)](
-        out,
-        lse,
-        prior,
-        prior_lse,
-        plan.scatter,
-        rows,
-        h,
-        kv,
-        d,
-        group,
-        triton.next_power_of_2(d),
-        16,
-        max(q.numel(), prior.numel()) > 2**31 - 1,
-    )
+    prefix, prefix_lse = fia(grouped, k, v, **options)
+
+    def unpack(x: torch.Tensor, width: int) -> torch.Tensor:
+        tokens = x.view(-1, kv, group, h // kv, width).transpose(1, 2).reshape(-1, h, width)
+        return tokens if plan.unpad is None else tokens.index_select(0, plan.unpad)
+
+    prefix, prefix_lse = unpack(prefix, d), unpack(prefix_lse, 1)
+    # Compact rows let CANN perform a contiguous log-sum-exp merge. Only active
+    # tokens are written back when the batch also contains fresh requests.
+    current = out if plan.active is None else out.index_select(0, plan.active)
+    current_lse = lse if plan.active is None else lse.index_select(0, plan.active)
+    if 8 <= d <= 512 and d % 8 == 0:
+        merged, _ = torch.ops.npu.npu_attention_update(
+            [current_lse.reshape(-1), prefix_lse.reshape(-1)], [current.reshape(-1, d), prefix.reshape(-1, d)], 0
+        )
+        merged = merged.view_as(current)
+    else:
+        weight = torch.sigmoid(prefix_lse - current_lse.view_as(prefix_lse))
+        merged = torch.lerp(current.float(), prefix.float(), weight).to(current.dtype)
+    return merged if plan.active is None else out.index_copy_(0, plan.active, merged)

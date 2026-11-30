@@ -147,7 +147,7 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                 softmax_lse_flag=self._prefix_rows is not None,
             )
             if self._prefix_rows is not None:
-                extend_prefix_attention(
+                output = extend_prefix_attention(
                     self._fused_attention,
                     query,
                     key_pages,
