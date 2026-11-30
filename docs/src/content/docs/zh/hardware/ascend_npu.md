@@ -142,10 +142,12 @@ NNODES=2
 
 ```bash
 --model_impl=python --npu_kernel_backend=TORCH --kv_cache_dtype=int8 \
---enable_chunked_prefill=true --enable_prefix_cache=false
+--enable_chunked_prefill=true --enable_prefix_cache=true
 ```
 
 使用 `--enable_graph=false` 运行 Eager，或使用 `--enable_graph=true --python_graph_backend=aclgraph` 捕获 decode。初次对照可沿用 `--block_size=128`，将 `--kv_cache_dtype` 改成 `auto` 即可测量模型原始精度。K 和 V 分别为每个 token 的每个 KV head 保存一个 FP32 尺度。混合模型的卷积和递归状态沿用配置中的精度，并与 GQA 页共享缓存预算。
+
+前缀命中时，K、V 和两份尺度共用已有页表。GDN 混合模型同时恢复匹配的递归状态检查点。将 `--max_tokens_per_chunk_for_prefill` 设为块大小的整数倍，可以控制检查点间距。
 
 使用 ACL Graph 时，将 `--acl_graph_decode_batch_size_limit` 设到能够覆盖每个 rank 预期的解码并发。例如，使用 `--max_seqs_per_batch=64` 且显存充足时，可以设置 `--acl_graph_decode_batch_size_limit=64`。默认上限为 16。相同缓存预算下，INT8 可以同时容纳更多长请求，超过图上限的批次会回退到 Eager。
 
