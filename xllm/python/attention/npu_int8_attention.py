@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from xllm_kernel.ops.attention.fia.int8_prefix import extend_prefix_attention, prepare_prefix_tiles
+from xllm_kernel.ops.attention.fia.int8_prefix import PrefixRows, extend_prefix_attention, prepare_prefix_rows
 from xllm_kernel.ops.kv_cache import write_int8_kv
 from xllm_kernel.ops.kv_cache.int8_npu import copy_quantized_kv
 from xllm_kernel.ops.quantization import dynamic_quant
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
-        self._prefix_tiles: torch.Tensor | None = None
+        self._prefix_rows: PrefixRows | None = None
         self._bulk_indices: tuple[torch.Tensor | None, torch.Tensor] | None = None
         if not 32 <= self.page_size <= 512 or self.page_size % 32:
             raise ValueError("INT8 paged FIA requires a page size divisible by 32 and at most 512")
@@ -48,18 +48,18 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
 
     def prepare(self, metadata: AttentionMetadata, *, graph_mode: bool = False) -> None:
         super().prepare(metadata, graph_mode=graph_mode)
-        self._prefix_tiles = None
+        self._prefix_rows = None
         self._bulk_indices = None
         if not (metadata.is_prefill or metadata.is_chunked_prefill):
             return
-        if self._actual_seq_kv:
-            self._prefix_tiles = prepare_prefix_tiles(
-                self._cumulative_seq_lens(metadata, metadata.slot_mapping.numel()),
+        slots = self._full_slot_mapping(metadata)
+        if self._block_table_i32 is not None:
+            self._prefix_rows = prepare_prefix_rows(
+                self._cumulative_seq_lens(metadata, slots.numel()),
                 self._actual_seq_kv,
                 self.num_heads // self.num_kv_heads,
-                self.device,
+                self._block_table_i32,
             )
-        slots = self._full_slot_mapping(metadata)
         # At 4096 token/head rows CANN's bulk quantization overtakes the scalar scatter.
         if slots.numel() * self.num_kv_heads >= 4096:
             capacity = self.num_kv_blocks * self.page_size
@@ -144,20 +144,18 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                 sparse_mode=SPARSE_MODE_RIGHT_DOWN_CAUSAL,
                 actual_seq_lengths=ends,
                 actual_seq_lengths_kv=ends,
-                softmax_lse_flag=self._prefix_tiles is not None,
+                softmax_lse_flag=self._prefix_rows is not None,
             )
-            if self._prefix_tiles is not None:
+            if self._prefix_rows is not None:
                 extend_prefix_attention(
+                    self._fused_attention,
                     query,
                     key_pages,
                     value_pages,
-                    cache.key_scale,
-                    cache.value_scale,
-                    self._block_table_i32,
-                    self._prefix_tiles,
+                    self._fia_options(cache),
+                    self._prefix_rows,
                     output,
                     lse,
-                    self.scale,
                 )
         else:
             query = query.unsqueeze(2)
