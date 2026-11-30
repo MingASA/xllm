@@ -155,6 +155,8 @@ With chunked prefill, prefix caching and ACL Graph decode enabled, the benefit d
 
 On Qwen3.5-397B-A17B (TP16, 4 GiB per rank), 36 requests with 8192 input and 256 output tokens at concurrency 24 increased from 134.86 to 160.34 output tokens/s. Median time to first token fell from 15.93 to 10.17 s and median time per output token changed from 71.85 to 72.69 ms. With the same server settings, naturally sized GovReport prompts at concurrency 12 went from 35.85 to 28.07 output tokens/s. Both comparisons used BF16 weights, identical requests and the default model-precision cache as the baseline. With both the server batch and decode graph limits raised to 48, 72 requests at client concurrency 64 reached peak generation concurrency of 17 with BF16 and 34 with INT8. Throughput rose from 152.73 to 172.66 output tokens/s, and P95 TPOT increased from 100.25 to 180.82 ms.
 
+The INT8 chunked and prefix-cache paths use CANN's high-performance IFA mode for the cached history. Across six observed Qwen3.6-35B-A3B prefill batches, this reduced the time to attend to history and merge the current chunk by 32–38% relative to the previous INT8 path. Two 910C servers replaying the same 192 multi-turn requests at client concurrency 32 gained 5.9% and 12.5% in output throughput over the previous INT8 path. On both servers, the two INT8 versions reached the same peak of 32 active generations. INT8 throughput on this workload remained 12.5–21.1% below the native BF16 cache.
+
 ## Verify the service
 
 In another shell, wait for model loading to finish and query the rank-0 service (port `8010` in this example):
