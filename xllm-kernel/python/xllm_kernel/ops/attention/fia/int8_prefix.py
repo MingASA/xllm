@@ -72,8 +72,14 @@ def extend_prefix_attention(
     kv, group = k.size(1), plan.group
     packed = q if plan.query is None else q.index_select(0, plan.query)
     grouped = packed.reshape(-1, group, kv, h // kv, d).transpose(1, 2).reshape(-1, group * h, 1, d)
+    # Use CANN's high-performance IFA mode on the nonempty, unmasked history.
     options = dict(
-        options, num_heads=group * h, block_table=plan.pages, actual_seq_lengths_kv=plan.lengths, softmax_lse_flag=True
+        options,
+        num_heads=group * h,
+        block_table=plan.pages,
+        actual_seq_lengths_kv=plan.lengths,
+        softmax_lse_flag=True,
+        inner_precise=1,
     )
     prefix, prefix_lse = fia(grouped, k, v, **options)
 
