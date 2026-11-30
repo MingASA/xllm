@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from xllm_kernel.ops.attention.fia.int8_prefix import extend_prefix_attention, prepare_prefix_tiles
 from xllm_kernel.ops.kv_cache import write_int8_kv
 from xllm_kernel.ops.kv_cache.int8_npu import copy_quantized_kv
 from xllm_kernel.ops.quantization import dynamic_quant
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
+        self._prefix_tiles: torch.Tensor | None = None
         self._bulk_indices: tuple[torch.Tensor | None, torch.Tensor] | None = None
         if not 32 <= self.page_size <= 512 or self.page_size % 32:
             raise ValueError("INT8 paged FIA requires a page size divisible by 32 and at most 512")
@@ -45,14 +47,21 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                 raise ValueError("INT8 GQA requires contiguous FP32 scale pages shaped [block, head, token]")
 
     def prepare(self, metadata: AttentionMetadata, *, graph_mode: bool = False) -> None:
-        # A scheduling policy can request a chunk even when the startup flag is off.
-        if metadata.is_chunked_prefill:
-            raise ValueError("Ascend INT8 paged GQA requires complete initial prompts or single-token decode")
         super().prepare(metadata, graph_mode=graph_mode)
+        self._prefix_tiles = None
         self._bulk_indices = None
+        if not (metadata.is_prefill or metadata.is_chunked_prefill):
+            return
+        if self._actual_seq_kv:
+            self._prefix_tiles = prepare_prefix_tiles(
+                self._cumulative_seq_lens(metadata, metadata.slot_mapping.numel()),
+                self._actual_seq_kv,
+                self.num_heads // self.num_kv_heads,
+                self.device,
+            )
         slots = self._full_slot_mapping(metadata)
         # At 4096 token/head rows CANN's bulk quantization overtakes the scalar scatter.
-        if metadata.is_prefill and slots.numel() * self.num_kv_heads >= 4096:
+        if slots.numel() * self.num_kv_heads >= 4096:
             capacity = self.num_kv_blocks * self.page_size
             live = torch.where((slots >= 0) & (slots < capacity))[0]
             if live.numel() == slots.numel():
@@ -120,10 +129,10 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                 vi, vs = dynamic_quant(value if live is None else value.index_select(0, live))
                 copy_quantized_kv(indices, ki, vi, ks, vs, key_pages, value_pages, cache.key_scale, cache.value_scale)
 
-        if metadata.is_prefill:
-            # The whole prompt is present in model precision before the first decode.
+        if metadata.is_prefill or metadata.is_chunked_prefill:
+            # Current K/V are still in model precision. Only a cached prefix needs antiquantization.
             ends = self._cumulative_seq_lens(metadata, query.shape[0])
-            output, _ = self._fused_attention(
+            output, lse = self._fused_attention(
                 query,
                 key.contiguous(),
                 value.contiguous(),
@@ -135,7 +144,21 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                 sparse_mode=SPARSE_MODE_RIGHT_DOWN_CAUSAL,
                 actual_seq_lengths=ends,
                 actual_seq_lengths_kv=ends,
+                softmax_lse_flag=self._prefix_tiles is not None,
             )
+            if self._prefix_tiles is not None:
+                extend_prefix_attention(
+                    query,
+                    key_pages,
+                    value_pages,
+                    cache.key_scale,
+                    cache.value_scale,
+                    self._block_table_i32,
+                    self._prefix_tiles,
+                    output,
+                    lse,
+                    self.scale,
+                )
         else:
             query = query.unsqueeze(2)
             options = self._fia_options(cache)

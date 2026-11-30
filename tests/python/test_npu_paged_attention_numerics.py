@@ -1589,12 +1589,15 @@ def test_int8_gqa_eager_paged_decode(dimension: int) -> None:
     ]
     scales = [torch.full((num_pages, kv_heads, page), -11.0, device=device) for _ in range(2)]
     backend.bind_kv_caches([LayerCache(*caches, key_scale=scales[0], value_scale=scales[1])])
-    with pytest.raises(ValueError, match="complete initial prompts"):
-        backend.prepare(SimpleNamespace(is_chunked_prefill=True))
     layer = SimpleNamespace(layer_id=0)
 
     def step(
-        counts: list[int], lengths: list[int], prefill: bool, replacement_slots: list[int] | None = None
+        counts: list[int],
+        lengths: list[int],
+        prefill: bool,
+        replacement_slots: list[int] | None = None,
+        *,
+        chunk: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         slots = [
             row[pos // page] * page + pos % page
@@ -1613,7 +1616,7 @@ def test_int8_gqa_eager_paged_decode(dimension: int) -> None:
             kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
             kv_seq_lens_host_values=lengths,
             is_prefill=prefill,
-            is_chunked_prefill=False,
+            is_chunked_prefill=chunk,
             has_kv_shard=False,
             expanded_decode_metadata=None,
         )
@@ -1638,6 +1641,20 @@ def test_int8_gqa_eager_paged_decode(dimension: int) -> None:
         start += length
     for tensor in [*caches, *scales]:
         assert torch.all(tensor[0] == -11).item()
+
+    # A shared paged prefix and a fresh request can coexist in one ragged chunk.
+    counts = [3, 5]
+    history = lengths[0]
+    query, chunk_k, chunk_v, output = step(counts, [history + counts[0], counts[1]], False, chunk=True)
+    for i, (count, hist) in enumerate(zip(counts, [history, 0])):
+        offset = sum(counts[:i])
+        for j in range(count):
+            last = offset + j + 1
+            k = torch.cat([keys[:hist], chunk_k[offset:last]]).repeat_interleave(heads // kv_heads, 1)
+            v = torch.cat([values[:hist], chunk_v[offset:last]]).repeat_interleave(heads // kv_heads, 1)
+            scores = torch.einsum("hd,shd->hs", query[last - 1], k) * dimension**-0.5
+            expected = torch.einsum("hs,shd->hd", scores.softmax(-1), v)
+            torch.testing.assert_close(output[last - 1], expected, rtol=0.025, atol=0.014)
 
     if sum(lengths) * kv_heads >= 4096:
         # Bulk prefill still attends all prompt tokens when padding omits their cache writes.

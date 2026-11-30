@@ -138,11 +138,11 @@ Run `xllm serve` once. The launcher assigns ranks and per-rank ports, writes `lo
 
 ### INT8 KV cache on Ascend 910C
 
-For autoregressive models with ordinary causal GQA, use these options in the launch command above. They select the Python executor, enable resident signed INT8 pages, and schedule each initial prompt in full.
+For autoregressive models with ordinary causal GQA, use these options in the launch command above. The Python executor stores K/V in signed INT8 pages. During chunked prefill, each query attends to the preceding pages and to its causal prefix within the current chunk. The current chunk uses the original K/V precision.
 
 ```bash
 --model_impl=python --npu_kernel_backend=TORCH --kv_cache_dtype=int8 \
---enable_chunked_prefill=false --enable_prefix_cache=false
+--enable_chunked_prefill=true --enable_prefix_cache=false
 ```
 
 Use `--enable_graph=false` for eager execution or `--enable_graph=true --python_graph_backend=aclgraph` for captured decode. Keep `--block_size=128` for the initial comparison and set `--kv_cache_dtype=auto` for the model-precision baseline. K and V each have one FP32 scale per token and KV head. On hybrid models, convolution and recurrent states retain their configured precision and share the cache budget with the GQA pages.

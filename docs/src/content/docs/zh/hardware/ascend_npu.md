@@ -138,11 +138,11 @@ NNODES=2
 
 ### Ascend 910C 上的 INT8 KV Cache
 
-对于使用普通因果 GQA 的自回归模型，在上述启动命令中设置以下选项。Python 执行器将 K/V 常驻存为有符号 INT8，并完整调度每条请求的首次 prefill。
+对于使用普通因果 GQA 的自回归模型，在上述启动命令中设置以下选项。Python 执行器将 K/V 常驻存为有符号 INT8。分块 prefill 时，每个查询读取已缓存的历史页，并在当前块内按因果顺序读取原始精度的 K/V。
 
 ```bash
 --model_impl=python --npu_kernel_backend=TORCH --kv_cache_dtype=int8 \
---enable_chunked_prefill=false --enable_prefix_cache=false
+--enable_chunked_prefill=true --enable_prefix_cache=false
 ```
 
 使用 `--enable_graph=false` 运行 Eager，或使用 `--enable_graph=true --python_graph_backend=aclgraph` 捕获 decode。初次对照可沿用 `--block_size=128`，将 `--kv_cache_dtype` 改成 `auto` 即可测量模型原始精度。K 和 V 分别为每个 token 的每个 KV head 保存一个 FP32 尺度。混合模型的卷积和递归状态沿用配置中的精度，并与 GQA 页共享缓存预算。
