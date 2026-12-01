@@ -35,6 +35,8 @@ def _pack_bf16_grouped_weight(weight: torch.Tensor) -> torch.Tensor:
 
     from xllm.python.distributed.all_gather_nz_bytes import _memcpy_d2d
 
+    if torch_npu.get_npu_format(weight) == torch_npu.Format.FRACTAL_NZ:
+        return weight
     # Aligned [E,K,N] BF16 has physical NZ order [E,N/16,K,16].
     # The 910C TorchNPU format cast uses the legacy GE compiler during loading.
     result = torch_npu.empty_with_format(
@@ -46,6 +48,16 @@ def _pack_bf16_grouped_weight(weight: torch.Tensor) -> torch.Tensor:
     packed = weight.unflatten(-1, (-1, 16)).transpose(1, 2).contiguous()
     _memcpy_d2d(result, packed, nbytes)
     return result
+
+
+def _match_expert_layout(weight: torch.Tensor, parameter: torch.Tensor) -> torch.Tensor:
+    if parameter.device.type == "npu":
+        import torch_npu
+
+        # A reload must write into the storage already referenced by a captured graph.
+        if torch_npu.get_npu_format(parameter) == torch_npu.Format.FRACTAL_NZ:
+            return _pack_bf16_grouped_weight(weight.to(device=parameter.device, dtype=parameter.dtype))
+    return weight
 
 
 def _pad_token_rows(tensor: torch.Tensor, token_capacity: int) -> torch.Tensor:
@@ -239,7 +251,8 @@ class NpuQwen3_5SparseMoEBlock(Qwen3_5SparseMoEBlockBase):
         gate: torch.Tensor,
         up: torch.Tensor,
     ) -> torch.Tensor:
-        return torch.cat((gate, up), dim=1).transpose(1, 2).contiguous()
+        weight = torch.cat((gate, up), dim=1).transpose(1, 2).contiguous()
+        return _match_expert_layout(weight, self.experts.w13)
 
     def _pack_down(self, down: torch.Tensor) -> torch.Tensor:
-        return down.transpose(1, 2).contiguous()
+        return _match_expert_layout(down.transpose(1, 2).contiguous(), self.experts.w2)
