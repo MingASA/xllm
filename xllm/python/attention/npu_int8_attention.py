@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 from xllm_kernel.ops.attention.fia.int8_prefix import PrefixRows, extend_prefix_attention, prepare_prefix_rows
 from xllm_kernel.ops.kv_cache import write_int8_kv
-from xllm_kernel.ops.kv_cache.int8_npu import copy_quantized_kv
+from xllm_kernel.ops.kv_cache.int8_npu import copy_quantized_kv, prepare_quantized_kv_runs
 from xllm_kernel.ops.quantization import dynamic_quant
 
 from xllm.python.attention.backend import LayerCache
@@ -24,7 +24,7 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
         self._prefix_rows: PrefixRows | None = None
-        self._bulk_indices: tuple[torch.Tensor | None, torch.Tensor] | None = None
+        self._bulk_indices: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor] | None = None
         if not 32 <= self.page_size <= 512 or self.page_size % 32:
             raise ValueError("INT8 paged FIA requires a page size divisible by 32 and at most 512")
         for cache in kv_caches:
@@ -72,7 +72,8 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                 slots = slots.long()
             heads = torch.arange(self.num_kv_heads, device=slots.device, dtype=slots.dtype)
             first = slots + (slots // self.page_size) * ((self.num_kv_heads - 1) * self.page_size)
-            self._bulk_indices = live, (first[:, None] + heads * self.page_size).reshape(-1)
+            indices = (first[:, None] + heads * self.page_size).reshape(-1)
+            self._bulk_indices = live, indices, prepare_quantized_kv_runs(indices, self.num_kv_heads, self.head_dim)
 
     def _fia_options(self, cache: LayerCache) -> dict:
         return dict(
@@ -122,12 +123,14 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                 cache.value_scale,
             )
         else:
-            live, indices = self._bulk_indices
+            live, indices, runs = self._bulk_indices
             key, value = key.contiguous(), value.contiguous()
             if indices.numel():
                 ki, ks = dynamic_quant(key if live is None else key.index_select(0, live))
                 vi, vs = dynamic_quant(value if live is None else value.index_select(0, live))
-                copy_quantized_kv(indices, ki, vi, ks, vs, key_pages, value_pages, cache.key_scale, cache.value_scale)
+                copy_quantized_kv(
+                    indices, ki, vi, ks, vs, key_pages, value_pages, cache.key_scale, cache.value_scale, runs=runs
+                )
 
         if metadata.is_prefill or metadata.is_chunked_prefill:
             # Current K/V are still in model precision. Only a cached prefix needs antiquantization.
