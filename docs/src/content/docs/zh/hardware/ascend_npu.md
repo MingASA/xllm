@@ -159,6 +159,10 @@ INT8 分块和前缀复用使用 CANN 高性能 IFA 计算已缓存的历史。�
 
 在一个 27B 稠密 Qwen 模型上，每 rank 的缓存预算为 3 GiB，32 篇 GovReport 各输入 8192、输出 128 个 token。客户端并发 4 时，单个 910C die 的 INT8 吞吐提升 12.1%，两个 die 做 TP2 时降低 5.7%；对应的实际解码批峰值分别为 BF16 3、INT8 4，以及两侧均为 4。客户端并发 32 时，单 die 峰值为 3 和 6，双 die 峰值为 6 和 12，吞吐分别提升 48.7% 和 19.4%。
 
+910C 的大块 Prefill 继续使用 CANN DynamicQuant。每步检查一次实际物理行，各层可以按 KV 头连续写页，碎片仍按行写入。Qwen 普通 GQA 的 BF16 Q/K Norm 和 partial mRoPE 在 ACL Graph Decode 时可以直接发布 INT8 K/V 及 FP32 scale。仅有一个向量子核对且 KV 头数大于二时，沿用原先按头并行的写入。连续性检查和生产者融合参考了 DeepInfer 的两个思路，910C 实现复用本地的 Triton 和 TileLang 内核。[Ascend 分页写入源码](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/layers/tilelang_ops/asc/store_kv_cache.py) · [Ascend 融合变换源码](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/layers/tilelang_ops/asc/fused_transform.py)
+
+以 xLLM 原 INT8 提交 `081b4eeb9` 为基线，Qwen3.6-35B-A3B TP2、每 rank 3 GiB KV，两次同设备配对启动的平均输出吞吐变化为自然长度 GovReport +4.55%、ShareGPT +0.61%。两组各用 24、48 条请求，并发均为 12，固定输出分别为 64、128 个 token。40 条固定 8192 输入、16 输出的 GovReport 请求在客户端并发 16 时吞吐低 0.16%，两次启动对的变化方向不同。独立的四请求 trace 中，rank 0 的 30 次 Prefill scatter 连同准备耗时从 3.547 降至 0.574 ms，Decode 投影与写缓存从 0.218 降至 0.159 ms。
+
 ## 验证服务
 
 在另一个 shell 中，等待模型加载完成后查询 rank 0 的服务（本例端口为 `8010`）：
