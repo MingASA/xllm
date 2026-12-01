@@ -163,6 +163,10 @@ On 910C, bulk prefill uses CANN DynamicQuant and checks physical row continuity 
 
 Against xLLM INT8 commit `081b4eeb9`, two paired Qwen3.6-35B-A3B TP2 runs with 3 GiB of KV per rank measured +4.55% output throughput on 24 natural-length GovReport requests and +0.61% on 48 ShareGPT requests. Both used a client concurrency of 12, with fixed outputs of 64 and 128 tokens respectively. With 40 GovReport requests fixed at 8192 input and 16 output tokens, client concurrency 16, throughput was 0.16% lower and the two launch pairs moved in opposite directions. In a separate four-request profile, 30 prefill scatters including run preparation took 0.574 ms on rank 0, down from 3.547 ms. Decode projection and cache writing took 0.159 ms, down from 0.218 ms.
 
+For BF16 Qwen3.5-family MoE weights on 910C, small routed batches can pass sparse expert counts to CANN GroupedMatmul. The Qwen loader packs aligned expert matrices once in FRACTAL_NZ. Against INT8 commit `c47456917`, four independent Qwen3.6-35B-A3B service launches on one physical card (TP2) measured 3.4%, 3.6% and 2.1% higher ShareGPT output throughput at actual peak concurrency 1, 4 and 16. GovReport at actual concurrency 8 differed by 0.2%, within the variation between launches.
+
+With the same expert implementation and 3 GiB per rank on TP4, 96 GovReport requests of 8192 input and 256 output tokens each reached a peak unpadded decode batch of 19 with BF16 KV and 38 with INT8 KV. Throughput rose from 350.80 to 403.60 output tokens/s while median TPOT increased from 37.53 to 53.79 ms. Both used 94 linear-state slots, client concurrency 64 and a server limit of 48. With 66 slots the throughput was 436.29 and 424.40 output tokens/s, respectively.
+
 ## Verify the service
 
 In another shell, wait for model loading to finish and query the rank-0 service (port `8010` in this example):
