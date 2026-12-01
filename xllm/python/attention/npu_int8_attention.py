@@ -10,6 +10,7 @@ from xllm_kernel.ops.attention.fia.int8_prefix import PrefixRows, extend_prefix_
 from xllm_kernel.ops.kv_cache import write_int8_kv
 from xllm_kernel.ops.kv_cache.int8_npu import copy_quantized_kv, prepare_quantized_kv_runs
 from xllm_kernel.ops.quantization import dynamic_quant
+from xllm_kernel.platform import current_platform
 
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import SPARSE_MODE_RIGHT_DOWN_CAUSAL, NpuPagedAttentionBackend
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
+        self._a3_mrope = current_platform.get_ascend_soc_generation() == "a3"
         self._prefix_rows: PrefixRows | None = None
         self._bulk_indices: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor] | None = None
         if not 32 <= self.page_size <= 512 or self.page_size % 32:
@@ -160,40 +162,112 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                     output,
                     lse,
                 )
+            return output.reshape(q.shape[0], self.num_heads * self.head_dim)
+        return self._decode_stored(query, cache, key_pages, value_pages)
+
+    def _decode_qkv_mrope_int8(
+        self,
+        qkvg: torch.Tensor,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        cos_sin: torch.Tensor,
+        gather_pattern: torch.Tensor,
+        eps: float,
+        layer_id: int,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Return attention and gate when an A3 decode graph can store KV directly from mRoPE."""
+        meta = self._metadata
+        if (
+            not self._a3_mrope
+            or meta is None
+            or meta.is_prefill
+            or meta.is_chunked_prefill
+            or not torch.npu.is_current_stream_capturing()
+        ):
+            return None
+        tokens = qkvg.size(0)
+        # With one A3 vector-core pair, the standalone writer can parallelize
+        # more than two KV heads across subcores. The fused producer owns a whole token.
+        if tokens <= 2 and self.num_kv_heads > 2:
+            return None
+        slots = self._full_slot_mapping(meta)
+        cache = self._kv_caches[layer_id]
+        if (
+            not tokens
+            or slots.numel() != tokens
+            or slots.dtype != torch.int32
+            or not slots.is_contiguous()
+            or qkvg.numel() >= 2**31
+            or cache.key.numel() >= 2**31
+            or cos_sin.dtype != torch.bfloat16
+            or cos_sin.shape != (tokens, 192)
+            or cos_sin.device != qkvg.device
+            or eps <= 0
+        ):
+            return None
+
+        from xllm_kernel.ops.positional_encoding.tilelang import prepare_mrope
+
+        key_pages = cache.key.transpose(1, 2)
+        value_pages = cache.value.transpose(1, 2)
+        query = qkvg.new_empty((tokens, self.num_heads, self.head_dim))
+        gate = torch.empty_like(query)
+        kernel = prepare_mrope(self.num_heads, self.num_kv_heads, self.head_dim, self.page_size)
+        kernel(
+            qkvg.contiguous(),
+            q_weight.contiguous(),
+            k_weight.contiguous(),
+            cos_sin.contiguous(),
+            gather_pattern.contiguous(),
+            query,
+            gate,
+            tokens,
+            eps,
+            slots,
+            key_pages,
+            value_pages,
+            cache.key_scale,
+            cache.value_scale,
+            127.0,
+        )
+        return self._decode_stored(query, cache, key_pages, value_pages), gate
+
+    def _decode_stored(
+        self, query: torch.Tensor, cache: LayerCache, key_pages: torch.Tensor, value_pages: torch.Tensor
+    ) -> torch.Tensor:
+        query = query.unsqueeze(2)
+        options = self._fia_options(cache)
+        context = get_forward_context_or_none()
+        if context is None or context.execution_state is None:
+            output, _ = self._fused_attention(
+                query,
+                key_pages,
+                value_pages,
+                block_table=self._block_table_i32,
+                actual_seq_lengths_kv=self._actual_seq_kv,
+                **options,
+            )
         else:
-            query = query.unsqueeze(2)
-            options = self._fia_options(cache)
-            context = get_forward_context_or_none()
-            if context is None or context.execution_state is None:
-                output, _ = self._fused_attention(
-                    query,
+            state = self._paged_graph_state
+            if state is None:
+                raise RuntimeError("INT8 decode graph requires prepared FIA workspace")
+            output = state.output.view_as(query) if state.output is not None else torch.empty_like(query)
+            capture = context.acl_graph
+            borrow = capture is not None and state.output is None
+            options.update(
+                block_table=state.block_table,
+                actual_seq_lengths_kv=state.kv,
+                workspace=state.workspace,
+                out=[borrow_acl_graph_tensor(output) if borrow else output, state.lse],
+            )
+            if capture is None:
+                self._fused_attention.out(query, key_pages, value_pages, **options)
+            else:
+                capture.capture_task(
+                    self._fused_attention.out,
+                    borrow_acl_graph_tensor(query) if borrow else query,
                     key_pages,
                     value_pages,
-                    block_table=self._block_table_i32,
-                    actual_seq_lengths_kv=self._actual_seq_kv,
                     **options,
                 )
-            else:
-                state = self._paged_graph_state
-                if state is None:
-                    raise RuntimeError("INT8 decode graph requires prepared FIA workspace")
-                output = state.output.view_as(query) if state.output is not None else torch.empty_like(query)
-                capture = context.acl_graph
-                borrow = capture is not None and state.output is None
-                options.update(
-                    block_table=state.block_table,
-                    actual_seq_lengths_kv=state.kv,
-                    workspace=state.workspace,
-                    out=[borrow_acl_graph_tensor(output) if borrow else output, state.lse],
-                )
-                if capture is None:
-                    self._fused_attention.out(query, key_pages, value_pages, **options)
-                else:
-                    capture.capture_task(
-                        self._fused_attention.out,
-                        borrow_acl_graph_tensor(query) if borrow else query,
-                        key_pages,
-                        value_pages,
-                        **options,
-                    )
-        return output.reshape(q.shape[0], self.num_heads * self.head_dim)
+        return output.reshape(query.size(0), self.num_heads * self.head_dim)

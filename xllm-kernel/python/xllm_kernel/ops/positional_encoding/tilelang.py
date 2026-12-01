@@ -23,7 +23,7 @@ if current_platform.is_npu():
     )
 
     @cache
-    def prepare_mrope(num_q_heads: int, num_kv_heads: int, head_size: int) -> "JITKernel":
+    def prepare_mrope(num_q_heads: int, num_kv_heads: int, head_size: int, cache_page_size: int = 0) -> "JITKernel":
         return tilelang.compile(
             build_split_qkv_rmsnorm_mrope_kernel(
                 head_size=head_size,
@@ -32,8 +32,9 @@ if current_platform.is_npu():
                 num_kv_heads=num_kv_heads,
                 vec_core_num=VECTOR_CORES,
                 dynamic_launch=True,
+                cache_page_size=cache_page_size,
             ),
-            pass_configs=KERNEL_PASS_CONFIGS,
+            pass_configs={**KERNEL_PASS_CONFIGS, "tl.ascend_auto_sync": bool(cache_page_size)},
         )
 
     @register_kernel(

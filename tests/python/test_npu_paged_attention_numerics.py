@@ -1804,6 +1804,56 @@ def test_int8_graph_writer_preserves_eager_rounding(batch: int, heads: int, dim:
 
 
 @torch.inference_mode()
+def test_mrope_int8_graph_uses_live_slots() -> None:
+    pytest.importorskip("tilelang")
+    from xllm_kernel.ops.positional_encoding import (
+        build_split_qkv_rmsnorm_mrope_gather_pattern,
+        prepare_split_qkv_rmsnorm_mrope,
+        split_qkv_rmsnorm_mrope,
+    )
+    from xllm_kernel.platform import current_platform
+
+    if current_platform.get_ascend_soc_generation() != "a3":
+        pytest.skip("requires A3")
+    from xllm_kernel.ops.kv_cache.int8_tilelang import _prepare_writer
+    from xllm_kernel.ops.positional_encoding.tilelang import prepare_mrope
+
+    tokens, heads, kv_heads, dim = 5, 8, 1, 256
+    blocks, page = 3, 96
+    device = torch.device("npu:0")
+    qkvg = torch.randn(tokens, 2 * (heads + kv_heads) * dim, device=device, dtype=torch.bfloat16)
+    qw = torch.randn_like(qkvg[0, :dim])
+    kw = torch.randn_like(qw)
+    cos_sin = torch.randn_like(qkvg[:, :192]).contiguous()
+    pattern = build_split_qkv_rmsnorm_mrope_gather_pattern(64, [11, 11, 10], True, device)
+    inputs = (qkvg, qw, kw, cos_sin, pattern)
+    slots = torch.tensor([0, page, -1, page - 1, 2 * page], dtype=torch.int32, device=device)
+    pages = (
+        *(torch.full((blocks, kv_heads, page, dim), -121, device=device, dtype=torch.int8) for _ in range(2)),
+        *(torch.full((blocks, kv_heads, page), -11.0, device=device, dtype=torch.float32) for _ in range(2)),
+    )
+    expected_pages = tuple(buf.clone() for buf in pages)
+    query = qkvg.new_empty((tokens, heads, dim))
+    gate = torch.empty_like(query)
+    writer = _prepare_writer(page, kv_heads, dim, kv_heads, kv_heads)
+    fused = prepare_mrope(heads, kv_heads, dim, page)
+    prepare_split_qkv_rmsnorm_mrope(heads, kv_heads, dim)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        q, k, v, g = split_qkv_rmsnorm_mrope(*inputs, 1e-6, heads, kv_heads, dim)
+        writer(k, v, slots, *expected_pages, 127.0)
+        fused(*inputs, query, gate, tokens, 1e-6, slots, *pages, 127.0)
+
+    for mapping in ([0, page, -1, page - 1, 2 * page], [7, blocks * page, 0, -1, page + 7]):
+        slots.copy_(torch.tensor(mapping, dtype=torch.int32))
+        qkvg.copy_(torch.randn_like(qkvg))
+        qkvg[0].zero_()
+        graph.replay()
+        for result, expected in zip((query, gate, *pages), (q, g, *expected_pages), strict=True):
+            torch.testing.assert_close(result.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
+@torch.inference_mode()
 def test_int8_bulk_scatter_mixes_contiguous_and_fragmented_pages() -> None:
     from xllm_kernel.ops.kv_cache.int8_npu import copy_quantized_kv, prepare_quantized_kv_runs
 

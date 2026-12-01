@@ -28,6 +28,7 @@ from xllm.python.layers.qwen3_5.common import (
     PartialRotaryEmbedding,
     Qwen3_5AttentionConfig,
 )
+from xllm.python.model_executor.forward_context import get_forward_context_or_none
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
 
@@ -116,22 +117,31 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
         if mrope_cos_sin is None:
             mrope_cos_sin = self.rotary.build_mrope_cos_sin(positions)
         qkvg = self.qkv_proj(hidden)
-        query, key, value, gate = kernels.split_qkv_rmsnorm_mrope(
+        num_tokens = qkvg.shape[0]
+        inputs = (
             qkvg,
             self.q_norm.weight,
             self.k_norm.weight,
             mrope_cos_sin,
             self._mrope_gather_pattern,
             self.cfg.rms_norm_eps,
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
         )
-        num_tokens = qkvg.shape[0]
-        output = self.attn(
-            query.view(num_tokens, self.q_size),
-            key.view(num_tokens, self.kv_size),
-            value.view(num_tokens, self.kv_size),
-        )
+        context = get_forward_context_or_none()
+        decode = getattr(context.attention_backend, "_decode_qkv_mrope_int8", None) if context else None
+        fused = decode(*inputs, self.layer_id) if decode is not None else None
+        if fused is None:
+            query, key, value, gate = kernels.split_qkv_rmsnorm_mrope(
+                *inputs,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+            )
+            output = self.attn(
+                query.view(num_tokens, self.q_size),
+                key.view(num_tokens, self.kv_size),
+                value.view(num_tokens, self.kv_size),
+            )
+        else:
+            output, gate = fused
         output = output * torch.sigmoid_(gate.view(num_tokens, self.q_size))
         return self.o_proj(output)
