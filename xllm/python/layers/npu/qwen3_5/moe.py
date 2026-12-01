@@ -19,6 +19,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from xllm_kernel.platform import current_platform
 
 from xllm.python import distributed, kernels
 from xllm.python.layers.moe_parallel import dp_gather_tokens, reduce_and_scatter
@@ -26,6 +27,25 @@ from xllm.python.layers.npu.mega_moe_metadata import MegaMoeMetadata
 from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig
 from xllm.python.layers.qwen3_5.moe import Qwen3_5SparseMoEBlockBase
 from xllm.python.model_executor.forward_context import get_execution_context
+from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
+
+
+def _pack_bf16_grouped_weight(weight: torch.Tensor) -> torch.Tensor:
+    import torch_npu
+
+    from xllm.python.distributed.all_gather_nz_bytes import _memcpy_d2d
+
+    # Aligned [E,K,N] BF16 has physical NZ order [E,N/16,K,16].
+    # The 910C TorchNPU format cast uses the legacy GE compiler during loading.
+    result = torch_npu.empty_with_format(
+        weight.shape, dtype=weight.dtype, device=weight.device, acl_format=torch_npu.Format.FRACTAL_NZ
+    )
+    nbytes = weight.numel() * weight.element_size()
+    if torch_npu.get_npu_format(result) != torch_npu.Format.FRACTAL_NZ or result.untyped_storage().nbytes() != nbytes:
+        return weight
+    packed = weight.unflatten(-1, (-1, 16)).transpose(1, 2).contiguous()
+    _memcpy_d2d(result, packed, nbytes)
+    return result
 
 
 def _pad_token_rows(tensor: torch.Tensor, token_capacity: int) -> torch.Tensor:
@@ -199,6 +219,20 @@ class NpuQwen3_5SparseMoEBlock(Qwen3_5SparseMoEBlockBase):
             device,
             reduce_results=not self.fuse_reductions,
         )
+
+    def load_weights(self, state: ScopedWeightLoader, context: ParallelLoadContext) -> None:
+        super().load_weights(state, context)
+        experts = self.experts
+        if (
+            not experts._enable_mega_moe
+            and experts.w13.device.type == "npu"
+            and experts.w13.dtype == torch.bfloat16
+            and experts.w2.shape[1] % 32 == 0
+            and experts.w2.shape[2] % 32 == 0
+            and current_platform.get_ascend_soc_generation() == "a3"
+        ):
+            experts.w13.data = _pack_bf16_grouped_weight(experts.w13.detach())
+            experts.w2.data = _pack_bf16_grouped_weight(experts.w2.detach())
 
     def _pack_gate_up(
         self,

@@ -76,6 +76,7 @@ from xllm.python.layers.npu.qwen3_5.gdn_metadata_builder import (
 )
 from xllm.python.layers.npu.qwen3_5.moe import (
     NpuQwen3_5SparseMoEBlock,
+    _pack_bf16_grouped_weight,
 )
 from xllm.python.layers.qwen3_5.decoder_layer import (
     get_qwen3_5_decoder_layer_class,
@@ -739,6 +740,27 @@ def test_npu_moe_loads_native_weight_order() -> None:
     assert isinstance(layer.mlp, NpuQwen3_5SparseMoEBlock)
     torch.testing.assert_close(layer.mlp.experts.w13, expected_w13.to(torch.bfloat16))
     torch.testing.assert_close(layer.mlp.experts.w2, expected_w2.to(torch.bfloat16))
+
+
+@pytest.mark.skipif(os.environ.get("XLLM_TEST_NPU") != "1", reason="requires an explicitly selected idle NPU")
+def test_npu_moe_packed_weight_preserves_grouped_matmul() -> None:
+    torch_npu = pytest.importorskip("torch_npu")
+    from xllm_kernel.platform import current_platform
+
+    if not torch.npu.is_available() or current_platform.get_ascend_soc_generation() != "a3":
+        pytest.skip("requires an Ascend A3")
+    weight = torch.randn(4, 96, 64, dtype=torch.bfloat16, device="npu")
+    x = torch.randn(8, 96, dtype=weight.dtype, device=weight.device)
+    groups = torch.tensor([3, 0, 4, 1], dtype=torch.int64, device=weight.device)
+    packed = _pack_bf16_grouped_weight(weight)
+    assert torch_npu.get_npu_format(packed) == torch_npu.Format.FRACTAL_NZ
+
+    def project(w: torch.Tensor) -> torch.Tensor:
+        return torch_npu.npu_grouped_matmul(
+            [x], [w], group_list=groups, split_item=2, group_type=0, group_list_type=1, output_dtype=x.dtype
+        )[0]
+
+    torch.testing.assert_close(project(packed), project(weight), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("num_tokens", [1, 17])
