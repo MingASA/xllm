@@ -80,6 +80,10 @@ std::unique_ptr<ExecutorImpl> ExecutorImplFactory::create_executor_impl(
     const torch::Device& device,
     const runtime::Options& options,
     const std::string& executor_type) {
+#if defined(USE_CUDA)
+  CHECK(options.kv_cache_dtype() != "fp8_e4m3" || executor_type == "python")
+      << "Native FP8 KV requires the CUDA Python Executor.";
+#endif
   const std::string& requested_impl = options.extension_impl();
   const auto& extensions = ExtensionRegistry::get_instance();
   CHECK(requested_impl.empty() || extensions.has_implementation(requested_impl))

@@ -111,6 +111,20 @@ REGISTER_EXECUTOR("executor_factory_macro_extension",
 
 namespace {
 
+#if defined(USE_CUDA)
+TEST(ExecutorImplFactoryTest, RejectsNativeFP8ForNonPythonExecutor) {
+  runtime::Options options;
+  options.model_impl("python").kv_cache_dtype("fp8_e4m3");
+  EXPECT_DEATH(ExecutorImplFactory::get_instance().create_executor_impl(
+                   /*model=*/nullptr,
+                   ModelArgs{},
+                   torch::Device(torch::kCPU),
+                   options,
+                   "executor_factory_macro_default"),
+               "CUDA Python Executor");
+}
+#endif
+
 TEST(ExecutorImplFactoryTest, HigherPriorityReplacesLowerPriority) {
   auto& factory = ExecutorImplFactory::get_instance();
   EXPECT_TRUE(factory.register_creator("executor_factory_lower_then_higher",
