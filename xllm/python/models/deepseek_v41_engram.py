@@ -490,9 +490,10 @@ class EngramHashState(nn.Module):
         return torch.where(in_batch, source, fallback)
 
 
-# FP8 tables use raw E4M3/UE8M0 bytes; Ascend int8_sym tables use FP32 group scales.
+# Ascend int8_sym exports describe the group scale encoding separately from the signed payload.
 ENGRAM_STORAGE_FP8 = "fp8"
 ENGRAM_STORAGE_INT8 = "int8"
+ENGRAM_STORAGE_INT8_E8M0 = "int8_e8m0"
 
 
 def load_quarot_gate_unrotate(model_path: str, device: torch.device) -> torch.Tensor | None:
@@ -542,37 +543,15 @@ class EngramEmbedding(nn.Module):
         self.vocab_end = sum(head_sizes[:head_end])
         self.part_num_embeddings = self.vocab_end - self.vocab_start
         self.tp_size = int(tp_size)
-        if storage == ENGRAM_STORAGE_INT8:
-            self.weight = nn.Parameter(
-                torch.empty(self.part_num_embeddings, self.dim, dtype=torch.int8, device=device),
-                requires_grad=False,
-            )
-            self.weight_scale = nn.Parameter(
-                torch.empty(
-                    self.part_num_embeddings,
-                    self.dim // self.quant_block,
-                    dtype=torch.float32,
-                    device=device,
-                ),
-                requires_grad=False,
-            )
-        else:
-            # FP8-E4M3 payloads and ue8m0 scales are kept as raw uint8 bytes:
-            # index_select stays on a universally supported dtype and the
-            # bit-level decoders in deepseek_v41 do the rest.
-            self.weight = nn.Parameter(
-                torch.empty(self.part_num_embeddings, self.dim, dtype=torch.uint8, device=device),
-                requires_grad=False,
-            )
-            self.weight_scale = nn.Parameter(
-                torch.empty(
-                    self.part_num_embeddings,
-                    self.dim // self.quant_block,
-                    dtype=torch.uint8,
-                    device=device,
-                ),
-                requires_grad=False,
-            )
+        payload_dtype = torch.uint8 if storage == ENGRAM_STORAGE_FP8 else torch.int8
+        scale_dtype = torch.float32 if storage == ENGRAM_STORAGE_INT8 else torch.uint8
+        self.weight = nn.Parameter(
+            torch.empty(self.part_num_embeddings, self.dim, dtype=payload_dtype, device=device), requires_grad=False
+        )
+        self.weight_scale = nn.Parameter(
+            torch.empty(self.part_num_embeddings, self.dim // self.quant_block, dtype=scale_dtype, device=device),
+            requires_grad=False,
+        )
 
     def _local_block(self, indices: torch.Tensor) -> torch.Tensor:
         num_tokens = indices.shape[0]
@@ -597,14 +576,11 @@ class EngramEmbedding(nn.Module):
         flat = local.reshape(-1).to(torch.int64)
         payload = self.weight.index_select(0, flat)
         scale = self.weight_scale.index_select(0, flat)
-        if self.storage == ENGRAM_STORAGE_INT8:
-            values = payload.to(torch.float32)
-            scale = scale.repeat_interleave(self.quant_block, dim=-1)
-        else:
-            values = _e4m3_to_float(payload)
-            # Persistent scales were validated by the weight loader. Keeping
-            # lookup tensor-only avoids a D2H sync and supports graph capture.
-            scale = ue8m0_to_scale(scale, validate=False).repeat_interleave(self.quant_block, dim=-1)
+        values = _e4m3_to_float(payload) if self.storage == ENGRAM_STORAGE_FP8 else payload.float()
+        if scale.dtype == torch.uint8:
+            # The loader validated the byte scales before graph capture.
+            scale = ue8m0_to_scale(scale, validate=False)
+        scale = scale.repeat_interleave(self.quant_block, dim=-1)
         rows = (values * scale).to(torch.bfloat16)
         rows = rows.view(num_tokens, self.part_n_hash_cols, self.dim)
         return torch.where(owned.unsqueeze(-1), rows, torch.zeros_like(rows))

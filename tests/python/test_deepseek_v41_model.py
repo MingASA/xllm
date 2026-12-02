@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -66,6 +67,7 @@ from xllm.python.models.deepseek_v41 import (
 from xllm.python.models.deepseek_v41_engram import (
     ENGRAM_IMAGE_SENTINEL_BASE_ID,
     ENGRAM_STORAGE_INT8,
+    ENGRAM_STORAGE_INT8_E8M0,
     Engram,
     EngramEmbedding,
     EngramLayout,
@@ -632,6 +634,32 @@ def _poison_w8a8_offsets(lm: DeepseekV41ForCausalLM) -> None:
 def _ascend_attn_offsets(lm: DeepseekV41ForCausalLM) -> list[torch.Tensor]:
     attn = lm.model.layers[0].self_attn
     return [getattr(attn, name).weight_offset for name in ("q_a_proj", "q_b_proj", "kv_proj")]
+
+
+def test_ascend_mixed_attention_and_engram_scales(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python import kernels
+
+    monkeypatch.setattr(kernels, "prepare_quant_weight", lambda weight: weight, raising=False)
+    q_key = "layers.0.attn.wq_a.weight"
+    (tmp_path / "quant_model_description.json").write_text(json.dumps({q_key: "FLOAT"}))
+    lm = DeepseekV41ForCausalLM(
+        {**_DSV41_ASCEND_CONFIG, "device": "cpu", "dtype": "float32", "model_path": str(tmp_path)}
+    )
+    tensors = _ascend_tensors()
+    tensors[q_key] = torch.randn_like(tensors[q_key], dtype=torch.float32)
+    del tensors[q_key + "_scale"]
+    lm.load_weights([_FakeStateDict(tensors)], 0, 1)
+    attn = lm.model.layers[0].self_attn
+    assert isinstance(attn.q_a_proj, torch.nn.Linear)
+    torch.testing.assert_close(attn.q_a_proj.weight, tensors[q_key])
+    assert attn.q_b_proj.weight.dtype == torch.int8
+
+    embedding = EngramEmbedding(4, 32, [4], 1, 0, storage=ENGRAM_STORAGE_INT8_E8M0)
+    embedding.weight.data.fill_(-3)
+    embedding.weight_scale.data.copy_(torch.tensor([[126], [127], [128], [129]], dtype=torch.uint8))
+    result = embedding.lookup(torch.tensor([[3], [0], [2], [1]]))
+    expected = torch.tensor([-12, -1.5, -6, -3], dtype=torch.bfloat16)
+    torch.testing.assert_close(result[:, 0], expected[:, None].expand(-1, 32))
 
 
 def test_ascend_load_zero_fills_missing_weight_offset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

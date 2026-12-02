@@ -56,6 +56,7 @@ from xllm.python.models.deepseek_v41_engram import (
     _E4M3_SUBNORMAL_STEP,
     ENGRAM_STORAGE_FP8,
     ENGRAM_STORAGE_INT8,
+    ENGRAM_STORAGE_INT8_E8M0,
     Engram,
     EngramHashState,
     EngramLayout,
@@ -199,6 +200,8 @@ class DeepseekV41Config(DeepseekV4Config):
     engram_compressed_vocab_size: int = 99092
     engram_pad_token_id: int = -1
     image_token_id: int = -1
+    float_attention_weights: set[str] = field(default_factory=set, repr=False)
+    e8m0_engram_tables: set[str] = field(default_factory=set, repr=False)
 
     @property
     def dense_intermediate_size(self) -> int:
@@ -411,10 +414,16 @@ class DeepseekV41Attention(Attention):
             nn.Parameter(torch.zeros(num_heads, dtype=torch.float32, device=device)),
         )
         self.attn_sink_loaded = False
-        self.q_a_proj = _make_v41_linear(cfg.hidden_size, cfg.q_lora_rank, quant_mode, dtype, device)
+
+        def projection_mode(name: str) -> str:
+            if f"layers.{layer_id}.attn.{name}.weight" in cfg.float_attention_weights:
+                return V41_QUANT_NONE
+            return quant_mode
+
+        self.q_a_proj = _make_v41_linear(cfg.hidden_size, cfg.q_lora_rank, projection_mode("wq_a"), dtype, device)
         self.q_a_layernorm = RMSNorm(cfg.q_lora_rank, cfg.rms_norm_eps, dtype, device)
-        self.q_b_proj = _make_v41_linear(cfg.q_lora_rank, num_heads * head_dim, quant_mode, dtype, device)
-        self.kv_proj = _make_v41_linear(cfg.hidden_size, head_dim, quant_mode, dtype, device)
+        self.q_b_proj = _make_v41_linear(cfg.q_lora_rank, num_heads * head_dim, projection_mode("wq_b"), dtype, device)
+        self.kv_proj = _make_v41_linear(cfg.hidden_size, head_dim, projection_mode("wkv"), dtype, device)
         self.kv_a_layernorm = RMSNorm(head_dim, cfg.rms_norm_eps, dtype, device)
         if cfg.o_groups % tp != 0:
             raise ValueError(
@@ -464,7 +473,7 @@ class DeepseekV41Attention(Attention):
                 self.cmp_wgate = nn.Linear(cfg.hidden_size, head_dim, bias=False, dtype=torch.float32, device=device)
             self.cmp_norm = RMSNorm(head_dim, cfg.rms_norm_eps, dtype, device)
         self.indexer: DeepseekV41Indexer | None = (
-            DeepseekV41Indexer(cfg, dtype, device, quant_mode, owns_k=mode.is_full)
+            DeepseekV41Indexer(cfg, dtype, device, projection_mode("indexer.wq_b"), owns_k=mode.is_full)
             if mode.is_full or mode.is_reindex
             else None
         )
@@ -473,7 +482,8 @@ class DeepseekV41Attention(Attention):
     def process_weights_after_loading(self) -> None:
         if self.quant_mode == V41_QUANT_ASCEND:
             for module in (self.q_a_proj, self.q_b_proj, self.kv_proj):
-                module.process_weights_after_loading()
+                if isinstance(module, W8A8DynamicLinear):
+                    module.process_weights_after_loading()
             if self.indexer is not None:
                 self.indexer.process_weights_after_loading()
 
@@ -802,7 +812,7 @@ class DeepseekV41Model(nn.Module):
                 {**(config or {}), "vocab_size": cfg.vocab_size},
             ).to(device)
         # Engram runtime format per checkpoint family: the ascend (W8A8)
-        # export stores the tables as symmetric int8 + fp32 group scales and
+        # export stores symmetric INT8 tables with per-group scales and
         # rotates the residual stream (QuaRot), so the gate dot needs the
         # un-rotated stream; the official FP8/bf16 releases need neither.
         self.engram_storage = ENGRAM_STORAGE_INT8 if quant_mode == V41_QUANT_ASCEND else ENGRAM_STORAGE_FP8
@@ -823,7 +833,11 @@ class DeepseekV41Model(nn.Module):
                     self.csa2_plan.mode(i),
                     quant_mode,
                     self.engram_layout,
-                    engram_storage=self.engram_storage,
+                    engram_storage=(
+                        ENGRAM_STORAGE_INT8_E8M0
+                        if f"layers.{i}.engram.embed" in cfg.e8m0_engram_tables
+                        else self.engram_storage
+                    ),
                     engram_gate_unrotate=self.engram_gate_unrotate,
                 )
                 for i in range(cfg.n_layers)
@@ -928,6 +942,19 @@ class DeepseekV41ForCausalLM(PyModelBase):
         super().__init__()
         self.cfg = DeepseekV41Config.from_dict(config)
         self.quant_mode = _detect_v41_quant_mode(config)
+        if self.quant_mode == V41_QUANT_ASCEND:
+            description = os.path.join(config["model_path"], "quant_model_description.json")
+            with open(description, encoding="utf-8") as handle:
+                schemes = json.load(handle)
+                self.cfg.float_attention_weights = {
+                    key for key, scheme in schemes.items() if scheme == "FLOAT" and ".attn." in key
+                }
+                tables = schemes.get("optional", {}).get("embedding_storage", {}).get("modules", {})
+                self.cfg.e8m0_engram_tables = {
+                    name
+                    for name, spec in tables.items()
+                    if spec.get("format") == "int8_sym" and spec.get("scale_dtype") == "F8_E8M0"
+                }
         dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
         device = torch.device(config.get("device", "npu:0"))
         self.model = DeepseekV41Model(self.cfg, dtype, device, self.quant_mode, config)
@@ -1090,6 +1117,15 @@ class DeepseekV41ForCausalLM(PyModelBase):
             shard_dims: dict | None = None,
             required: bool = False,
         ) -> None:
+            weight_key = ckpt_prefix + ".weight"
+            if weight_key in cfg.float_attention_weights:
+                weight = loader.get_tensor(weight_key)
+                if not weight.is_floating_point():
+                    raise ValueError(f"{weight_key} is declared FLOAT but stored as {weight.dtype}")
+                if shard_dims is not None:
+                    weight = loader.shard(weight, dim=shard_dims["weight"])
+                loader.copy_in(param_prefix + ".weight", weight)
+                return
             load_w8a8_dynamic_projection(
                 loader,
                 ckpt_prefix,
@@ -1216,10 +1252,12 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 "scales, see quant_model_description.json optional.embedding_storage)"
             )
         scale = loader.get_tensor(ck + "engram.embed.scale")
-        if scale.dtype != torch.float32:
-            raise NotImplementedError(
-                f"engram table scale {ck} has dtype {scale.dtype}; expected float32 group scales of the int8_sym export"
-            )
+        if eng.embed_tokens.storage == ENGRAM_STORAGE_INT8_E8M0:
+            if scale.element_size() != 1:
+                raise ValueError(f"{ck}engram.embed.scale is declared F8_E8M0 but stored as {scale.dtype}")
+            scale = scale.view(torch.uint8)
+        elif scale.dtype != torch.float32:
+            raise NotImplementedError(f"expected float32 group scales for {ck}engram.embed, got {scale.dtype}")
         start = eng.embed_tokens.vocab_start
         rows = eng.embed_tokens.part_num_embeddings
         if table.size(0) < eng.embed_tokens.num_embeddings:
@@ -1230,7 +1268,10 @@ class DeepseekV41ForCausalLM(PyModelBase):
             # Direct H2D copy_ from the mmap view; a prior .to(device) would
             # materialize a 12+GB device temporary on top of the parameter.
             eng.embed_tokens.weight.data.copy_(table.narrow(0, start, rows))
-            eng.embed_tokens.weight_scale.data.copy_(scale.narrow(0, start, rows))
+            local_scale = scale.narrow(0, start, rows)
+            if local_scale.dtype == torch.uint8:
+                _validate_ue8m0_scale_bytes(local_scale)
+            eng.embed_tokens.weight_scale.data.copy_(local_scale)
         loader.copy_in(pm + "engram.wkv.weight", loader.get_tensor(ck + "engram.wkv.weight"))
         loader.copy_in(pm + "engram.q_weight", loader.get_tensor(ck + "engram.q_weight"))
         loader.copy_in(pm + "engram.k_weight", loader.get_tensor(ck + "engram.k_weight"))
