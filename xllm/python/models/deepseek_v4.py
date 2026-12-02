@@ -36,7 +36,7 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, Callable, Sequence, TypeVar
+from typing import Any, Callable, Sequence, TypeVar, cast
 
 import torch
 import torch.nn as nn
@@ -61,6 +61,7 @@ from xllm.python.layers.moe_parallel import dp_gather_tokens
 from xllm.python.layers.rotary_embedding import _expand_half_rope_cos_sin
 from xllm.python.model_executor.forward_context import (
     get_forward_context,
+    get_forward_context_or_none,
     in_acl_graph,
     record_layer_event,
 )
@@ -207,6 +208,21 @@ def _resolve_mlp_projection_names(loader: W8A8WeightLoader, checkpoint_prefix: s
     raise KeyError(f"DeepSeek-V4 MLP projections not found under {checkpoint_prefix}; expected {expected}")
 
 
+def _interleaved_rope_rows(cos: torch.Tensor, sin: torch.Tensor, width: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Share the interleaved rows used by attention, its indexer and its compressors."""
+    context = get_forward_context_or_none()
+    cache = context.layer_shared_cache if context is not None else {}
+    key = (_interleaved_rope_rows, cos, sin, width)
+    if key not in cache:
+        cos_rows = cos.reshape(-1, cos.size(-1)) if cos.dim() > 2 else cos
+        sin_rows = sin.reshape(-1, sin.size(-1)) if sin.dim() > 2 else sin
+        if cos_rows.size(-1) * 2 == width:
+            cos_rows = cos_rows.repeat_interleave(2, dim=-1)
+            sin_rows = sin_rows.repeat_interleave(2, dim=-1)
+        cache[key] = (cos_rows, sin_rows)
+    return cast(tuple[torch.Tensor, torch.Tensor], cache[key])
+
+
 def _compress_kv(
     hidden: torch.Tensor,
     *,
@@ -245,11 +261,7 @@ def _compress_kv(
     block_tables = dsa.block_tables
     kv_block_table = _get_layer_cache_tensor(block_tables, layer_id, kv_cache_idx) if block_tables else None
     score_block_table = _get_layer_cache_tensor(block_tables, layer_id, score_cache_idx) if block_tables else None
-    sin_view = sin_table.reshape(-1, sin_table.size(-1)) if sin_table.dim() > 2 else sin_table
-    cos_view = cos_table.reshape(-1, cos_table.size(-1)) if cos_table.dim() > 2 else cos_table
-    if sin_view.size(-1) * 2 == rope_head_dim:
-        sin_view = sin_view.repeat_interleave(2, dim=-1)
-        cos_view = cos_view.repeat_interleave(2, dim=-1)
+    cos_view, sin_view = _interleaved_rope_rows(cos_table, sin_table, rope_head_dim)
 
     # C++ keeps the tiling metadata on the host. Only tensor inputs consumed by
     # the AICore kernel are converted to the required BF16 device representation.
@@ -863,7 +875,12 @@ class DeepseekV4Attention(Attention):
 
         # The compact Python cache stores half-width per-token cos/sin; expand
         # it to the C++ interleaved [M, rope_head_dim] kernel layout.
-        cos, sin = _expand_half_rope_cos_sin(cos_sin_cache.index_select(0, positions.long()))
+        ratio = self.cfg.compress_ratios[self.layer_id]
+        pair = getattr(dsa, "input_rope_by_ratio", {}).get(ratio)
+        if pair is not None and pair[0].size(0) == num_tokens:
+            cos, sin = _interleaved_rope_rows(*pair, self.rope_head_dim)
+        else:
+            cos, sin = _expand_half_rope_cos_sin(cos_sin_cache.index_select(0, positions.long()))
         kernels.npu_inplace_partial_rotary_mul(q, cos, sin, self.nope_head_dim, self.rope_head_dim)
 
         if cp_ctx is not None and cp_ctx.enabled():
@@ -1071,21 +1088,9 @@ class DeepseekV4Indexer(nn.Module):
         cos_table = dsa.cos_table
         sin_table = dsa.sin_table
         if cos_table is not None and sin_table is not None and self.rope_dim > 0:
-            cos_v = cos_table.reshape(-1, cos_table.size(-1)) if cos_table.dim() > 2 else cos_table
-            sin_v = sin_table.reshape(-1, sin_table.size(-1)) if sin_table.dim() > 2 else sin_table
-            # RoPE rows are request-shaped; absolute positions cannot index them again.
-            cos_sel = cos_v.to(q_idx.dtype)
-            sin_sel = sin_v.to(q_idx.dtype)
-            # npu_inplace_partial_rotary_mul (interleave mode) expects cos/sin
-            # [M, rope_dim] in C++ interleaved format: freqs.repeat_interleave(2)
-            # (rotary_embedding_util.cpp:135-137). The half-dim cos/sin must be
-            # repeat_interleave'd to full rope_dim. Local fix only -- do NOT change
-            # the global DeepseekYarnRotaryEmbedding cache (the attention main path
-            # uses _interleave_rope_with which consumes half-dim).
-            if cos_sel.size(-1) * 2 == self.rope_dim:
-                cos_sel = cos_sel.repeat_interleave(2, dim=-1).contiguous()
-                sin_sel = sin_sel.repeat_interleave(2, dim=-1).contiguous()
-            elif cos_sel.size(-1) != self.rope_dim:
+            cos_v, sin_v = _interleaved_rope_rows(cos_table, sin_table, self.rope_dim)
+            cos_sel, sin_sel = cos_v.to(q_idx.dtype), sin_v.to(q_idx.dtype)
+            if cos_sel.size(-1) != self.rope_dim:
                 raise RuntimeError(f"QRoPE cos/sin dim mismatch: cos={cos_sel.shape}, rope_dim={self.rope_dim}")
             # In-place partial RoPE: modifies q_idx[...rope_start_dim:rope_dim]
             # via aclnnInplacePartialRotaryMul (interleave mode).
