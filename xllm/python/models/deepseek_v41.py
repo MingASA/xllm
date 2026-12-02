@@ -66,6 +66,7 @@ from xllm.python.models.deepseek_v41_engram import (
     load_quarot_gate_unrotate,
     ue8m0_to_scale,
 )
+from xllm.python.platform import current_platform
 
 if TYPE_CHECKING:
     from xllm_weight_loader import StateDict
@@ -1475,6 +1476,14 @@ def _e2m1_tables(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torc
 
 
 def _round_e2m1(x: torch.Tensor) -> torch.Tensor:
+    if x.device.type == "npu" and x.numel() >= 128 * 1024 and current_platform.get_ascend_soc_generation() == "a3":
+        # E2M1 levels are spaced by 0.5, 1 and 2 in successive magnitude ranges.
+        # Rounding to an even integer in each range also chooses the even code at every midpoint.
+        magnitude = x.abs()
+        magnitude = torch.where(magnitude < _FP4_E2M1_MAX, magnitude, _FP4_E2M1_MAX)
+        spacing = torch.where(magnitude < 2.0, 0.5, torch.where(magnitude < 4.0, 1.0, 2.0))
+        rounded = torch.round(magnitude / spacing) * spacing
+        return torch.where(x < 0, -rounded, rounded)
     positive, midpoints, even_index = _e2m1_tables(x.device)
     magnitude = x.abs().clamp(max=_FP4_E2M1_MAX)
     index = torch.searchsorted(midpoints, magnitude, right=False)
