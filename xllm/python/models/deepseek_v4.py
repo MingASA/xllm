@@ -44,6 +44,7 @@ import torch.nn.functional as F
 import torch_npu
 from xllm_kernel.ops.gemm import grouped_matmul
 from xllm_kernel.ops.moe import moe_init_routing_v2, moe_token_unpermute
+from xllm_kernel.platform import current_platform
 
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa_attention import (
@@ -1452,26 +1453,28 @@ class DeepseekV4MoE(nn.Module):
             topk_weights = topk_weights * local_mask.to(topk_weights.dtype)
 
         # 3) Expert computation with pre-selected routing (EP-sharded).
+        expert_input, token_scale = hidden, None
         if self.w4a8_dynamic:
-            # W4A8_DYNAMIC uses the same two grouped GEMMs as C++
-            # forward_expert: W4 GMM1 -> SwiGLU -> dynamic int8 -> W4 GMM2.
-            sorted_hidden, expanded_row_idx, group_list, per_token = moe_init_routing_v2(
-                hidden,
+            if hidden.device.type == "npu" and current_platform.get_ascend_soc_generation() == "a3":
+                # Quantize each token once. CANN routes its INT8 row and FP32
+                # scale together, and the shared expert can reuse that input.
+                expert_input, token_scale = kernels.dynamic_quant(hidden)
+            sorted_hidden, expanded_row_idx, group_list, input_scale = moe_init_routing_v2(
+                expert_input,
                 topk_idx.to(torch.int32),
-                scale=None,
+                scale=token_scale,
                 active_num=hidden.size(0) * topk_idx.size(-1),
                 expert_num=self.num_total_experts,
                 expert_tokens_num_type=1,
                 expert_tokens_num_flag=True,
                 active_expert_range=[self.start_expert_id, self.start_expert_id + self.num_experts_per_rank],
-                # Keep expanded activations in model dtype; C++ W4A8 path
-                # performs dynamic quantization explicitly after dispatch.
                 quant_mode=-1,
             )
-            sorted_hidden_i8, input_scale = kernels.dynamic_quant(sorted_hidden)
+            if token_scale is None:
+                sorted_hidden, input_scale = kernels.dynamic_quant(sorted_hidden)
             group_list = group_list[: self.num_experts_per_rank].to(torch.int64)
             gemm1 = grouped_matmul(
-                x=[sorted_hidden_i8],
+                x=[sorted_hidden],
                 weight=[self.experts_w13],
                 bias=[self.experts_w13_scale_bias],
                 scale=[self.experts_w13_scale],
@@ -1531,7 +1534,10 @@ class DeepseekV4MoE(nn.Module):
                 self.cfg.swiglu_limit,
             )
         # 4) Shared experts + C++-ordered TP/EP reductions.
-        shared_out = self.shared_experts(hidden)
+        if token_scale is None:
+            shared_out = self.shared_experts(hidden)
+        else:
+            shared_out = self.shared_experts.forward_quantized(expert_input, token_scale)
         if self.shared_expert_gate_is_loaded:
             shared_gate = torch.sigmoid(self.shared_expert_gate(hidden))
             shared_out = shared_gate * shared_out
