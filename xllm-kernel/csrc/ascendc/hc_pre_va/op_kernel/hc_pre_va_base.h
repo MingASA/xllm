@@ -624,9 +624,9 @@ __aicore__ void inline ProcessY(const LocalTensor<T>& yLocal,
                                 const uint32_t dim1,
                                 const uint32_t dim2,
                                 const uint32_t mixRowStride) {
-  if (dim1 == 4) {
-    // Match the four-stream collapse: retain the accumulator through each
-    // multiply-add instead of rounding four products before the reduction.
+  if (dim1 == 4 && mixRowStride != dim1) {
+    // The unshifted four-stream collapse uses fused multiply-adds. Shifted
+    // mHC below rounds each product in FP32 before reducing the four streams.
     CastTwoDim(xCastLocal, xLocal, dim0 * dim1, dim2);
     const uint32_t hidden_stride = RoundUp<float>(dim2);
     BinaryRepeatParams params;
@@ -636,30 +636,19 @@ __aicore__ void inline ProcessY(const LocalTensor<T>& yLocal,
     params.dstRepStride = DEFAULT_REPEAT_STRIDE;
     params.src0RepStride = DEFAULT_REPEAT_STRIDE;
     params.src1RepStride = 0;
-    const bool packed_mix = mixRowStride == 4;
-    if (packed_mix) {
+    for (uint32_t row = 0; row < dim0; ++row) {
       Brcb(hcBrcbLocal1,
-           mix01Local,
-           CeilDiv(dim0 * 4, 8),
+           mix01Local[row * mixRowStride],
+           1,
            {DEFAULT_BLOCK_STRIDE, DEFAULT_REPEAT_STRIDE});
       PipeBarrier<PIPE_V>();
-    }
-    for (uint32_t row = 0; row < dim0; ++row) {
-      if (!packed_mix) {
-        Brcb(hcBrcbLocal1,
-             mix01Local[row * mixRowStride],
-             1,
-             {DEFAULT_BLOCK_STRIDE, DEFAULT_REPEAT_STRIDE});
-        PipeBarrier<PIPE_V>();
-      }
       for (uint32_t stream = 0; stream < 4; ++stream) {
         for (uint32_t offset = 0; offset < dim2; offset += 64) {
           const uint32_t remaining = dim2 - offset;
           const uint64_t count = remaining < 64 ? remaining : 64;
           auto destination = yCastLocal[row * hidden_stride + offset];
           auto source = xCastLocal[(row * 4 + stream) * hidden_stride + offset];
-          auto weight =
-              hcBrcbLocal1[(packed_mix ? row * 4 * 8 : 0) + stream * 8];
+          auto weight = hcBrcbLocal1[stream * 8];
           if (stream == 0) {
             Mul(destination, source, weight, count, 1, params);
           } else {

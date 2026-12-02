@@ -129,6 +129,8 @@ class HcPreVaMembaseKSplitCorePart1 {
           mmParams.isLastK =
               kGmBaseOffset + tilingData->cvLoopKSize >= kGmEndOffset;
           mmParams.isFirstK = kGmBaseOffset == kGmStartOffset;
+          // Shifted mHC carries this projection into the next sublayer in FP32.
+          mmParams.useHf32 = tilingData->hasPreMix == 0;
 
           cubeCompute_.WaitBL1Mte1ToMte2Flag();
           cubeCompute_.CopyInB1(

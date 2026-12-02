@@ -46,6 +46,7 @@ struct MmParams {
   uint64_t xWsKSize;
   bool isLastK;
   bool isFirstK;
+  bool useHf32;
 };
 #define HC_PRE_VA_CUBE_COMPUTE_TEMPLATE_PARAM template <bool enableSquareSum>
 
@@ -549,7 +550,7 @@ __aicore__ inline void HC_PRE_VA_CUBE_COMPUTE_TEMPLATE_CLASS::MmadAB(
     const MmParams& mmParams) {
   SetFlag<HardEvent::MTE1_M>(MTE1_M_EVENT);
   WaitFlag<HardEvent::MTE1_M>(MTE1_M_EVENT);
-  AscendC::SetHF32Mode(1);
+  AscendC::SetHF32Mode(mmParams.useHf32);
   AscendC::SetHF32TransMode(1);
   MmadParams mmadParams;
   mmadParams.m = CeilAlign(mmParams.curML1, BLOCK_CUBE);
