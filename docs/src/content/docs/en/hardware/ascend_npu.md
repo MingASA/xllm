@@ -173,6 +173,12 @@ All three 122B configurations passed the same 30 of 32 HumanEval cases through b
 
 On one 64 GiB 910C die, all three Qwen3-30B-A3B configurations used the same BF16 row-parallel weight loading adaptation, a 1 GiB cache budget, and a decode limit of 8. The client submitted 48 ShareGPT requests with 128 output tokens each. All three reached 8 sequences. Native BF16 experienced preemption and averaged 6.82 sequences per decode step. Both INT8 versions averaged 8. Output throughput was 128.28 tok/s for this revision, 126.56 for previous INT8, and 115.27 for BF16. At concurrency 4 the corresponding results were 71.03, 73.48, and 72.10 tok/s.
 
+### DeepSeek V4.1-Flash on Ascend 910C
+
+The text model uses xLLM's CSA2 cache layout. The BF16 shifted mHC path passes the previous sublayer's mixing coefficients to the A3 kernel and keeps the new projection in FP32. With CANN 9.1, paired device profiles of the first fused implementation and the FP32 revision measured 34.27 and 30.33 µs at one token, 192.04 and 170.09 µs at 512 tokens, and 337.26 and 297.92 µs at 1,024 tokens. Each value combines two same-die launches with 12 measured calls per size in each launch.
+
+The complete first decoder block, using all 384 published experts and the model's native attention, preserved the native top-six expert set on all 1,325 tested prefill and decode rows. For the original-weight expert path on a single EP16 partition, reusing the valid route indices for both weight packing and CANN finalization reduced registered FFN graph time from 1,734.49 to 1,613.46 µs at 1,024 tokens versus the finalization-only revision. The two versions produced bitwise-identical FFN outputs. W4A8 and W8A8 exports use their own quantized expert implementation.
+
 ## Verify the service
 
 In another shell, wait for model loading to finish and query the rank-0 service (port `8010` in this example):
