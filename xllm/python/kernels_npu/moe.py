@@ -482,6 +482,20 @@ def grouped_moe_bf16(
         output_dtype=hidden_states.dtype,
     )
     if router_weight_before_down:
+        if current_platform.get_ascend_soc_generation() == "a3":
+            # Mode 3 skips -1 routes and addresses the first two dimensions as
+            # flat packed rows. K capacity groups satisfy CANN's E >= K bound.
+            indices = torch.where(local_expert_mask.flatten(), expanded_row_idx.abs(), -1)
+            return torch_npu.npu_moe_finalize_routing(
+                expert_output.float().view(topk_ids.size(1), topk_ids.size(0), -1),
+                None,
+                None,
+                None,
+                local_expert_mask.float(),
+                indices,
+                None,
+                drop_pad_mode=3,
+            )
         # Grouped GEMM leaves padding uninitialized; clear it before unpermute to avoid NaNs.
         valid = torch.arange(expert_output.shape[0], device=expert_output.device) < group_list.sum()
         expert_output = torch.where(valid.unsqueeze(-1), expert_output, 0).float()
