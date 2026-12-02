@@ -179,6 +179,10 @@ The text model uses xLLM's CSA2 cache layout. The BF16 shifted mHC path passes t
 
 The complete first decoder block, using all 384 published experts and the model's native attention, preserved the native top-six expert set on all 1,325 tested prefill and decode rows. For the original-weight expert path on a single EP16 partition, reusing the valid route indices for both weight packing and CANN finalization reduced registered FFN graph time from 1,734.49 to 1,613.46 µs at 1,024 tokens versus the finalization-only revision. The two versions produced bitwise-identical FFN outputs. W4A8 and W8A8 exports use their own quantized expert implementation.
 
+On the public V4.1-Flash W4A8 export, the A3 path uses CANN ClippedSwiglu and quantizes each token before dispatch to the routed and shared experts. Reusing these inputs reduced full FFN graph time on one EP8 partition from 1,408 to 1,332 µs at 1,024 tokens. At one token it went from 343 to 347 µs. At the service level, native xLLM and revision `bc60eb3cb` on the same eight dies delivered 5.517 and 5.867 output tokens/s for 16 ShareGPT requests with 24 output tokens each. Both averaged 7.83 active decode sequences and peaked at 8. Median TTFT was 6.48 and 6.81 s, and P95 TTFT was 17.14 and 15.60 s. Each used one eager launch, TP8/EP8, 4 GiB of cache per rank and identical host placement for the layer 14 Engram table.
+
+For the separate V4-Flash-0731 W8A8 model, xLLM reuses interleaved rotary rows across the 43 decoder layers within each forward. With the existing ACL Graph path and shared-expert fusion enabled on both sides, this change raised ShareGPT throughput at actual concurrency 1 from 8.245 to 8.808 output tokens/s. On 4K GovReport at actual peak concurrency 4 and 12 the rates rose from 7.049 to 7.512 and from 10.463 to 11.022. Each configuration used a separate TP8/EP8 service launch on the same eight 910C dies.
+
 ## Verify the service
 
 In another shell, wait for model loading to finish and query the rank-0 service (port `8010` in this example):
