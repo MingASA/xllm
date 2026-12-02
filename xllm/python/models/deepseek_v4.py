@@ -44,7 +44,6 @@ import torch.nn.functional as F
 import torch_npu
 from xllm_kernel.ops.gemm import grouped_matmul
 from xllm_kernel.ops.moe import moe_init_routing_v2, moe_token_unpermute
-from xllm_kernel.platform import current_platform
 
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa_attention import (
@@ -72,6 +71,7 @@ from xllm.python.models.deepseek_v32 import (
     DeepseekV3MLP,
     DeepseekYarnRotaryEmbedding,
     W8A8DynamicLinear,
+    _a3_clipped_swiglu,
     _tp_rank_from_device,
 )
 
@@ -1484,10 +1484,8 @@ class DeepseekV4MoE(nn.Module):
             )[0]
             limit = self.cfg.swiglu_limit
             clipped = 0.0 < limit < 1_000_000.0
-            if clipped and gemm1.device.type == "npu" and current_platform.get_ascend_soc_generation() == "a3":
-                # CANN computes the clipped gate in FP32 and rounds once to BF16 before dynamic quantization.
-                act = torch_npu.npu_clipped_swiglu(gemm1, dim=-1, alpha=1.0, limit=limit, bias=0.0, interleaved=False)
-            else:
+            act = _a3_clipped_swiglu(gemm1, limit) if clipped else None
+            if act is None:
                 gate, up = gemm1.chunk(2, dim=-1)
                 gate, up = gate.float(), up.float()
                 if clipped:

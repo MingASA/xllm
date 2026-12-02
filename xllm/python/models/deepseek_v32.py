@@ -30,6 +30,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from xllm_kernel.ops.gemm import matmul_ein_sum, matmul_ein_sum_out
+from xllm_kernel.platform import current_platform
 
 from xllm.python import distributed, kernels
 from xllm.python.attention.backend import (
@@ -659,9 +660,21 @@ class W8A8DynamicLinear(nn.Module):
         )
 
 
+def _a3_clipped_swiglu(x: torch.Tensor, limit: float) -> torch.Tensor | None:
+    if x.device.type == "npu" and x.dtype == torch.bfloat16 and current_platform.get_ascend_soc_generation() == "a3":
+        import torch_npu
+
+        # CANN computes in FP32 and rounds once to BF16 before dynamic quantization.
+        return torch_npu.npu_clipped_swiglu(x, dim=-1, alpha=1.0, limit=limit, bias=0.0, interleaved=False)
+    return None
+
+
 def _swiglu_with_clamp(x: torch.Tensor, limit: float) -> torch.Tensor:
-    gate, up = x.chunk(2, dim=-1)
     if 0.0 < limit < 1_000_000.0:
+        fused = _a3_clipped_swiglu(x, limit)
+        if fused is not None:
+            return fused
+        gate, up = x.chunk(2, dim=-1)
         gate = gate.float().clamp_max(limit)
         up = up.float().clamp(min=-limit, max=limit)
         return (torch.nn.functional.silu(gate) * up).to(x.dtype)
