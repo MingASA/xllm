@@ -44,6 +44,7 @@ import torch.nn.functional as F
 import torch_npu
 from xllm_kernel.ops.gemm import grouped_matmul
 from xllm_kernel.ops.moe import moe_init_routing_v2, moe_token_unpermute
+from xllm_kernel.platform import current_platform
 
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa_attention import (
@@ -1481,24 +1482,19 @@ class DeepseekV4MoE(nn.Module):
                 group_list=group_list,
                 output_dtype=torch.bfloat16,
             )[0]
-            gate, up = gemm1.chunk(2, dim=-1)
-            # Match xllm::layer::Activation::swiglu_with_clamp: perform
-            # clamp/SILU/multiply in FP32, then cast back to GEMM1 dtype.
-            activation_dtype = gemm1.dtype
-            gate = gate.float()
-            up = up.float()
             limit = self.cfg.swiglu_limit
-            if 0.0 < limit < 1_000_000.0:
-                gate = gate.clamp_max(limit)
-                up = up.clamp(min=-limit, max=limit)
-            silu = F.silu if in_acl_graph() else torch_npu.npu_silu
-            act = (silu(gate) * up).to(activation_dtype)
-            # C++ FusedMoE normalizes the fused SwiGLU result to the dtype
-            # accepted by dynamic_quant before producing the W4A8 GEMM2
-            # activation scale. Keep this explicit so the Python path does
-            # not depend on the backend's implicit promotion rules.
-            if act.dtype != torch.bfloat16:
-                act = act.to(torch.bfloat16)
+            clipped = 0.0 < limit < 1_000_000.0
+            if clipped and gemm1.device.type == "npu" and current_platform.get_ascend_soc_generation() == "a3":
+                # CANN computes the clipped gate in FP32 and rounds once to BF16 before dynamic quantization.
+                act = torch_npu.npu_clipped_swiglu(gemm1, dim=-1, alpha=1.0, limit=limit, bias=0.0, interleaved=False)
+            else:
+                gate, up = gemm1.chunk(2, dim=-1)
+                gate, up = gate.float(), up.float()
+                if clipped:
+                    gate = gate.clamp_max(limit)
+                    up = up.clamp(min=-limit, max=limit)
+                silu = F.silu if in_acl_graph() else torch_npu.npu_silu
+                act = (silu(gate) * up).to(torch.bfloat16)
             act_i8, act_scale = kernels.dynamic_quant(act)
             gemm2 = grouped_matmul(
                 x=[act_i8],
