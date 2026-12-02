@@ -167,6 +167,8 @@ For BF16 Qwen3.5-family MoE weights on 910C, small routed batches can pass spars
 
 With the same expert implementation and 3 GiB per rank on TP4, 96 GovReport requests of 8192 input and 256 output tokens each reached a peak unpadded decode batch of 19 with BF16 KV and 38 with INT8 KV. Throughput rose from 350.80 to 403.60 output tokens/s while median TPOT increased from 37.53 to 53.79 ms. Both used 94 linear-state slots, client concurrency 64 and a server limit of 48. With 66 slots the throughput was 436.29 and 424.40 output tokens/s, respectively.
 
+On 910C TP8, Qwen3.5-122B-A10B used its original BF16 weights and a 3 GiB cache budget per rank. The client submitted 56 GovReport requests at concurrency 48, each with 8192 input and 128 output tokens. Peak decode batches were 16 for native BF16 KV, 32 for the previous INT8 implementation (`c47456917`), and 32 for this INT8 revision. Output throughput was 185.99, 203.02, and 200.15 tok/s respectively. From native BF16 to this revision, median TTFT fell from 15.85 to 10.71 s and median TPOT rose from 50.60 to 85.44 ms. On ShareGPT at actual decode peaks of 1, 4, and 16, output throughput improved by 4.12%, 2.16%, and 1.35% over the previous INT8 implementation. Each TP8 configuration used one independent service launch.
+
 ## Verify the service
 
 In another shell, wait for model loading to finish and query the rank-0 service (port `8010` in this example):
