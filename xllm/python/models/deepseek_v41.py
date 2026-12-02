@@ -305,6 +305,29 @@ def _hc_split_sinkhorn(
 
 
 class DeepseekV41HyperConnection(_DeepseekHyperConnection):
+    def __init__(self, cfg: DeepseekV41Config, device: torch.device) -> None:
+        super().__init__(cfg, device)
+        self._shifted_pre = None
+        if device.type == "npu" and self.hc_mult == 4 and self.sinkhorn_iters > 0:
+            from xllm_kernel.ops.hyper_connection import get_shifted_hc_pre
+
+            self._shifted_pre = get_shifted_hc_pre()
+
+    def prepare_sublayer(
+        self,
+        x: torch.Tensor,
+        pre_mix: torch.Tensor,
+        hc_fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._shifted_pre is not None and x.dtype == torch.bfloat16 and x.numel():
+            return self._shifted_pre(
+                x, hc_fn, hc_scale, hc_base, pre_mix, self.sinkhorn_iters, self.norm_eps, self.hc_eps
+            )
+        pre, post, comb = self.hc_mixes(x, hc_fn, hc_scale, hc_base)
+        return self.hc_pre(x, pre_mix), pre, post, comb
+
     def hc_mixes(
         self,
         x: torch.Tensor,
@@ -749,19 +772,17 @@ class DeepseekV41DecoderLayer(nn.Module):
                 engram_mask,
             )
         residual = hidden
-        attn_pre, attn_post, attn_comb = self.hc.hc_mixes(
-            hidden, self.hc.hc_attn_fn, self.hc.hc_attn_scale, self.hc.hc_attn_base
+        x, attn_pre, attn_post, attn_comb = self.hc.prepare_sublayer(
+            hidden, pre_mix, self.hc.hc_attn_fn, self.hc.hc_attn_scale, self.hc.hc_attn_base
         )
-        x = self.hc.hc_pre(hidden, pre_mix)
         x = self.input_layernorm(x)
         x = self.self_attn(x, positions, cos_sin_cache)
         hidden = self.hc.hc_post(x, residual, attn_post, attn_comb)
 
         residual = hidden
-        ffn_pre, ffn_post, ffn_comb = self.hc.hc_mixes(
-            hidden, self.hc.hc_ffn_fn, self.hc.hc_ffn_scale, self.hc.hc_ffn_base
+        x, ffn_pre, ffn_post, ffn_comb = self.hc.prepare_sublayer(
+            hidden, attn_pre, self.hc.hc_ffn_fn, self.hc.hc_ffn_scale, self.hc.hc_ffn_base
         )
-        x = self.hc.hc_pre(hidden, attn_pre)
         x = self.post_attention_layernorm(x)
         x = self.mlp(x, input_ids) if isinstance(self.mlp, (DeepseekV41MoE, DeepseekV4MoE)) else self.mlp(x)
         hidden = self.hc.hc_post(x, residual, ffn_post, ffn_comb)

@@ -1363,6 +1363,25 @@ def test_swa_window_lower_bound_is_per_query() -> None:
 
 
 @npu_only
+def test_shifted_mhc_uses_incoming_pre_and_returns_next_mix() -> None:
+    torch.manual_seed(4107)
+    device = _active_device()
+    cfg = DeepseekV41Config.from_dict(_DSV41_TINY_CONFIG)
+    hc = dq.DeepseekV41HyperConnection(cfg, device)
+    fn = torch.randn_like(hc.hc_attn_fn) * 0.01
+    scale = torch.ones_like(hc.hc_attn_scale)
+    base = torch.randn_like(hc.hc_attn_base)
+    streams = cfg.hc_mult
+    for rows in (0, 7):
+        x = torch.randn(rows, streams, cfg.hidden_size, dtype=torch.bfloat16, device=device)
+        previous = torch.rand(rows, streams, device=device)
+        y, *coefficients = hc.prepare_sublayer(x, previous, fn, scale, base)
+        torch.testing.assert_close(y, hc.hc_pre(x, previous), rtol=0.008, atol=1e-5)
+        for actual, expected in zip(coefficients, hc.hc_mixes(x, fn, scale, base), strict=True):
+            torch.testing.assert_close(actual, expected, rtol=3e-4, atol=3e-4)
+
+
+@npu_only
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("num_tokens", [0, 1, 7])
 def test_hc_post_preserves_v41_matrix_orientation(dtype: torch.dtype, num_tokens: int) -> None:

@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from functools import cache
+from typing import TYPE_CHECKING, Callable
 
 from xllm_kernel.catalog import BackendModule, Operation
 from xllm_kernel.platform import PlatformEnum
@@ -46,6 +47,19 @@ def hc_pre(
     return HC_PRE_OPERATION.get_prepared().function(
         x, hc_fn, hc_scale, hc_base, hc_mult, hc_sinkhorn_iters, norm_eps, hc_eps
     )
+
+
+@cache
+def get_shifted_hc_pre() -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None:
+    """Return the shifted mHC overload when the installed A3 operator implements it."""
+    import torch
+
+    from xllm_kernel import _ascendc_opp  # noqa: F401
+
+    available = getattr(torch.ops.xllm_kernel, "has_shifted_hc_pre", None)
+    if available is not None and available():
+        return torch.ops.xllm_kernel.hc_pre.shifted
+    return None
 
 
 def hc_post(x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:

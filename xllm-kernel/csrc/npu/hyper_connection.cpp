@@ -156,6 +156,49 @@ PreOutput hc_pre(const torch::Tensor& x,
   return {output.to(x.scalar_type()), post, comb};
 }
 
+// V4.1 collapses x with the previous sublayer's pre_mix and carries the new
+// coefficients forward. Both tensors are optional operands of the A3 kernel.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+hc_pre_shifted(const torch::Tensor& x,
+               const torch::Tensor& hc_fn,
+               const torch::Tensor& hc_scale,
+               const torch::Tensor& hc_base,
+               const torch::Tensor& pre_mix,
+               int64_t sinkhorn_iters,
+               double norm_eps,
+               double hc_eps) {
+  TORCH_CHECK(x.dim() == 3 && x.size(1) == 4 && x.numel() > 0 &&
+                  x.scalar_type() == torch::kBFloat16 &&
+                  pre_mix.sizes() == x.sizes().slice(0, 2) &&
+                  pre_mix.scalar_type() == torch::kFloat32 &&
+                  pre_mix.device() == x.device(),
+              "invalid shifted mHC input");
+  const torch::DeviceGuard guard(x.device());
+  const int64_t streams = x.size(1);
+  auto output = torch::empty({x.size(0), x.size(2)}, x.options());
+  auto pre = torch::empty(pre_mix.sizes(), pre_mix.options());
+  auto post = torch::empty_like(pre);
+  auto comb = torch::empty({x.size(0), streams, streams}, pre.options());
+  const auto residual = x.contiguous();
+  const std::optional<torch::Tensor> previous{pre_mix.contiguous()};
+  const std::optional<torch::Tensor> next{pre};
+  EXEC_NPU_CMD_EXT(aclnnXllmKernelHcPreVa,
+                   residual,
+                   hc_fn,
+                   hc_scale,
+                   hc_base,
+                   previous,
+                   streams,
+                   sinkhorn_iters,
+                   hc_eps,
+                   norm_eps,
+                   output,
+                   post,
+                   comb,
+                   next);
+  return {output, pre, post, comb};
+}
+
 torch::Tensor hc_post(const torch::Tensor& x,
                       const torch::Tensor& residual,
                       const torch::Tensor& post,
@@ -189,6 +232,11 @@ torch::Tensor hc_post(const torch::Tensor& x,
 }
 
 TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
+  m.def("has_shifted_hc_pre() -> bool", TORCH_FN(has_hc_pre_va));
+  m.def(
+      "hc_pre.shifted(Tensor x, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, "
+      "Tensor pre_mix, int sinkhorn_iters, float norm_eps, float hc_eps) -> "
+      "(Tensor, Tensor, Tensor, Tensor)");
   m.def("prepare_ascendc_hyper_connection() -> ()",
         TORCH_FN(prepare_ascendc_hyper_connection));
   m.def(
@@ -201,6 +249,7 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
 
 TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
   m.impl("hc_pre", TORCH_FN(hc_pre));
+  m.impl("hc_pre.shifted", TORCH_FN(hc_pre_shifted));
   m.impl("hc_post", TORCH_FN(hc_post));
 }
 
