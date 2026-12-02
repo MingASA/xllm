@@ -169,6 +169,10 @@ With the same expert implementation and 3 GiB per rank on TP4, 96 GovReport requ
 
 On 910C TP8, Qwen3.5-122B-A10B used its original BF16 weights and a 3 GiB cache budget per rank. The client submitted 56 GovReport requests at concurrency 48, each with 8192 input and 128 output tokens. Peak decode batches were 16 for native BF16 KV, 32 for the previous INT8 implementation (`c47456917`), and 32 for this INT8 revision. Output throughput was 185.99, 203.02, and 200.15 tok/s respectively. From native BF16 to this revision, median TTFT fell from 15.85 to 10.71 s and median TPOT rose from 50.60 to 85.44 ms. On ShareGPT at actual decode peaks of 1, 4, and 16, output throughput improved by 4.12%, 2.16%, and 1.35% over the previous INT8 implementation. Each TP8 configuration used one independent service launch.
 
+All three 122B configurations passed the same 30 of 32 HumanEval cases through both the native client and AIPerf. In native BF16, previous INT8, and current INT8 order, strict GSM8K scores were 28/32, 28/32, and 27/32. ROUGE-L on 16 LongBench GovReport documents was 31.55, 31.27, and 31.15.
+
+On one 64 GiB 910C die, all three Qwen3-30B-A3B configurations used the same BF16 row-parallel weight loading adaptation, a 1 GiB cache budget, and a decode limit of 8. The client submitted 48 ShareGPT requests with 128 output tokens each. All three reached 8 sequences. Native BF16 experienced preemption and averaged 6.82 sequences per decode step. Both INT8 versions averaged 8. Output throughput was 128.28 tok/s for this revision, 126.56 for previous INT8, and 115.27 for BF16. At concurrency 4 the corresponding results were 71.03, 73.48, and 72.10 tok/s.
+
 ## Verify the service
 
 In another shell, wait for model loading to finish and query the rank-0 service (port `8010` in this example):
