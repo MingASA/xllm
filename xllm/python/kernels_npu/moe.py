@@ -408,6 +408,7 @@ def grouped_moe_bf16(
 ) -> torch.Tensor:
     if router_weight_before_down and hidden_states.shape[0] == 0:
         return torch.empty_like(hidden_states, dtype=torch.float32)
+    use_dropped_routes = router_weight_before_down and current_platform.get_ascend_soc_generation() == "a3"
     active_expert_range = [start_expert_id, start_expert_id + num_experts_per_rank]
     # CANN's key/value routing output supports up to 5120 experts. Each GEMM
     # stops at the first empty entry when there are fewer routes than experts.
@@ -460,10 +461,17 @@ def grouped_moe_bf16(
         if router_weight_before_down:
             local_expert_mask = (topk_ids >= active_expert_range[0]) & (topk_ids < active_expert_range[1])
             packed_weights = torch.zeros_like(topk_weights.reshape(-1))
-            # Foreign routes may alias local rows; their zeros must not overwrite packed local tokens.
-            packed_weights.scatter_add_(
-                0, expanded_row_idx.abs().long(), (topk_weights * local_expert_mask).reshape(-1)
-            )
+            if use_dropped_routes:
+                from xllm_kernel.ops.attention.dsa.indexer import scatter_nd_update
+
+                # Every local route has a unique destination. The row scatter skips -1.
+                indices = torch.where(local_expert_mask.flatten(), expanded_row_idx.abs(), -1)
+                scatter_nd_update(packed_weights.view(-1, 1), indices.view(-1, 1), topk_weights.reshape(-1, 1))
+            else:
+                # Foreign routes may alias local rows; their zeros must not overwrite packed local tokens.
+                packed_weights.scatter_add_(
+                    0, expanded_row_idx.abs().long(), (topk_weights * local_expert_mask).reshape(-1)
+                )
             activated = activated * packed_weights.unsqueeze(-1)
         activated = activated.to(hidden_states.dtype)
     else:
@@ -482,10 +490,9 @@ def grouped_moe_bf16(
         output_dtype=hidden_states.dtype,
     )
     if router_weight_before_down:
-        if current_platform.get_ascend_soc_generation() == "a3":
+        if use_dropped_routes:
             # Mode 3 skips -1 routes and addresses the first two dimensions as
             # flat packed rows. K capacity groups satisfy CANN's E >= K bound.
-            indices = torch.where(local_expert_mask.flatten(), expanded_row_idx.abs(), -1)
             return torch_npu.npu_moe_finalize_routing(
                 expert_output.float().view(topk_ids.size(1), topk_ids.size(0), -1),
                 None,
