@@ -43,6 +43,7 @@ from xllm.python.models.deepseek_v41 import (
     fp4_act_qdq_e4m3_scale,
     fp4_act_qdq_e8m0,
 )
+from xllm.python.platform import current_platform
 
 # Softmax-scale exponent base of the sparse kernel's running-max floor.
 _NEG_INF_FLOOR = -1e30
@@ -133,6 +134,8 @@ def _select_candidate_blocks(
     )
     top = blocks.topk(min(topk_blocks, num_blocks), dim=-1)
     keep = torch.zeros_like(blocks, dtype=torch.bool).scatter_(-1, top.indices, top.values > float("-inf"))
+    if score.device.type == "npu" and current_platform.get_ascend_soc_generation() == "a3":
+        return keep.unsqueeze(-1).expand(*keep.shape, block_size).flatten(-2)[..., :width]
     return keep.repeat_interleave(block_size, dim=-1)[..., :width]
 
 
@@ -142,11 +145,19 @@ def _indexer_topk(
     index_topk: int,
     offset: int,
 ) -> torch.Tensor:
-    topk = min(index_topk, score.size(-1))
-    order = torch.argsort(score, dim=-1, descending=True, stable=True)
-    idxs = order[..., :topk]
-    idxs = idxs.sort(dim=-1).values
-    finite = torch.isfinite(score.gather(-1, idxs))
+    width = score.size(-1)
+    on_a3 = score.device.type == "npu" and current_platform.get_ascend_soc_generation() == "a3"
+    if on_a3 and index_topk >= width:
+        idxs = torch.arange(width, device=score.device).expand_as(score)
+        finite = torch.isfinite(score)
+    else:
+        order = torch.argsort(score, dim=-1, descending=True, stable=True)
+        selected = order[..., :index_topk]
+        # Integer sort runs on AI CPU on A3. Every column index in this range is exact in FP32.
+        if on_a3 and width <= 2**24:
+            selected = selected.float()
+        idxs = selected.sort(dim=-1).values.long()
+        finite = torch.isfinite(score.gather(-1, idxs))
     visible = compress_lens.unsqueeze(-1)
     return torch.where((idxs < visible) & finite, idxs + offset, -1).to(torch.int32)
 
