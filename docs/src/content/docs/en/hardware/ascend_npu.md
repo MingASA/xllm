@@ -128,7 +128,7 @@ Run `xllm serve` once. The launcher assigns ranks and per-rank ports, writes `lo
 
 ### DeepSeek V4.1-Flash CSA2 on Ascend 910C
 
-The Ascend A3 CSA2 path uses vector-core column ordering and arithmetic E2M1 rounding for large tensors. Eager forwards reuse the maximum context length. Decode layers that share the same sparse indices reuse their visibility masks for the current forward. On the earlier V4.1 W4A8 TP8/EP8 experiment branch, length and mask reuse raised output throughput by 5.3–12.8% on 4K GovReport at actual concurrency 4. At ShareGPT peak 8, output throughput increased by 14.9% and P50 TPOT fell from 1,525 to 1,240 ms. P50 TTFT rose from 2.47 to 2.96 s. These figures were measured before the port to the current xLLM main.
+On Ascend A3, CSA2 uses vector-core column ordering and arithmetic E2M1 rounding for large tensors. Eager execution computes compressed KV capacity from the current forward's exact context maximum on the host. Single-token decode layers reuse a visibility mask within the current index selection when their query positions and attention layout match.
 
 ## Verify the service
 
