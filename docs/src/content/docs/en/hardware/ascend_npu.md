@@ -145,6 +145,8 @@ CANN 9.3 and Triton-Ascend are required. When TileLang is installed, the registr
 
 Bulk INT8 prefill on 910C uses CANN DynamicQuant and checks physical cache slots for continuity once per step. Full-attention layers write contiguous runs per KV head and scatter fragmented slots individually. [DeepInfer paged store design](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/layers/tilelang_ops/asc/store_kv_cache.py)
 
+On 910C, supported Qwen GQA decode graphs fuse BF16 Q/K normalization and partial mRoPE with the INT8 KV write. Batches with at most two tokens and more than two local KV heads use the separate head-parallel writer. [DeepInfer fused transform design](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/layers/tilelang_ops/asc/fused_transform.py)
+
 ## Verify the service
 
 In another shell, wait for model loading to finish and query the rank-0 service (port `8010` in this example):
