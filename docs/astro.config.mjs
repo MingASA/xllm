@@ -45,6 +45,7 @@ export default defineConfig({
 				Hero: './src/components/Hero.astro',
 				MarkdownContent: './src/components/MarkdownContent.astro',
 				PageTitle: './src/components/PageTitle.astro',
+				Sidebar: './src/components/Sidebar.astro',
 				SiteTitle: './src/components/SiteTitle.astro',
 				TwoColumnContent: './src/components/TwoColumnContent.astro',
 			},
@@ -81,6 +82,11 @@ export default defineConfig({
 							label: 'Supported Models',
 							translations: { 'zh-CN': '模型支持列表' },
 							slug: 'supported_models',
+						},
+						{
+							label: 'CLI Reference',
+							translations: { 'zh-CN': 'CLI 参考' },
+							slug: 'cli_reference',
 						},
 					],
 				},
@@ -130,6 +136,11 @@ export default defineConfig({
 					translations: { 'zh-CN': '用户指南' },
 					items: [
 						{
+							label: 'Overview',
+							translations: { 'zh-CN': '概览' },
+							slug: 'user_guide',
+						},
+						{
 							label: 'Basic Usage',
 							translations: { 'zh-CN': '基础使用' },
 							items: [
@@ -165,6 +176,7 @@ export default defineConfig({
 								'xllm_service/overview',
 								'xllm_service/getting_started',
 								'xllm_service/kv_events',
+								'xllm_service/kv_events_validation',
 							],
 						},
 					],
@@ -173,6 +185,11 @@ export default defineConfig({
 					label: 'CookBook',
 					translations: { 'zh-CN': '实践指南' },
 					items: [
+						{
+							label: 'Overview',
+							translations: { 'zh-CN': '概览' },
+							slug: 'cookbook',
+						},
 						{
 							label: 'Autoregressive Models',
 							translations: { 'zh-CN': '自回归模型' },
@@ -334,6 +351,18 @@ export default defineConfig({
 										},
 									],
 								},
+								{
+									label: 'MiniMax',
+									translations: { 'zh-CN': 'MiniMax' },
+									collapsed: true,
+									items: [
+										{
+											label: 'MiniMax-H3',
+											translations: { 'zh-CN': 'MiniMax-H3' },
+											slug: 'cookbook/diffusion_models/minimax/minimax_h3',
+										},
+									],
+								},
 							],
 						},
 					],
@@ -342,6 +371,11 @@ export default defineConfig({
 					label: 'Developer Guide',
 					translations: { 'zh-CN': '开发者指南' },
 					items: [
+						{
+							label: 'Overview',
+							translations: { 'zh-CN': '概览' },
+							slug: 'dev_guide',
+						},
 						'dev_guide/code_arch',
 						'dev_guide/dit_architecture',
 						'design/cpp_framework_python_model_architecture',
@@ -355,7 +389,6 @@ export default defineConfig({
 						'dev_guide/online_profiling',
 					],
 				},
-				{ label: 'CLI Reference', translations: { 'zh-CN': 'CLI 参考' }, slug: 'cli_reference' },
 			],
 		}),
 	],

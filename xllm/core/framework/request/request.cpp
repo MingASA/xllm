@@ -63,8 +63,9 @@ void Request::create_sequences_group() {
   sequence_params.best_of = state_.best_of;
   sequence_params.streaming = state_.stream;
   sequence_params.enable_schedule_overlap = state_.enable_schedule_overlap;
+  sequence_params.retain_first_token = state_.retain_first_token;
   sequence_params.is_graph_warmup = state_.is_graph_warmup;
-  sequence_params.bos_token_id = state_.bos_token_id;
+  sequence_params.embedding_output_layout = state_.embedding_output_layout;
   sequence_params.request_id = request_id_;
   sequence_params.sample_slots = &(state_.sample_slots);
   sequence_params.sampling_param = &(state_.sampling_param);
@@ -113,7 +114,7 @@ std::optional<double> Request::server_elapsed_seconds(
 
 bool Request::record_server_first_token(
     std::chrono::steady_clock::time_point now) {
-  if (server_ttft_seconds_.has_value() || !state_.arrival_time.has_value() ||
+  if (server_first_token_recorded_ || !state_.arrival_time.has_value() ||
       cancelled() || error_status().has_value()) {
     return false;
   }
@@ -124,9 +125,10 @@ bool Request::record_server_first_token(
   if (!has_generated_token) {
     return false;
   }
-  server_ttft_seconds_ = server_elapsed_seconds(now);
+  const double elapsed_seconds = *server_elapsed_seconds(now);
+  server_first_token_recorded_ = true;
   HISTOGRAM_OBSERVE(server_time_to_first_token_latency_milliseconds,
-                    static_cast<int64_t>(*server_ttft_seconds_ * 1000.0 + 0.5));
+                    static_cast<int64_t>(elapsed_seconds * 1000.0 + 0.5));
   return true;
 }
 
@@ -153,14 +155,14 @@ void Request::log_statistic(double total_latency,
         speculative_stats.proposed_tokens > 0) {
       std::ostringstream stream;
       stream << ", speculative_accepted_tokens: "
-             << speculative_stats.accepted_tokens
+             << speculative_stats.num_accepted_draft_tokens_
              << ", speculative_proposed_tokens: "
              << speculative_stats.proposed_tokens
              << ", speculative_verified_rounds: "
              << speculative_stats.verified_rounds;
       if (speculative_stats.proposed_tokens > 0) {
         const double acceptance_rate =
-            static_cast<double>(speculative_stats.accepted_tokens) /
+            static_cast<double>(speculative_stats.num_accepted_draft_tokens_) /
             static_cast<double>(speculative_stats.proposed_tokens);
         stream << std::fixed << std::setprecision(4)
                << ", speculative_token_acceptance_rate: " << acceptance_rate;
@@ -202,14 +204,6 @@ void Request::log_error_statistic(Status status) {
               << "status_code : " << static_cast<int32_t>(status.code()) << ", "
               << "status_msg : " << status.message();
   }
-}
-
-size_t Request::total_num_blocks() {
-  size_t num = 0;
-  for (auto& seq : sequences()) {
-    num += seq->kv_state().num_blocks(BlockType::KV);
-  }
-  return num;
 }
 
 void Request::set_cancel() {

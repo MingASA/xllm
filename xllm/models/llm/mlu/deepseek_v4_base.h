@@ -54,7 +54,7 @@ inline torch::Tensor maybe_to_device(const torch::Tensor& tensor,
   return tensor.to(device);
 }
 
-inline bool deepseek_v4_uses_mlu_graph(const ModelParamsView& input_params) {
+inline bool deepseek_v4_uses_mlu_graph(const ModelParams& input_params) {
   return ExecutionConfig::get_instance().enable_graph() &&
          input_params.enable_graph;
 }
@@ -191,7 +191,7 @@ class DeepseekV4Base {
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
-                                      ModelParamsView& input_params);
+                                      ModelParams& input_params);
 
  protected:
   // ==========================================================================
@@ -206,7 +206,7 @@ class DeepseekV4Base {
   torch::Tensor dsa_hadamard_;
 
   int64_t hc_mult_ = 1;
-  int64_t window_size_ = 128;
+  int64_t sliding_window_ = 128;
   int64_t max_position_embeddings_ = 0;
 
   std::vector<std::vector<DSACacheInfo>> caches_info_;
@@ -271,7 +271,6 @@ class DeepseekV4Base {
   void build_dsa_cache_info(const ModelArgs& model_args) {
     const std::vector<int32_t>& compress_ratios = model_args.compress_ratios();
     const int32_t base_block_size = KVCacheConfig::get_instance().block_size();
-    CHECK_GT(base_block_size, 0) << "DeepSeek V4 block_size must be positive.";
 
     std::unordered_map<DSAGroupKey, int32_t, DSAGroupKeyHash> group_key_map;
     auto register_group =
@@ -501,7 +500,7 @@ class DeepseekV4Base {
 
   template <typename Persistent>
   void init_persistent_cache_buffers(Persistent& persistent,
-                                     const ModelParamsView& input_params,
+                                     const ModelParams& input_params,
                                      int64_t num_tokens,
                                      const torch::Device& runtime_device) {
     if (!persistent.block_tables_by_group.empty()) {

@@ -15,43 +15,25 @@ limitations under the License.
 
 #include "core/framework/config/dit_config.h"
 
+#include <glog/logging.h>
+#include <google/protobuf/util/json_util.h>
+
+#include <fstream>
+#include <iterator>
+
+#include "cache_dit.pb.h"
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 
 DEFINE_int32(max_requests_per_batch, 1, "Max number of request per batch.");
 
-DEFINE_string(dit_cache_policy,
-              "TaylorSeer",
-              "The policy of dit cache(e.g. None, FBCache, TaylorSeer, "
-              "FBCacheTaylorSeer, ResidualCache).");
-
-DEFINE_int64(dit_cache_warmup_steps, 0, "The number of warmup steps.");
-
-DEFINE_int64(dit_cache_n_derivatives,
-             3,
-             "The number of derivatives to use in TaylorSeer.");
-
-DEFINE_int64(dit_cache_skip_interval_steps,
-             3,
-             "The interval steps to skip for derivative calculation.");
-
-DEFINE_double(dit_cache_residual_diff_threshold,
-              0.09,
-              "The residual difference threshold for cache reuse.");
-
-DEFINE_int64(dit_cache_start_steps,
-             5,
-             "The number of steps to skip at the start");
-
-DEFINE_int64(dit_cache_end_steps, 5, "The number of steps to skip at the end.");
-
-DEFINE_int64(dit_cache_start_blocks,
-             5,
-             "The number of blocks to skip at the start.");
-
-DEFINE_int64(dit_cache_end_blocks,
-             5,
-             "The number of blocks to skip at the end.");
+DEFINE_bool(enable_cache_dit,
+            false,
+            "Enable optional Cache-DiT for Python MiniMax-H3 and Wan2.1 eager "
+            "execution.");
+DEFINE_string(cache_dit_config,
+              "",
+              "JSON file containing Cache-DiT parameter overrides.");
 
 DEFINE_bool(dit_sp_communication_overlap,
             true,
@@ -69,6 +51,25 @@ DEFINE_bool(dit_laser_attention_enabled,
 DEFINE_string(dit_h3_task_type,
               "fl2va",
               "MiniMax-H3 task type: fl2va or ref2va.");
+
+DEFINE_bool(dit_minimax_h3_rainfusion_enabled,
+            false,
+            "Enable MiniMax-H3 RainFusion on the PyTorch Ref2VA path. Requires "
+            "A3, the Python TileLang JIT kernels, and Ref2VA TP2/SP8/VAE16; an "
+            "unmet topology fails model creation. Uses the fixed "
+            "sparse-middle-steps policy on zero-based steps [8, 36) of an "
+            "eligible 50-step request; unsupported geometries or step counts "
+            "use dense attention.");
+
+DEFINE_bool(dit_minimax_h3_vae_decoder_partition,
+            false,
+            "Partition MiniMax-H3 video VAE decoder blocks between TP2 peers "
+            "on A3 Ref2VA with TP2, SP8 and VAE16.");
+
+DEFINE_bool(dit_minimax_h3_video_vae_fp16,
+            false,
+            "Use FP16 autocast for the Python MiniMax-H3 video VAE on NPU. "
+            "Requires VAE decoder partitioning to be disabled.");
 
 DEFINE_int64(dit_generation_image_area_max,
              0,
@@ -126,19 +127,15 @@ namespace xllm {
 
 void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_requests_per_batch);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_cache_policy);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_cache_warmup_steps);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_cache_n_derivatives);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_cache_skip_interval_steps);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_cache_residual_diff_threshold);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_cache_start_steps);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_cache_end_steps);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_cache_start_blocks);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_cache_end_blocks);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_cache_dit);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(cache_dit_config);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_sp_communication_overlap);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_task_type);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_video_vae_fp16);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_rainfusion_enabled);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_vae_decoder_partition);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_image_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_enable_vae_tiling);
@@ -153,19 +150,15 @@ void DiTConfig::from_flags() {
 
 void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_requests_per_batch);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_cache_policy);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_cache_warmup_steps);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_cache_n_derivatives);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_cache_skip_interval_steps);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_cache_residual_diff_threshold);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_cache_start_steps);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_cache_end_steps);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_cache_start_blocks);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_cache_end_blocks);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_cache_dit);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(cache_dit_config);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_sp_communication_overlap);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_task_type);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_video_vae_fp16);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_rainfusion_enabled);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_vae_decoder_partition);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_image_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_enable_vae_tiling);
@@ -182,30 +175,10 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
   const DiTConfig default_config;
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, max_requests_per_batch);
-  // H3 treats an omitted policy as None, so preserve explicit default choices.
-  const auto& json_config = config::get_parsed_json_config();
-  if (dit_cache_policy() != default_config.dit_cache_policy() ||
-      config::is_flag_specified("dit_cache_policy") ||
-      (json_config &&
-       json_config->value<std::string>("dit_cache_policy").has_value())) {
-    config_json["dit_cache_policy"] = dit_cache_policy();
-  }
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_cache_warmup_steps);
+      config_json, default_config, enable_cache_dit);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_cache_n_derivatives);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_cache_skip_interval_steps);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_cache_residual_diff_threshold);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_cache_start_steps);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_cache_end_steps);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_cache_start_blocks);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_cache_end_blocks);
+      config_json, default_config, cache_dit_config);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_sp_communication_overlap);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -214,6 +187,12 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, dit_laser_attention_enabled);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_h3_task_type);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_minimax_h3_rainfusion_enabled);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_minimax_h3_vae_decoder_partition);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_minimax_h3_video_vae_fp16);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_generation_image_area_max);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -246,6 +225,23 @@ void DiTConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
+  if (!cache_dit_config().empty()) {
+    std::ifstream file(cache_dit_config());
+    CHECK(file.is_open()) << "Cannot open Cache-DiT config: "
+                          << cache_dit_config();
+    const std::string contents((std::istreambuf_iterator<char>(file)), {});
+    proto::CacheDiTParams overrides;
+    const auto status =
+        google::protobuf::util::JsonStringToMessage(contents, &overrides);
+    CHECK(status.ok()) << "Invalid Cache-DiT config: " << status.ToString();
+    cache_dit_params_.merge_from_proto(overrides);
+  }
+  if (enable_cache_dit()) {
+    CHECK_GT(cache_dit_params_.fn_compute_blocks, 0)
+        << "Cache-DiT 1.5.1 requires Fn_compute_blocks >= 1";
+  }
+  CHECK(cache_dit_params_.validation_error().empty())
+      << cache_dit_params_.validation_error();
 }
 
 }  // namespace xllm

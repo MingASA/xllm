@@ -119,10 +119,9 @@ bool configure_bundled_npu_ops() {
       ModelConfig::get_instance().model_impl());
   // Native and Python operators both need the package registered before ACL
   // initializes.
-  const fs::path kernel_vendor =
-      host.parent_path().parent_path() / "xllm_kernel/ascendc_opp/xllm_kernel";
-  const bool has_kernel_vendor = fs::is_directory(kernel_vendor);
-  if (!has_bundle && !has_kernel_vendor) {
+  const fs::path kernel_opp =
+      host.parent_path().parent_path() / "xllm_kernel/ascendc_opp";
+  if (!has_bundle && !fs::is_directory(kernel_opp)) {
     return true;
   }
   if (has_bundle &&
@@ -140,10 +139,13 @@ bool configure_bundled_npu_ops() {
   if (custom != nullptr) {
     existing = absl::StrSplit(custom, ':', absl::SkipEmpty());
   }
-  if (has_kernel_vendor &&
-      std::find(existing.begin(), existing.end(), kernel_vendor.string()) ==
-          existing.end()) {
-    existing.push_back(kernel_vendor.string());
+  for (const char* name : {"xllm_kernel", "xllm_kernel_math"}) {
+    const fs::path vendor = kernel_opp / name;
+    if (fs::is_directory(vendor) &&
+        std::find(existing.begin(), existing.end(), vendor.string()) ==
+            existing.end()) {
+      existing.push_back(vendor.string());
+    }
   }
   const char* opp = std::getenv("ASCEND_OPP_PATH");
   const fs::path system_vendors =
@@ -168,24 +170,6 @@ bool configure_bundled_npu_ops() {
 // The caller owns the interpreter and holds the GIL during initialization.
 void init_npu_python_runtime(int32_t device_index) {
   CHECK_GE(device_index, 0);
-
-  // Register fla_npu's embedded AscendC opapi (libcust_opapi) + OPP vendor
-  // dir before aclInit. The KDA forward op (aclnnChunkKdaFwd) and its kernels
-  // live in fla_npu's embedded OPP; without this registration the opapi cannot
-  // locate the kernel binary and aclnnChunkKdaFwdGetWorkspaceSize returns
-  // ACLNN_ERR_INNER_NULLPTR (561103), breaking GLM-5.3-Flash's KDA layers.
-  // Guarded so non-KDA builds without fla_npu stay unaffected.
-  {
-    py::gil_scoped_acquire gil;
-    py::exec(
-        "try:\n"
-        "    import fla_npu\n"
-        "except ModuleNotFoundError as error:\n"
-        "    if error.name != 'fla_npu':\n"
-        "        raise\n"
-        "else:\n"
-        "    fla_npu.load_ascendc_opapi_libraries()\n");
-  }
 
   const aclError acl_ret = aclInit(nullptr);
   CHECK(acl_ret == ACL_SUCCESS || acl_ret == ACL_ERROR_INTERNAL_ERROR)

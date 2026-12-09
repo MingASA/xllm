@@ -22,15 +22,18 @@ limitations under the License.
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "core/framework/config/eplb_config.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/sampling/sampling_params.h"
+#include "core/platform/npu/device_capture_lock.h"
 #include "core/runtime/worker_impl.h"
 
 namespace xllm {
@@ -54,7 +57,9 @@ class ScopedConfigValue final {
 
 ForwardOutput token_output(int32_t token_id) {
   ForwardOutput output;
-  output.sample_output.next_tokens = torch::tensor({token_id}, torch::kInt64);
+  output.sample_output.next_tokens =
+      torch::tensor({token_id}, torch::kInt64)
+          .to(torch::Device(torch::kPrivateUse1, /*index=*/0));
   return output;
 }
 
@@ -66,11 +71,11 @@ class OverlapTestWorker final : public WorkerImpl {
     MODEL_MANAGED
   };
 
-  explicit OverlapTestWorker(
-      std::vector<std::optional<ForwardOutput>> outputs,
-      bool driver = true,
-      ContinuationMode continuation_mode = ContinuationMode::CUSTOM_REBUILD,
-      EplbWorkerConfig eplb_config = {})
+  explicit OverlapTestWorker(std::vector<std::optional<ForwardOutput>> outputs,
+                             bool driver = true,
+                             ContinuationMode continuation_mode =
+                                 ContinuationMode::DEFAULT_REPLACEMENT,
+                             EplbWorkerConfig eplb_config = {})
       : OverlapTestWorker(std::move(outputs),
                           ParallelArgs(/*rank=*/driver ? 0 : 1,
                                        /*world_size=*/2,
@@ -80,15 +85,15 @@ class OverlapTestWorker final : public WorkerImpl {
                           /*speculative_decode=*/false,
                           eplb_config) {}
 
-  OverlapTestWorker(
-      std::vector<std::optional<ForwardOutput>> outputs,
-      const ParallelArgs& parallel_args,
-      ContinuationMode continuation_mode = ContinuationMode::CUSTOM_REBUILD,
-      bool speculative_decode = false,
-      EplbWorkerConfig eplb_config = {})
+  OverlapTestWorker(std::vector<std::optional<ForwardOutput>> outputs,
+                    const ParallelArgs& parallel_args,
+                    ContinuationMode continuation_mode =
+                        ContinuationMode::DEFAULT_REPLACEMENT,
+                    bool speculative_decode = false,
+                    EplbWorkerConfig eplb_config = {})
       : WorkerImpl(parallel_args,
                    torch::Device(torch::kPrivateUse1, /*index=*/0),
-                   options(speculative_decode, eplb_config),
+                   options(eplb_config),
                    /*is_input_release_deferred=*/speculative_decode &&
                        parallel_args.dp_size() > 1),
         outputs_(std::move(outputs)),
@@ -100,7 +105,6 @@ class OverlapTestWorker final : public WorkerImpl {
 
   bool init_model(ModelContext& /*context*/) override { return false; }
 
-  int32_t continuation_count() const { return continuation_count_; }
   const torch::Tensor& executed_tokens() const { return executed_tokens_; }
   const std::vector<int32_t>& executed_grammar_tokens() const {
     return executed_grammar_tokens_;
@@ -126,50 +130,27 @@ class OverlapTestWorker final : public WorkerImpl {
 
  protected:
   bool prepare_model_decode_continuation(
-      LlmForwardInput& input,
+      ForwardInput& input,
       const ForwardOutput& prior_output) override {
-    return prepare_continuation(input, prior_output);
-  }
-
-  bool prepare_model_decode_continuation(
-      VlmForwardInput& input,
-      const ForwardOutput& prior_output) override {
-    return prepare_continuation(input, prior_output);
+    if (continuation_mode_ == ContinuationMode::CUSTOM_REBUILD) {
+      input.token_ids =
+          prior_output.sample_output.next_tokens.to(torch::kInt32);
+    }
+    return continuation_mode_ != ContinuationMode::DEFAULT_REPLACEMENT;
   }
 
   std::optional<ForwardOutput> step_for_schedule_overlap(
-      const LlmForwardInput& input,
-      const std::function<void()>& prepare_sampling = {}) override {
-    return execute(input, prepare_sampling);
-  }
-
-  std::optional<ForwardOutput> step_for_schedule_overlap(
-      const VlmForwardInput& input,
+      const ForwardInput& input,
       const std::function<void()>& prepare_sampling = {}) override {
     return execute(input, prepare_sampling);
   }
 
  private:
-  static runtime::Options options(bool speculative_decode,
-                                  EplbWorkerConfig eplb_config) {
+  static runtime::Options options(EplbWorkerConfig eplb_config) {
     runtime::Options options;
     options.enable_schedule_overlap(true);
-    options.enable_speculative_decode(speculative_decode);
     options.eplb_worker_config(eplb_config);
     return options;
-  }
-
-  template <typename Input>
-  bool prepare_continuation(Input& input, const ForwardOutput& prior_output) {
-    ++continuation_count_;
-    if (continuation_mode_ == ContinuationMode::DEFAULT_REPLACEMENT) {
-      return WorkerImpl::prepare_model_decode_continuation(input, prior_output);
-    }
-    if (continuation_mode_ == ContinuationMode::CUSTOM_REBUILD) {
-      input.token_ids =
-          prior_output.sample_output.next_tokens.to(torch::kInt32);
-    }
-    return true;
   }
 
   template <typename Input>
@@ -208,7 +189,6 @@ class OverlapTestWorker final : public WorkerImpl {
   std::vector<std::optional<ForwardOutput>> outputs_;
   ContinuationMode continuation_mode_;
   size_t step_index_ = 0;
-  int32_t continuation_count_ = 0;
   torch::Tensor executed_tokens_;
   torch::Tensor executed_filter_bitmask_;
   torch::Tensor forward_prefix_tokens_;
@@ -218,6 +198,82 @@ class OverlapTestWorker final : public WorkerImpl {
   bool executed_grammar_initialized_ = false;
   std::function<void(ForwardOutput&, Stream&)> output_hook_;
 };
+
+class GraphPreparationTestWorker final : public WorkerImpl {
+ public:
+  explicit GraphPreparationTestWorker(const runtime::Options& options)
+      : WorkerImpl(ParallelArgs(/*rank=*/0,
+                                /*world_size=*/1,
+                                /*dp_size=*/1,
+                                /*process_group=*/nullptr),
+                   torch::Device(torch::kPrivateUse1, /*index=*/0),
+                   options) {
+    dtype_ = torch::kFloat32;
+  }
+
+  bool init_model(ModelContext& /*context*/) override { return false; }
+
+  using WorkerImpl::can_prepare_without_compute_stream_wait;
+  bool preparation_held_capture_lock() const { return capture_lock_held_; }
+
+ protected:
+  void prepare_model_input(ForwardInput& /*input*/) override {
+    observe_capture_lock();
+  }
+
+ private:
+  void observe_capture_lock() {
+    // Probe from another thread: trying to lock a mutex owned by this thread
+    // would be undefined behavior.
+    capture_lock_held_ =
+        std::async(std::launch::async, [this] {
+          std::unique_lock<std::mutex> lock(
+              npu::DeviceCaptureLock::get_instance().get_lock(device_.index()),
+              std::try_to_lock);
+          return !lock.owns_lock();
+        }).get();
+  }
+
+  bool capture_lock_held_ = false;
+};
+
+TEST(ScheduleOverlapTest, PreparationUsesInstanceGraphMode) {
+  for (const bool enable_graph : {false, true}) {
+    SCOPED_TRACE(enable_graph);
+    ScopedConfigValue<bool> global_graph(
+        ExecutionConfig::get_instance().enable_graph(), !enable_graph);
+    for (const bool double_buffer : {false, true}) {
+      SCOPED_TRACE(double_buffer);
+      ScopedConfigValue<bool> global_double_buffer(
+          ExecutionConfig::get_instance().enable_graph_double_buffer(),
+          !double_buffer);
+      for (const std::string backend : {"llm", "vlm"}) {
+        SCOPED_TRACE(backend);
+        runtime::Options options;
+        options.backend(backend)
+            .enable_graph(enable_graph)
+            .enable_graph_double_buffer(double_buffer);
+        GraphPreparationTestWorker worker(options);
+        options.enable_graph(!enable_graph)
+            .enable_graph_double_buffer(!double_buffer);
+        EXPECT_EQ(worker.can_prepare_without_compute_stream_wait(),
+                  enable_graph && double_buffer);
+        ForwardInput llm_input;
+        worker.prepare_work_before_execute(ForwardInput(),
+                                           llm_input,
+                                           /*prepare_stream=*/nullptr,
+                                           /*record_ready_event=*/false);
+        EXPECT_EQ(worker.preparation_held_capture_lock(), enable_graph);
+        ForwardInput vlm_input(/*is_multimodal=*/true);
+        worker.prepare_work_before_execute(ForwardInput(/*is_multimodal=*/true),
+                                           vlm_input,
+                                           /*prepare_stream=*/nullptr,
+                                           /*record_ready_event=*/false);
+        EXPECT_EQ(worker.preparation_held_capture_lock(), enable_graph);
+      }
+    }
+  }
+}
 
 template <typename Input>
 Input step_input(bool decode,
@@ -271,47 +327,35 @@ void expect_rejected_json_continuation(torch::Tensor prior_tokens) {
 template <typename Input>
 class ScheduleOverlapTest : public ::testing::Test {};
 
-using ForwardInputTypes = ::testing::Types<LlmForwardInput, VlmForwardInput>;
+using ForwardInputTypes = ::testing::Types<ForwardInput>;
 TYPED_TEST_SUITE(ScheduleOverlapTest, ForwardInputTypes);
 
-TYPED_TEST(ScheduleOverlapTest, DecodeWithoutPriorTokensSkipsContinuation) {
-  OverlapTestWorker worker({token_output(17)});
-  auto step = worker.step_async(step_input<TypeParam>(/*decode=*/true));
-  ASSERT_TRUE(std::move(step).get().has_value());
-  EXPECT_EQ(worker.continuation_count(), 0);
-  EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 7);
-  worker.get_last_step_result();
-}
-
-TYPED_TEST(ScheduleOverlapTest, PrefillIgnoresPriorContinuation) {
-  OverlapTestWorker worker({token_output(17), token_output(23)});
-  auto first = worker.step_async(step_input<TypeParam>(/*decode=*/false));
-  ASSERT_TRUE(std::move(first).get().has_value());
-  worker.get_last_step_result();
-
-  auto second = worker.step_async(step_input<TypeParam>(/*decode=*/false));
-  ASSERT_TRUE(std::move(second).get().has_value());
-  EXPECT_EQ(worker.continuation_count(), 0);
-  EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 7);
-  worker.get_last_step_result();
-}
-
-TYPED_TEST(ScheduleOverlapTest, ConsumedResultRemainsAvailableForContinuation) {
-  OverlapTestWorker worker({token_output(17), token_output(23)});
-  auto first = worker.step_async(step_input<TypeParam>(/*decode=*/false));
+TEST(ScheduleOverlapContinuationTest,
+     ConsumedResultRemainsAvailableForRebuild) {
+  OverlapTestWorker worker({token_output(/*token_id=*/17),
+                            token_output(/*token_id=*/23),
+                            token_output(/*token_id=*/41)},
+                           /*driver=*/true,
+                           OverlapTestWorker::ContinuationMode::CUSTOM_REBUILD);
+  auto first = worker.step_async(step_input<ForwardInput>(/*decode=*/false));
   ASSERT_TRUE(std::move(first).get().has_value());
   ASSERT_EQ(worker.get_last_step_result()
                 .sample_output.next_tokens.template item<int64_t>(),
             17);
 
-  auto second = worker.step_async(
-      step_input<TypeParam>(/*decode=*/true, /*token_id=*/-1));
+  auto second = worker.step_async(step_input<ForwardInput>(/*decode=*/false));
   ASSERT_TRUE(std::move(second).get().has_value());
-  EXPECT_EQ(worker.continuation_count(), 1);
-  EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 17);
-  EXPECT_EQ(worker.get_last_step_result()
+  EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 7);
+  ASSERT_EQ(worker.get_last_step_result()
                 .sample_output.next_tokens.template item<int64_t>(),
             23);
+
+  auto third = worker.step_async(step_input<ForwardInput>(/*decode=*/true));
+  ASSERT_TRUE(std::move(third).get().has_value());
+  EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 23);
+  EXPECT_EQ(worker.get_last_step_result()
+                .sample_output.next_tokens.template item<int64_t>(),
+            41);
 }
 
 TYPED_TEST(ScheduleOverlapTest,
@@ -332,7 +376,6 @@ TYPED_TEST(ScheduleOverlapTest,
   input.token_ids = torch::tensor({-2, 9, -1}, torch::kInt32);
   auto second = worker.step_async(input);
   ASSERT_TRUE(std::move(second).get().has_value());
-  EXPECT_EQ(worker.continuation_count(), 1);
   EXPECT_EQ(worker.executed_tokens().device(), device);
   EXPECT_TRUE(torch::equal(worker.executed_tokens().to(torch::kCPU),
                            torch::tensor({23, 9, 17}, torch::kInt32)));
@@ -357,7 +400,6 @@ TYPED_TEST(ScheduleOverlapTest, ModelManagedContinuationPreservesModelInput) {
   const auto output = std::move(second).get();
   ASSERT_TRUE(output.has_value());
   EXPECT_TRUE(output->json_object_errors.empty());
-  EXPECT_EQ(worker.continuation_count(), 1);
   EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), -1);
   EXPECT_EQ(worker.executed_grammar_tokens(), std::vector<int32_t>({0}));
   EXPECT_EQ(input.token_ids.template item<int32_t>(), -1);
@@ -463,7 +505,6 @@ TYPED_TEST(ScheduleOverlapTest, EmptyStepClearsPriorContinuation) {
   auto next = worker.step_async(
       step_input<TypeParam>(/*decode=*/true, /*token_id=*/-1));
   ASSERT_TRUE(std::move(next).get().has_value());
-  EXPECT_EQ(worker.continuation_count(), 0);
   EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), -1);
   worker.get_last_step_result();
 }
@@ -508,7 +549,6 @@ TYPED_TEST(ScheduleOverlapTest, ConstrainedDecodeRejectsUnrelatedPriorResult) {
   auto step = worker.step_async(input);
   const auto output = std::move(step).get();
   ASSERT_TRUE(output.has_value());
-  EXPECT_EQ(worker.continuation_count(), 0);
   EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 0);
   EXPECT_FALSE(worker.executed_grammar_initialized());
   ASSERT_EQ(output->json_object_errors.size(), 1U);
@@ -532,7 +572,6 @@ TYPED_TEST(ScheduleOverlapTest, ConstrainedContinuationAdvancesGrammar) {
   const auto output = std::move(step).get();
   ASSERT_TRUE(output.has_value());
   EXPECT_TRUE(output->json_object_errors.empty());
-  EXPECT_EQ(worker.continuation_count(), 1);
   EXPECT_EQ(worker.executed_grammar_tokens(), std::vector<int32_t>({0}));
   EXPECT_TRUE(input.json_object_states.front().snapshot().token_ids.empty());
   worker.get_last_step_result();
@@ -560,7 +599,6 @@ TYPED_TEST(ScheduleOverlapTest, NewConstrainedSequenceStartsWithoutPriorRow) {
   ASSERT_TRUE(worker.executed_filter_bitmask().defined());
   EXPECT_TRUE(torch::equal(worker.executed_filter_bitmask().to(torch::kCPU),
                            torch::tensor({{1 << 0}}, torch::kInt32)));
-  EXPECT_EQ(worker.continuation_count(), 1);
   worker.get_last_step_result();
 }
 
@@ -589,30 +627,27 @@ TYPED_TEST(ScheduleOverlapTest, MixedConstrainedSequencesAdvancePriorRow) {
   ASSERT_TRUE(worker.executed_filter_bitmask().defined());
   EXPECT_TRUE(torch::equal(worker.executed_filter_bitmask().to(torch::kCPU),
                            torch::tensor({{1 << 1}, {1 << 0}}, torch::kInt32)));
-  EXPECT_EQ(worker.continuation_count(), 1);
   worker.get_last_step_result();
 }
 
 TYPED_TEST(ScheduleOverlapTest,
            SamplingHistoryFollowsReorderedSequenceRowsAfterForward) {
-  for (const torch::Device& device :
-       {torch::Device(torch::kCPU),
-        torch::Device(torch::kPrivateUse1, /*index=*/0)}) {
-    SCOPED_TRACE(device.str());
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  for (const torch::Device& prior_device :
+       {torch::Device(torch::kCPU), device}) {
+    SCOPED_TRACE(prior_device.str() + " -> " + device.str());
     ForwardOutput prior_output;
     prior_output.sample_output.next_tokens =
-        torch::tensor({{2, -1}, {1, 1}}, torch::kInt64).to(device);
+        torch::tensor({{2, -1}, {1, 1}}, torch::kInt64).to(prior_device);
     OverlapTestWorker worker(
         {std::move(prior_output), token_output(7)},
         /*driver=*/true,
         OverlapTestWorker::ContinuationMode::MODEL_MANAGED);
-    if (!device.is_cpu()) {
-      worker.set_output_hook([](ForwardOutput& output, Stream& stream) {
-        auto guard = stream.set_stream_guard();
-        output.ready_event = stream.record_event();
-        CHECK(output.ready_event != nullptr);
-      });
-    }
+    worker.set_output_hook([](ForwardOutput& output, Stream& stream) {
+      auto guard = stream.set_stream_guard();
+      output.ready_event = stream.record_event();
+      CHECK(output.ready_event != nullptr);
+    });
     auto initial_input = step_input<TypeParam>(/*decode=*/false);
     initial_input.input_params.embedding.request_ids = {"first", "second"};
     initial_input.sample_sequence_ids = {"first#0", "second#0"};
@@ -642,18 +677,16 @@ TYPED_TEST(ScheduleOverlapTest,
     auto second = worker.step_async(input);
     const auto output = std::move(second).get();
     ASSERT_TRUE(output.has_value());
-    if (!device.is_cpu()) {
-      ASSERT_NE(output->ready_event, nullptr);
-      ASSERT_FALSE(output->retained_inputs.empty());
-      const auto retained_rows = std::static_pointer_cast<const torch::Tensor>(
-          output->retained_inputs.front());
-      ASSERT_TRUE(retained_rows->device().is_cpu());
-      EXPECT_EQ(retained_rows->scalar_type(), torch::kInt64);
-      EXPECT_TRUE(retained_rows->is_pinned());
-      EXPECT_TRUE(torch::equal(*retained_rows,
-                               torch::tensor({1, 0, -1}, torch::kInt64)));
-      ASSERT_TRUE(output->ready_event->synchronize());
-    }
+    ASSERT_NE(output->ready_event, nullptr);
+    ASSERT_FALSE(output->retained_inputs.empty());
+    const auto retained_rows = std::static_pointer_cast<const torch::Tensor>(
+        output->retained_inputs.front());
+    ASSERT_TRUE(retained_rows->device().is_cpu());
+    EXPECT_EQ(retained_rows->scalar_type(), torch::kInt64);
+    EXPECT_TRUE(retained_rows->is_pinned());
+    EXPECT_TRUE(
+        torch::equal(*retained_rows, torch::tensor({1, 0, -1}, torch::kInt64)));
+    ASSERT_TRUE(output->ready_event->synchronize());
     EXPECT_FALSE(worker.forward_prefix_tokens().defined());
     const SamplingParameters& executed = worker.executed_sampling_params();
     EXPECT_TRUE(torch::equal(
@@ -703,7 +736,6 @@ TYPED_TEST(ScheduleOverlapTest, NonDriverContinuesWithoutHostConsumption) {
   }
   EXPECT_TRUE(second_ready);
   ASSERT_TRUE(std::move(second).get().has_value());
-  EXPECT_EQ(worker.continuation_count(), 1);
   EXPECT_EQ(worker.executed_tokens().template item<int32_t>(), 17);
 }
 
@@ -713,10 +745,11 @@ TYPED_TEST(ScheduleOverlapTest,
   ForwardOutput output;
   output.expert_load_data = torch::tensor({3, 5}, torch::kInt64);
   output.prepared_token = 11;
-  OverlapTestWorker worker({std::move(output)},
-                           /*driver=*/false,
-                           OverlapTestWorker::ContinuationMode::CUSTOM_REBUILD,
-                           EplbWorkerConfig{.enabled = true});
+  OverlapTestWorker worker(
+      {std::move(output)},
+      /*driver=*/false,
+      OverlapTestWorker::ContinuationMode::DEFAULT_REPLACEMENT,
+      EplbWorkerConfig{.enabled = true});
   ScopedConfigValue<bool> changed_eplb(EPLBConfig::get_instance().enable_eplb(),
                                        true);
   auto step = worker.step_async(step_input<TypeParam>(/*decode=*/false))
@@ -889,7 +922,7 @@ TYPED_TEST(ScheduleOverlapTest,
   OverlapTestWorker worker(
       {token_output(17), token_output(23), token_output(31)},
       parallel_args,
-      OverlapTestWorker::ContinuationMode::CUSTOM_REBUILD,
+      OverlapTestWorker::ContinuationMode::DEFAULT_REPLACEMENT,
       /*speculative_decode=*/true);
   worker.set_output_hook([&](ForwardOutput& output, Stream& stream) {
     if (output_index++ > 0) {
@@ -998,7 +1031,7 @@ TYPED_TEST(ScheduleOverlapTest,
     OverlapTestWorker worker(
         {ForwardOutput{}, std::nullopt, token_output(31)},
         parallel_args,
-        OverlapTestWorker::ContinuationMode::CUSTOM_REBUILD,
+        OverlapTestWorker::ContinuationMode::DEFAULT_REPLACEMENT,
         /*speculative_decode=*/parallel_args.dp_size() > 1);
     worker.set_output_hook([&](ForwardOutput& output, Stream& stream) {
       auto guard = stream.set_stream_guard();

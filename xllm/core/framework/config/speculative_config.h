@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <boost/algorithm/string/predicate.hpp>
+#include <cstddef>
 #include <cstdint>
 #include <nlohmann/json_fwd.hpp>
 #include <optional>
@@ -23,16 +24,18 @@ limitations under the License.
 #include <string_view>
 
 #include "core/common/macros.h"
-#include "core/framework/config/option_category.h"
 
 namespace xllm {
 
-class JsonReader;
+enum class TargetVerifyMode {
+  GENERIC,
+  CAUSAL_CHUNKED_PREFILL,
+  EXPANDED_VERIFY,
+};
 
 class SpeculativeConfig final {
  public:
   SpeculativeConfig() = default;
-  ~SpeculativeConfig() = default;
 
   static SpeculativeConfig& get_instance();
 
@@ -48,19 +51,14 @@ class SpeculativeConfig final {
     return boost::iequals(algorithm, "DFlash2");
   }
 
+  static bool is_dflash_family(std::string_view algorithm);
+
   static bool is_dspark_algorithm(std::string_view algorithm) {
     return boost::iequals(algorithm, "DSpark");
   }
 
   static bool is_suffix_algorithm(std::string_view algorithm) {
     return boost::iequals(algorithm, "Suffix");
-  }
-
-  static bool uses_ssm_engine(std::string_view draft_model_path,
-                              std::string_view algorithm,
-                              int32_t num_speculative_tokens) {
-    return !draft_model_path.empty() ||
-           (is_suffix_algorithm(algorithm) && num_speculative_tokens > 0);
   }
 
   static bool is_mtp_algorithm(std::string_view algorithm) {
@@ -71,25 +69,16 @@ class SpeculativeConfig final {
     return is_mtp_algorithm(algorithm) || is_eagle3_algorithm(algorithm);
   };
 
-  // Whether the PD handoff must carry the bootstrap hidden state.
-  static bool requires_bootstrap_hidden(std::string_view algorithm) {
-    return is_mtp_algorithm(algorithm) || is_eagle3_algorithm(algorithm);
-  }
-
   // Drafts that generate a block of speculative tokens in one forward.
-  static bool is_block_diffusion_algorithm(std::string_view algorithm) {
-    return is_dflash_algorithm(algorithm) || is_dflash2_algorithm(algorithm) ||
-           is_dspark_algorithm(algorithm);
-  }
+  static bool is_block_diffusion_algorithm(std::string_view algorithm);
 
-  static std::optional<bool> chunked_block_diffusion(
-      std::string_view algorithm,
-      std::string_view model_type) {
-    if (!is_block_diffusion_algorithm(algorithm)) {
-      return std::nullopt;
-    }
-    return model_type != "deepseek_v4_dspark";
-  }
+  static int32_t num_decode_tokens_per_req(int32_t num_speculative_tokens,
+                                           std::string_view algorithm = {},
+                                           bool is_draft_engine = false);
+
+  static std::size_t num_lookahead_tokens(int32_t num_speculative_tokens,
+                                          std::string_view algorithm,
+                                          bool is_draft_engine);
 
   static bool requires_aux_hidden_capture(std::string_view algorithm) {
     return is_eagle3_algorithm(algorithm) ||
@@ -97,37 +86,15 @@ class SpeculativeConfig final {
   }
 
   // Aux-capture drafts share the target's KV layout, so they are included.
-  static bool supports_host_kv_cache(std::string_view algorithm) {
-    return is_mtp_algorithm(algorithm) || is_eagle3_algorithm(algorithm) ||
-           is_block_diffusion_algorithm(algorithm);
-  }
+  static bool supports_host_kv_cache(std::string_view algorithm);
 
-  // DFlash2 carries the dense proposal only when probabilistic rejection
-  // requires it; greedy-only DFlash and Suffix stay out.
-  static bool is_probabilistic_draft_sampling_supported(
-      std::string_view algorithm) {
-    return is_mtp_algorithm(algorithm) || is_dspark_algorithm(algorithm) ||
-           is_dflash2_algorithm(algorithm) || is_eagle3_algorithm(algorithm);
-  }
+  static TargetVerifyMode classify_target_spec_verify_mode(
+      std::string_view model_type,
+      bool is_python_model);
 
-  void from_flags();
-  void from_json(const JsonReader& json);
-  void append_config_json(nlohmann::ordered_json& config_json) const;
-  void initialize();
   void validate() const;
 
-  [[nodiscard]] static const OptionCategory& option_category() {
-    static const OptionCategory kOptionCategory = {
-        "SPECULATIVE OPTIONS",
-        {"draft_model",
-         "num_speculative_tokens",
-         "speculative_algorithm",
-         "speculative_suffix_cache_max_depth",
-         "speculative_suffix_max_cached_requests",
-         "enable_probabilistic_draft",
-         "enable_mtp_draft_body_tp1"}};
-    return kOptionCategory;
-  }
+  void append_config_json(nlohmann::ordered_json& config_json) const;
 
   PROPERTY(std::string, draft_model);
 
@@ -143,5 +110,15 @@ class SpeculativeConfig final {
 
   PROPERTY(bool, enable_mtp_draft_body_tp1) = false;
 };
+
+class JsonReader;
+
+namespace config {
+class FlagInputSnapshot;
+
+[[nodiscard]] SpeculativeConfig build_speculative_config(
+    const FlagInputSnapshot& flags,
+    const std::optional<JsonReader>& json);
+}  // namespace config
 
 }  // namespace xllm

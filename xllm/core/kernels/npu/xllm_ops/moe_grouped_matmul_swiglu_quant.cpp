@@ -22,20 +22,6 @@ limitations under the License.
 
 namespace xllm::kernel::npu {
 
-bool has_moe_grouped_matmul_swiglu_quant() {
-  static const bool available =
-      (aclnn::detail::get_op_api_func_addr(
-           "aclnnMoeGroupedMatmulSwigluQuantGetWorkspaceSize") != nullptr &&
-       aclnn::detail::get_op_api_func_addr(
-           "aclnnMoeGroupedMatmulSwigluQuant") != nullptr) ||
-      (aclnn::detail::get_op_api_func_addr(
-           "aclnnGroupedMatmulSwigluQuantWeightNZGetWorkspaceSize") !=
-           nullptr &&
-       aclnn::detail::get_op_api_func_addr(
-           "aclnnGroupedMatmulSwigluQuantWeightNZ") != nullptr);
-  return available;
-}
-
 std::tuple<torch::Tensor, torch::Tensor> moe_grouped_matmul_swiglu_quant(
     const torch::Tensor& x,
     const torch::Tensor& weight,
@@ -52,9 +38,10 @@ std::tuple<torch::Tensor, torch::Tensor> moe_grouped_matmul_swiglu_quant(
 
   const bool exact_moe_api =
       aclnn::detail::get_op_api_func_addr(
-          "aclnnMoeGroupedMatmulSwigluQuantGetWorkspaceSize") != nullptr &&
-      aclnn::detail::get_op_api_func_addr("aclnnMoeGroupedMatmulSwigluQuant") !=
-          nullptr;
+          "aclnnXllmKernelMoeGroupedMatmulSwigluQuantGetWorkspaceSize") !=
+          nullptr &&
+      aclnn::detail::get_op_api_func_addr(
+          "aclnnXllmKernelMoeGroupedMatmulSwigluQuant") != nullptr;
   const int64_t output_width = weight.size(2) / 2;
   torch::Tensor output =
       torch::empty({x.size(0), output_width}, x.options().dtype(torch::kInt8));
@@ -79,7 +66,7 @@ std::tuple<torch::Tensor, torch::Tensor> moe_grouped_matmul_swiglu_quant(
         1};
     torch::Tensor physical_weight = weight.as_strided(
         physical_shape, physical_stride, weight.storage_offset());
-    EXEC_NPU_CMD(aclnnMoeGroupedMatmulSwigluQuant,
+    EXEC_NPU_CMD(aclnnXllmKernelMoeGroupedMatmulSwigluQuant,
                  x,
                  physical_weight,
                  weight_scale,

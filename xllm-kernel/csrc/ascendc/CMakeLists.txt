@@ -1,6 +1,8 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 cmake_minimum_required(VERSION 3.19)
 project(xllm_kernel_ascendc LANGUAGES CXX)
+get_filename_component(xllm_kernel_csrc_dir "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
+get_filename_component(xllm_kernel_root "${xllm_kernel_csrc_dir}" DIRECTORY)
 find_package(ASC REQUIRED HINTS "${ASCEND_CANN_PACKAGE_PATH}/compiler/tikcpp/ascendc_kernel_cmake")
 
 set(vendor xllm_kernel)
@@ -50,6 +52,45 @@ set(mega_mtp_host "${CMAKE_CURRENT_SOURCE_DIR}/mega_gdn_mtp_decode/op_host")
 set(mega_varlen_host "${CMAKE_CURRENT_SOURCE_DIR}/mega_gdn_mtp_decode_varlen/op_host")
 set(qli "${CMAKE_CURRENT_SOURCE_DIR}/quant_lightning_indexer")
 set(qli_metadata "${CMAKE_CURRENT_SOURCE_DIR}/quant_lightning_indexer_metadata")
+if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
+    set(qli_v2 "${CMAKE_CURRENT_SOURCE_DIR}/quant_lightning_indexer_v2_va")
+    set(qli_v2_metadata "${CMAKE_CURRENT_SOURCE_DIR}/quant_lightning_indexer_v2_metadata_va")
+    set(qli_sparse_metadata "${CMAKE_CURRENT_SOURCE_DIR}/quant_sparse_lightning_indexer_metadata_va")
+    list(APPEND op_definitions "${qli_v2}/op_host/quant_lightning_indexer_v2_va_def.cpp")
+    set(qli_v2_api
+        "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_quant_lightning_indexer_v3_va.cpp"
+        "${qli_v2}/op_host/op_api/aclnn_quant_lightning_indexer_v2_va.cpp"
+        "${qli_sparse_metadata}/op_host/op_api/aclnn_quant_sparse_lightning_indexer_metadata_va.cpp"
+        "${qli_sparse_metadata}/op_host/op_api/quant_sparse_lightning_indexer_metadata_va.cpp"
+        "${qli_v2_metadata}/op_host/op_api/aclnn_quant_lightning_indexer_v2_metadata_va.cpp"
+        "${qli_v2_metadata}/op_host/op_api/quant_lightning_indexer_v2_metadata_va.cpp"
+    )
+    set_property(SOURCE "${qli_v2_metadata}/op_host/op_api/aclnn_quant_lightning_indexer_v2_metadata_va.cpp"
+        "${qli_sparse_metadata}/op_host/op_api/aclnn_quant_sparse_lightning_indexer_metadata_va.cpp"
+        APPEND PROPERTY INCLUDE_DIRECTORIES
+        "${ASCEND_CANN_PACKAGE_PATH}/include/op_common"
+        "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/op_common")
+    set_property(SOURCE "${qli_v2_metadata}/op_host/op_api/aclnn_quant_lightning_indexer_v2_metadata_va.cpp"
+        "${qli_sparse_metadata}/op_host/op_api/aclnn_quant_sparse_lightning_indexer_metadata_va.cpp"
+        APPEND PROPERTY COMPILE_DEFINITIONS OP_LOG_LIBOPAPI_ONLY)
+    set(qli_v2_tiling
+        "${qli_v2}/op_host/quant_lightning_indexer_v2_va_infershape.cpp"
+        "${qli_v2}/op_host/quant_lightning_indexer_v2_va_tiling.cpp"
+        "${qli_sparse_metadata}/op_host/quant_sparse_lightning_indexer_metadata_va_infershape.cpp"
+        "${qli_v2_metadata}/op_host/quant_lightning_indexer_v2_metadata_va_infershape.cpp"
+    )
+    list(APPEND v41_metadata_graph_sources
+        "${qli_sparse_metadata}/op_graph/quant_sparse_lightning_indexer_metadata_va_proto.cpp"
+        "${qli_v2_metadata}/op_graph/quant_lightning_indexer_v2_metadata_va_proto.cpp")
+    list(APPEND v41_aicpu_components quant_lightning_indexer_v2_metadata_va quant_sparse_lightning_indexer_metadata_va)
+    list(APPEND v41_aicpu_headers "${qli_v2}/op_kernel/quant_lightning_indexer_v2_metadata_va.h")
+    install(FILES "${qli_sparse_metadata}/op_host/op_api/aclnn_quant_sparse_lightning_indexer_metadata_va.h"
+        DESTINATION "packages/vendors/${vendor}/op_api/include"
+        RENAME aclnn_xllm_kernel_quant_sparse_lightning_indexer_metadata_va.h)
+    install(FILES "${qli_v2_metadata}/op_host/op_api/aclnn_quant_lightning_indexer_v2_metadata_va.h"
+        DESTINATION "packages/vendors/${vendor}/op_api/include"
+        RENAME aclnn_xllm_kernel_quant_lightning_indexer_v2_metadata_va.h)
+endif()
 set(scatter "${CMAKE_CURRENT_SOURCE_DIR}/scatter_nd_update_v2")
 set(sas_metadata "${CMAKE_CURRENT_SOURCE_DIR}/sparse_attn_sharedkv_metadata")
 set(sparse_attention_components compressor sparse_attn_sharedkv sparse_flash_attention_lse)
@@ -58,7 +99,7 @@ foreach(component IN LISTS sparse_attention_components)
     list(APPEND sparse_attention_definitions "${host}/${component}_def.cpp")
     list(APPEND sparse_attention_tiling "${host}/${component}_tiling.cpp")
 endforeach()
-set(pto_include "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/pto-isa/include")
+set(pto_include "${xllm_kernel_root}/third_party/pto-isa/include")
 if(NOT EXISTS "${pto_include}/pto/pto-inst.hpp")
     message(FATAL_ERROR "MegaChunkGdn needs PTO headers. "
         "In a Git checkout run git submodule update --init xllm-kernel/third_party/pto-isa.")
@@ -78,6 +119,7 @@ list(APPEND op_definitions
     ${sparse_attention_definitions}
 )
 if("ascend910b" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
+    add_subdirectory(fabric_block_copy)
     list(APPEND op_definitions
         "${moe_routing_host}/moe_init_routing_v3_def.cpp"
         "${recurrent_gdn_host}/recurrent_gated_delta_rule_def.cpp"
@@ -108,22 +150,27 @@ if("ascend910b" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend910_93" IN_LIST ASCEND_COM
 endif()
 # The two quantized projections have device implementations on the A2/A3 targets.
 if("ascend910b" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
+    set(router_norm_host "${CMAKE_CURRENT_SOURCE_DIR}/rms_norm_cast_va/op_host")
     set(quant_gemm_host "${CMAKE_CURRENT_SOURCE_DIR}/quant_matmul_nz_decode/op_host")
     set(mla_host "${CMAKE_CURRENT_SOURCE_DIR}/mla_preprocess_v2/op_host")
-    set(catlass_include "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/catlass/include")
+    set(catlass_include "${xllm_kernel_root}/third_party/catlass/include")
     if(NOT EXISTS "${catlass_include}/catlass/catlass.hpp")
         message(FATAL_ERROR "QuantMatmulNzDecode needs the CATLASS headers. "
             "In a Git checkout run git submodule update --init xllm-kernel/third_party/catlass.")
     endif()
     list(APPEND op_definitions
+        "${router_norm_host}/rms_norm_cast_va_def.cpp"
         "${quant_gemm_host}/quant_matmul_nz_decode_def.cpp"
         "${mla_host}/mla_preprocess_v2_def.cpp"
     )
     set(a2_aclnn_sources
+        "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_rms_norm_cast_va.cpp"
         "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_quant_matmul_nz_decode.cpp"
         "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_mla_preprocess_v2.cpp"
     )
     set(a2_tiling_sources
+        "${router_norm_host}/rms_norm_cast_va_infershape.cpp"
+        "${router_norm_host}/rms_norm_cast_va_tiling.cpp"
         "${quant_gemm_host}/quant_matmul_nz_decode_proto.cpp"
         "${quant_gemm_host}/quant_matmul_nz_decode_tiling.cpp"
         "${mla_host}/mla_preprocess_tiling.cpp"
@@ -194,6 +241,7 @@ npu_op_library(cust_opapi ACLNN
     "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_quant_lightning_indexer.cpp"
     "${qli_metadata}/op_api/aclnn_quant_lightning_indexer_metadata.cpp"
     "${qli_metadata}/op_api/l0_quant_lightning_indexer_metadata.cpp"
+    ${qli_v2_api}
     "${scatter}/op_host/op_api/aclnn_scatter_nd_update_v2.cpp"
     "${scatter}/op_host/op_api/scatter_nd_update_v2.cpp"
     ${sparse_attention_api}
@@ -204,12 +252,13 @@ npu_op_library(cust_opapi ACLNN
     ${a2_aclnn_sources}
 )
 target_include_directories(cust_opapi PRIVATE
+    "${xllm_kernel_root}"
     "${ASCEND_CANN_PACKAGE_PATH}/include/aclnn"
     "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/aicpu"
     "${ASCEND_AUTOGEN_PATH}"
 )
 target_link_libraries(cust_opapi PRIVATE
-    "${ASCEND_CANN_PACKAGE_PATH}/lib64/libopapi.so"
+    "${ASCEND_CANN_PACKAGE_PATH}/lib64/libopapi_math.so"
     "${ASCEND_CANN_PACKAGE_PATH}/lib64/libnnopbase.so"
 )
 
@@ -218,6 +267,7 @@ file(GLOB generated_fallback CONFIGURE_DEPENDS "${ASCEND_AUTOGEN_PATH}/fallback_
 npu_op_library(cust_op_proto GRAPH
     ${generated_proto}
     "${qli_metadata}/op_graph/quant_lightning_indexer_metadata_proto.cpp"
+    ${v41_metadata_graph_sources}
     "${sas_metadata}/op_graph/sparse_attn_sharedkv_metadata_proto.cpp"
 )
 npu_op_library(cust_optiling TILING
@@ -262,6 +312,7 @@ npu_op_library(cust_optiling TILING
     "${qli}/op_host/quant_lightning_indexer_infershape.cpp"
     "${qli}/op_host/quant_lightning_indexer_tiling.cpp"
     "${qli_metadata}/op_host/quant_lightning_indexer_metadata_infershape.cpp"
+    ${qli_v2_tiling}
     "${scatter}/op_host/scatter_nd_update_infershape.cpp"
     "${scatter}/op_host/scatter_nd_update_v2_tiling.cpp"
     ${sparse_attention_tiling}
@@ -280,6 +331,7 @@ foreach(target cust_optiling cust_op_proto)
 endforeach()
 target_include_directories(cust_optiling PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${xllm_kernel_root}"
     "${qli}/op_host"
     "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc"
     "${ASCEND_CANN_PACKAGE_PATH}/include/op_common/op_host"
@@ -400,6 +452,8 @@ if("ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
 
 endif()
 if(a2_aclnn_sources)
+    npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelRmsNormCastVa
+        KERNEL_DIR rms_norm_cast_va/op_kernel KERNEL_FILE xllm_kernel_rms_norm_cast_va.cpp)
     npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelQuantMatmulNzDecode
         KERNEL_DIR quant_matmul_nz_decode/op_kernel KERNEL_FILE xllm_kernel_quant_matmul_nz_decode.cpp)
     npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelMlaPreprocessV2
@@ -416,6 +470,14 @@ npu_op_kernel_options(ascendc_kernels XllmKernelQuantLightningIndexer
     OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Wno-error
     -mllvm -cce-vf-remove-membar=false -mllvm -cce-aicore-hoist-movemask=false
     "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${qli}/op_kernel")
+if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
+    npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelQuantLightningIndexerV3Va
+        KERNEL_DIR quant_lightning_indexer_v2_va/op_kernel KERNEL_FILE xllm_kernel_quant_lightning_indexer_v3_va.cpp)
+    npu_op_kernel_options(ascendc_kernels XllmKernelQuantLightningIndexerV3Va
+        OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Werror
+        -mllvm -cce-vf-remove-membar=false -mllvm -cce-aicore-hoist-movemask=false
+        "-I${qli_v2}/op_kernel")
+endif()
 npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelScatterNdUpdateV2
     KERNEL_DIR scatter_nd_update_v2/op_kernel KERNEL_FILE xllm_kernel_scatter_nd_update_v2.cpp)
 npu_op_kernel_options(ascendc_kernels XllmKernelScatterNdUpdateV2
@@ -454,7 +516,7 @@ npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelReplaceToken
 npu_op_kernel_options(ascendc_kernels XllmKernelReplaceToken
     OPTIONS --cce-auto-sync=on -Wno-deprecated-declarations -Wno-error)
 
-set(mc2_catlass "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/catlass/include")
+set(mc2_catlass "${xllm_kernel_root}/third_party/catlass/include")
 if(NOT EXISTS "${mc2_catlass}/catlass/catlass.hpp")
     message(FATAL_ERROR "The MC2 kernels need CATLASS headers. "
         "In a Git checkout run git submodule update --init xllm-kernel/third_party/catlass.")
@@ -477,3 +539,10 @@ npu_op_kernel_library(ascendc_kernels SRC_BASE "${CMAKE_CURRENT_SOURCE_DIR}" TIL
 include("${CMAKE_CURRENT_SOURCE_DIR}/aicpu.cmake")
 
 npu_op_package_add(${vendor} LIBRARY cust_opapi cust_op_proto cust_optiling ascendc_kernels)
+
+if(qli_v2)
+    # An incremental CANN build may still have the V2 header from before the V3 migration.
+    install(FILES "${qli_v2}/op_host/op_api/aclnn_quant_lightning_indexer_v2_va.h"
+        DESTINATION "packages/vendors/${vendor}/op_api/include"
+        RENAME aclnn_xllm_kernel_quant_lightning_indexer_v2_va.h)
+endif()

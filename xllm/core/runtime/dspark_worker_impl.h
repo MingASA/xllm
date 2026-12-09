@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <utility>
 
-#include "core/framework/sampling/sampling_params.h"
 #include "runtime/dflash_worker_impl.h"
 
 namespace xllm {
@@ -26,23 +25,13 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
  public:
   using DFlashWorkerImpl::DFlashWorkerImpl;
 
-  bool init_model(const std::string& model_weights_path,
-                  int32_t random_seed,
-                  MasterStatus master_status) override;
-
  protected:
-  void apply_draft_model_overrides(ModelArgs& args) override;
-  DecodeExpansionOptions prepare_for_draft() const override;
-  std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
-      const LlmForwardInput& input,
-      LlmForwardInput& validate_input,
-      LlmForwardInput& draft_forward_input) override;
+  torch::Tensor build_draft_logits_indices(int32_t num_requests) const override;
 
- private:
-  std::pair<torch::Tensor, torch::Tensor> sample_markov_block(
-      const torch::Tensor& base_logits,
-      const torch::Tensor& anchors,
-      const SamplingParameters& sampling);
+  std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
+      const ForwardInput& input,
+      ForwardInput& validate_input,
+      ForwardInput& draft_forward_input) override;
 };
 
 }  // namespace xllm

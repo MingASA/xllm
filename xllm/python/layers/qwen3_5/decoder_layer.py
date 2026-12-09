@@ -28,6 +28,7 @@ from xllm.python.layers.qwen3_5.common import (
     PartialRotaryEmbedding,
     Qwen3_5DecoderConfig,
 )
+from xllm.python.model_executor.forward_context import wait_for_kv_layer
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
 
@@ -61,12 +62,12 @@ class Qwen3_5DecoderLayer(nn.Module):
         self,
         cfg: Qwen3_5DecoderConfig,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
         rotary: PartialRotaryEmbedding,
     ) -> None:
         super().__init__()
         self.cfg = cfg
+        dtype = cfg.dtype
         self.layer_id = layer_id
         self.layer_type = cfg.layer_types[layer_id]
         self.input_layernorm = self.normalization_cls(
@@ -109,9 +110,6 @@ class Qwen3_5DecoderLayer(nn.Module):
                 device,
             )
 
-    def _prepare_forward(self) -> None:
-        """Run the backend-specific pre-forward hook, if any."""
-
     def load_weights(
         self,
         state: ScopedWeightLoader,
@@ -144,12 +142,12 @@ class Qwen3_5DecoderLayer(nn.Module):
         positions: torch.Tensor,
         mrope_cos_sin: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        self._prepare_forward()
         if residual is None:
             residual = hidden
             hidden = self.input_layernorm(hidden)
         else:
             hidden, residual = self.input_layernorm(hidden, residual)
+        wait_for_kv_layer(self.layer_id)
         if self.layer_type == "full_attention":
             hidden = self.self_attn(positions, hidden, mrope_cos_sin)
         else:

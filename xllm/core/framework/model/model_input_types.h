@@ -78,10 +78,10 @@ namespace npu {
 struct AclGraphTaskUpdateContext;
 }  // namespace npu
 namespace layer {
-struct AttentionMetadata;
+class AttentionMetadata;
 }  // namespace layer
 
-struct LlmAttentionHostInput final {
+struct AttentionHostInput final {
   std::vector<int32_t> kpool_query_lens;
   std::vector<int32_t> q_seq_lens;
   std::vector<int32_t> q_cu_seq_lens;
@@ -96,25 +96,7 @@ struct LlmAttentionHostInput final {
   torch::Tensor shared_full_slot_mapping;
   int32_t shared_full_read_padding_page = 0;
 
-  const int32_t* graph_q_seq_lens_data = nullptr;
-  const int32_t* graph_kv_seq_lens_data = nullptr;
-};
-
-struct VlmAttentionHostInput final {
-  std::vector<int32_t> kpool_query_lens;
-  std::vector<int32_t> q_seq_lens;
-  std::vector<int32_t> q_cu_seq_lens;
-  std::vector<int32_t> kv_seq_lens;
-  std::vector<int32_t> kv_cu_seq_lens;
-  std::vector<int32_t> new_cache_slots;
-  std::vector<int32_t> kv_cache_tokens_nums;
-  std::vector<int32_t> ring_cur_seqlen;
-  std::vector<int32_t> ring_cache_seqlen;
-  torch::Tensor block_tables;
-  torch::Tensor shared_full_block_table;
-  torch::Tensor shared_full_slot_mapping;
-  int32_t shared_full_read_padding_page = 0;
-
+  bool is_causal = true;
   const int32_t* graph_q_seq_lens_data = nullptr;
   const int32_t* graph_kv_seq_lens_data = nullptr;
 };
@@ -139,8 +121,6 @@ Input attention_device_to(const Input& source, const torch::Device& device) {
   out.paged_kv_indptr = safe_to(source.paged_kv_indptr, device);
   out.paged_kv_indices = safe_to(source.paged_kv_indices, device);
   out.paged_kv_last_page_len = safe_to(source.paged_kv_last_page_len, device);
-  out.new_cache_slot_offsets = safe_to(source.new_cache_slot_offsets, device);
-  out.kv_cache_start_offsets = safe_to(source.kv_cache_start_offsets, device);
   out.kv_cache_tokens_nums = safe_to(source.kv_cache_tokens_nums, device);
   out.history_compressed_kv = safe_to(source.history_compressed_kv, device);
   out.history_k_rope = safe_to(source.history_k_rope, device);
@@ -150,7 +130,7 @@ Input attention_device_to(const Input& source, const torch::Device& device) {
 }
 }  // namespace detail
 
-class LlmAttentionDeviceInput final {
+class AttentionDeviceInput final {
  public:
   torch::Tensor q_seq_lens;
   torch::Tensor kv_seq_lens;
@@ -163,51 +143,24 @@ class LlmAttentionDeviceInput final {
   torch::Tensor paged_kv_indptr;
   torch::Tensor paged_kv_indices;
   torch::Tensor paged_kv_last_page_len;
-  torch::Tensor new_cache_slot_offsets;
-  torch::Tensor kv_cache_start_offsets;
   torch::Tensor kv_cache_tokens_nums;
   torch::Tensor history_compressed_kv;
   torch::Tensor history_k_rope;
   torch::Tensor ring_cur_seqlen;
   torch::Tensor ring_cache_seqlen;
 
-  LlmAttentionDeviceInput to(const torch::Device& device) const {
-    return detail::attention_device_to(*this, device);
-  }
-};
-
-class VlmAttentionDeviceInput final {
- public:
-  torch::Tensor q_seq_lens;
-  torch::Tensor kv_seq_lens;
-  torch::Tensor q_cu_seq_lens;
-  torch::Tensor new_cache_slots;
-  torch::Tensor block_tables;
-  torch::Tensor shared_full_block_table;
-  torch::Tensor shared_full_slot_mapping;
-  torch::Tensor paged_kv_indptr;
-  torch::Tensor paged_kv_indices;
-  torch::Tensor paged_kv_last_page_len;
-  torch::Tensor new_cache_slot_offsets;
-  torch::Tensor kv_cache_start_offsets;
-  torch::Tensor kv_cache_tokens_nums;
-  torch::Tensor history_compressed_kv;
-  torch::Tensor history_k_rope;
-  torch::Tensor ring_cur_seqlen;
-  torch::Tensor ring_cache_seqlen;
-
-  VlmAttentionDeviceInput to(const torch::Device& device) const {
+  AttentionDeviceInput to(const torch::Device& device) const {
     return detail::attention_device_to(*this, device);
   }
 };
 
 enum class TransferType : uint8_t {
-  G2H = 0,    // global memory(KVCache store) to host memory(DRAM)
-  H2D = 1,    // host memory(DRAM) to device memory(HBM)
-  D2G = 2,    // device memory(HBM) to global memory(KVCache store)
-  G2D = 3,    // global memory(KVCache store) to device memory(HBM)
-  D2H2G = 4,  // device memory(HBM) to host memory(DRAM) to global
-              // memory(KVCache store)
+  G2H = 0,  // global memory(KVCache store) to host memory(DRAM)
+  H2D = 1,  // host memory(DRAM) to device memory(HBM)
+  D2G = 2,  // device memory(HBM) to global memory(KVCache store)
+  G2D = 3,  // global memory(KVCache store) to device memory(HBM)
+  D2H = 4,  // device memory to host memory
+  H2G = 5,  // host memory to global store
 };
 
 class BlockTransferInfo final {
@@ -277,15 +230,6 @@ class BlockTransferInfo final {
     other.dst_block_id = -1;
     return *this;
   }
-
-  std::string to_string() const {
-    std::string rt = ", has_key:";
-    for (int32_t i = 0; i < 16; ++i) {
-      rt += std::to_string(static_cast<int64_t>(hash_key[i])) + " ";
-    }
-    return std::to_string(src_block_id) + "->" + std::to_string(dst_block_id) +
-           ", " + std::to_string(static_cast<uint32_t>(transfer_type)) + rt;
-  }
 };
 
 struct ExecutionBatchMetadata {
@@ -316,7 +260,14 @@ inline void fill_request_layout(
   util::fill_query_start_loc(starts, batch.num_scheduled_tokens);
 }
 
-struct BatchInputMeta {
+struct HostWritebackBlock {
+  int32_t device_block;
+  int32_t host_block;
+  BlockType type;
+};
+
+class BatchInputMeta {
+ public:
   BatchForwardType batch_forward_type;
   int32_t num_sequences = 0;
   int32_t actual_num_sequences = 0;
@@ -326,10 +277,11 @@ struct BatchInputMeta {
   ExecutionBatchMetadata execution_batch;
   uint64_t batch_id = 0;
   bool requires_host_restore = false;
+  std::vector<HostWritebackBlock> host_writeback;
   bool is_graph_warmup = false;
 };
 
-class LlmEmbeddingInput final {
+class EmbeddingInput final {
  public:
   // input embedding
   mutable torch::Tensor input_embedding;
@@ -367,8 +319,8 @@ class LlmEmbeddingInput final {
   std::vector<int32_t> mtp_bootstrap_row_idxes;
   torch::Tensor mtp_bootstrap_embeddings;
 
-  LlmEmbeddingInput to(const torch::Device& device) const {
-    LlmEmbeddingInput out;
+  EmbeddingInput to(const torch::Device& device) const {
+    EmbeddingInput out;
     out.input_embedding = safe_to(input_embedding, device);
     out.embedding_ids = embedding_ids;
     out.linear_state_ids = linear_state_ids;
@@ -416,16 +368,9 @@ class ParallelInput final {
   // Attention/FFN paths may need the padded counts, while lm_head output
   // compaction must skip true empty DP ranks.
   std::vector<int32_t> raw_dp_global_token_nums;
-  // Per-DP-shard generation derived from the local batch identity. Every shard
-  // receives the full vector so speculative prelaunch reuse decisions remain
-  // collective-order consistent when any shard changes its batch.
-  std::vector<uint64_t> dp_global_batch_generations;
   // max kv seq len of all dp shards. Graph key generation uses this so empty
   // DP decode ranks pick the same graph as ranks with real decode tokens.
   std::vector<int32_t> dp_global_kv_max_seq_lens;
-  // Replicated per-DP-shard JSON grammar presence for collective-safe MTP
-  // prelaunch admission. Missing metadata disables the prelaunch.
-  std::vector<int32_t> dp_global_json_object_active;
   std::vector<int32_t> dp_is_decode;
   // Persistent int8 mask for real MegaMoE rows in a captured graph bucket.
   torch::Tensor mega_active_mask;
@@ -437,23 +382,29 @@ class ParallelInput final {
 #elif defined(USE_DCU)
   std::shared_ptr<DCULayerSynchronizerImpl> layer_synchronizer = nullptr;
 #elif defined(USE_NPU)
-  std::shared_ptr<NPULayerSynchronizerImpl> layer_synchronizer = nullptr;
+  std::shared_ptr<NPULayerEventRecorder> layer_synchronizer = nullptr;
 #endif
   uint32_t layers_per_event = std::numeric_limits<uint32_t>::max();
   std::shared_ptr<LayerSynchronizer> layer_wise_load_synchronizer = nullptr;
-  std::optional<uint32_t> draft_load_event_index;
 #if defined(USE_NPU) || defined(USE_MUSA)
   std::vector<int64_t> query_start_loc;
 #endif
+
+  bool synchronize_layer(uint32_t layer_idx) const {
+    if (layer_wise_load_synchronizer == nullptr) {
+      return true;
+    }
+    return layer_idx % layers_per_event != 0 ||
+           layer_wise_load_synchronizer->synchronize_layer(layer_idx /
+                                                           layers_per_event);
+  }
 
   ParallelInput to(const torch::Device& device) const {
     ParallelInput out;
     out.dp_global_token_nums = dp_global_token_nums;
     out.dp_global_sequence_nums = dp_global_sequence_nums;
     out.raw_dp_global_token_nums = raw_dp_global_token_nums;
-    out.dp_global_batch_generations = dp_global_batch_generations;
     out.dp_global_kv_max_seq_lens = dp_global_kv_max_seq_lens;
-    out.dp_global_json_object_active = dp_global_json_object_active;
     out.dp_is_decode = dp_is_decode;
     out.mega_active_mask = mega_active_mask;
     out.dp_ep_padding_data = dp_ep_padding_data;
@@ -462,7 +413,6 @@ class ParallelInput final {
 #endif
     out.layers_per_event = layers_per_event;
     out.layer_wise_load_synchronizer = layer_wise_load_synchronizer;
-    out.draft_load_event_index = draft_load_event_index;
 #if defined(USE_NPU) || defined(USE_MUSA)
     out.query_start_loc = query_start_loc;
 #endif
@@ -500,7 +450,7 @@ class ExpertInput final {
   }
 };
 
-class LlmGraphInput final {
+class GraphInput final {
  public:
   torch::Tensor attn_mask;
   torch::Tensor tiling_data;
@@ -518,21 +468,9 @@ class LlmGraphInput final {
   std::shared_ptr<npu::AclGraphTaskUpdateContext> acl_graph_task_update_context;
 #endif
   torch::Tensor input_tokens_override;
-  // Device token sources produced by a speculative proposer. A matching
-  // backend may fuse them into graph-owned target-verify storage.
-  std::vector<torch::Tensor> spec_verify_draft_token_sources;
-  // All dynamic target-verify source tensors retain their backing addresses
-  // across replay generations. When true, the ACL graph records those
-  // addresses separately from its graph key/task signature and validates them
-  // before each replay.
-  bool spec_verify_source_addresses_stable = false;
-  // All ready events for the current static causal-conv task signature have
-  // already been recorded on the signal stream. Replay can skip cold-path
-  // signaling on the final-draft-to-target critical path.
-  bool spec_verify_static_graph_tasks_prepared = false;
 
-  LlmGraphInput to(const torch::Device& device) const {
-    LlmGraphInput out;
+  GraphInput to(const torch::Device& device) const {
+    GraphInput out;
     out.attn_mask = safe_to(attn_mask, device, true);
     out.tiling_data = safe_to(tiling_data, device, true);
 #if defined(USE_DCU)
@@ -553,142 +491,6 @@ class LlmGraphInput final {
 #endif
     out.input_tokens_override =
         safe_to(input_tokens_override, device, /*non_blocking=*/true);
-    out.spec_verify_draft_token_sources.reserve(
-        spec_verify_draft_token_sources.size());
-    for (const auto& token : spec_verify_draft_token_sources) {
-      out.spec_verify_draft_token_sources.push_back(
-          safe_to(token, device, /*non_blocking=*/true));
-    }
-    out.spec_verify_source_addresses_stable =
-        spec_verify_source_addresses_stable;
-    out.spec_verify_static_graph_tasks_prepared =
-        spec_verify_static_graph_tasks_prepared;
-    return out;
-  }
-};
-
-class VlmEmbeddingInput final {
- public:
-  // input embedding
-  mutable torch::Tensor input_embedding;
-
-  // embedding ids of each sequence
-  std::vector<int32_t> embedding_ids;
-
-  // linear state ids of each sequence
-  std::vector<int32_t> linear_state_ids;
-
-  // IntTensor: [n_seq]
-  torch::Tensor linear_state_indices;
-
-  std::vector<int32_t> linear_state_read_ids;
-  torch::Tensor linear_state_read_indices;
-
-  // Shared static storage only: [state id, Linear group slots...] for each
-  // recurrent state this batch reads or writes.
-  std::vector<int32_t> linear_state_slot_rows;
-
-  // Shared slab storage: [logical Full block id, physical row per Full layer].
-  std::vector<int32_t> full_block_slot_rows;
-
-  // One allocation epoch per Full mapping row, including retained prefixes.
-  std::vector<uint64_t> full_block_lease_epochs;
-
-  // request ids of each sequence, used by suffix decoding request identity
-  std::vector<std::string> request_ids;
-
-  // chunked prefill case of speculative decoding
-  // extra token ids for each sequence, and -1 for last chunk
-  std::vector<int32_t> extra_token_ids;
-
-  // Pending PD handoff bootstrap rows for the first MTP decode step.
-  std::vector<int32_t> mtp_bootstrap_row_idxes;
-  torch::Tensor mtp_bootstrap_embeddings;
-
-  VlmEmbeddingInput to(const torch::Device& device) const {
-    VlmEmbeddingInput out;
-    out.input_embedding = safe_to(input_embedding, device);
-    out.embedding_ids = embedding_ids;
-    out.linear_state_ids = linear_state_ids;
-    out.linear_state_indices = safe_to(linear_state_indices, device, true);
-    out.linear_state_read_ids = linear_state_read_ids;
-    out.linear_state_read_indices =
-        safe_to(linear_state_read_indices, device, true);
-    out.linear_state_slot_rows = linear_state_slot_rows;
-    out.full_block_slot_rows = full_block_slot_rows;
-    out.full_block_lease_epochs = full_block_lease_epochs;
-    out.request_ids = request_ids;
-    out.extra_token_ids = extra_token_ids;
-    out.mtp_bootstrap_row_idxes = mtp_bootstrap_row_idxes;
-    out.mtp_bootstrap_embeddings =
-        safe_to(mtp_bootstrap_embeddings, device, true);
-    return out;
-  }
-};
-
-class VlmGraphInput final {
- public:
-  torch::Tensor attn_mask;
-  torch::Tensor tiling_data;
-#if defined(USE_DCU)
-  bool use_dense_flash_attention = false;
-#endif
-  torch::Tensor expanded_kv_seq_lens;
-  torch::Tensor expanded_block_tables;
-  torch::Tensor expanded_paged_kv_indptr;
-  torch::Tensor expanded_paged_kv_indices;
-  torch::Tensor expanded_paged_kv_last_page_len;
-  torch::Tensor expanded_tiling_data;
-  std::vector<int32_t> expanded_kv_seq_lens_vec;
-#if defined(USE_NPU)
-  std::shared_ptr<npu::AclGraphTaskUpdateContext> acl_graph_task_update_context;
-#endif
-  torch::Tensor input_tokens_override;
-  // Device token sources produced by a speculative proposer. A matching
-  // backend may fuse them into graph-owned target-verify storage.
-  std::vector<torch::Tensor> spec_verify_draft_token_sources;
-  // All dynamic target-verify source tensors retain their backing addresses
-  // across replay generations. When true, the ACL graph records those
-  // addresses separately from its graph key/task signature and validates them
-  // before each replay.
-  bool spec_verify_source_addresses_stable = false;
-  // All ready events for the current static causal-conv task signature have
-  // already been recorded on the signal stream. Replay can skip cold-path
-  // signaling on the final-draft-to-target critical path.
-  bool spec_verify_static_graph_tasks_prepared = false;
-
-  VlmGraphInput to(const torch::Device& device) const {
-    VlmGraphInput out;
-    out.attn_mask = safe_to(attn_mask, device, true);
-    out.tiling_data = safe_to(tiling_data, device, true);
-#if defined(USE_DCU)
-    out.use_dense_flash_attention = use_dense_flash_attention;
-#endif
-    out.expanded_kv_seq_lens = safe_to(expanded_kv_seq_lens, device, true);
-    out.expanded_block_tables = safe_to(expanded_block_tables, device, true);
-    out.expanded_paged_kv_indptr =
-        safe_to(expanded_paged_kv_indptr, device, true);
-    out.expanded_paged_kv_indices =
-        safe_to(expanded_paged_kv_indices, device, true);
-    out.expanded_paged_kv_last_page_len =
-        safe_to(expanded_paged_kv_last_page_len, device, true);
-    out.expanded_tiling_data = safe_to(expanded_tiling_data, device, true);
-    out.expanded_kv_seq_lens_vec = expanded_kv_seq_lens_vec;
-#if defined(USE_NPU)
-    out.acl_graph_task_update_context = acl_graph_task_update_context;
-#endif
-    out.input_tokens_override =
-        safe_to(input_tokens_override, device, /*non_blocking=*/true);
-    out.spec_verify_draft_token_sources.reserve(
-        spec_verify_draft_token_sources.size());
-    for (const auto& token : spec_verify_draft_token_sources) {
-      out.spec_verify_draft_token_sources.push_back(
-          safe_to(token, device, /*non_blocking=*/true));
-    }
-    out.spec_verify_source_addresses_stable =
-        spec_verify_source_addresses_stable;
-    out.spec_verify_static_graph_tasks_prepared =
-        spec_verify_static_graph_tasks_prepared;
     return out;
   }
 };

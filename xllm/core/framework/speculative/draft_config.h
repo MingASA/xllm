@@ -16,21 +16,22 @@ limitations under the License.
 
 #pragma once
 
-#include <cstdint>
+#include <optional>
 #include <string>
-#include <vector>
+#include <string_view>
+
+#include "core/framework/model_loader/hf_model_args.h"
 
 namespace xllm {
 
-// Converts Speculators hidden-state boundary indices (0 = embedding output, v =
-// output of layer v-1) into the 0-based post-layer capture indices consumed by
-// ModelArgs::layers_to_capture.
-std::vector<int32_t> boundary_to_post_layer_ids(
-    std::vector<int32_t> boundary_ids);
+ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
+                                                std::string_view model_impl);
 
-// Returns zero-based post-layer capture indices from a draft checkpoint.
-std::vector<int32_t> read_capture_layer_ids(
-    const std::string& model_weights_path,
-    bool required = true);
+void apply_block_diffusion_target_config(ModelArgs& args,
+                                         const std::string& draft_model_path);
+
+ModelArgsAdapter build_target_model_args_adapter(
+    std::string_view algorithm,
+    const std::optional<std::string>& draft_model_path);
 
 }  // namespace xllm

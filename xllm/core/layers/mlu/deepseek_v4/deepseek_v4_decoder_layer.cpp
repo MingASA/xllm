@@ -135,7 +135,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
     torch::Tensor& positions,
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
-    const ModelParamsView& input_params,
+    const ModelParams& input_params,
     const std::optional<torch::Tensor>& input_ids,
     std::optional<PendingMHC>* pending_mhc,
     bool is_last_layer,
@@ -147,8 +147,8 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   const bool has_pending = has_pending_storage && pending_mhc->has_value();
   const MHCFusionPlan mhc_plan = resolve_mhc_fusion({
       .optimization_enabled = true,
-      .is_prefill = attn_metadata.is_prefill,
-      .is_chunked_prefill = attn_metadata.is_chunked_prefill,
+      .is_prefill = attn_metadata.is_prefill(),
+      .is_chunked_prefill = attn_metadata.is_chunked_prefill(),
       .supports_fused_mhc = attn_hc_pre_->supports_fused_mhc() &&
                             ffn_hc_pre_->supports_fused_mhc(),
       .has_pending_storage = has_pending_storage,

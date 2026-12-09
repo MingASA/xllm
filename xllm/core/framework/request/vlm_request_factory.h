@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -28,7 +29,8 @@ limitations under the License.
 #include "common/options.h"
 #include "common/rate_limiter.h"
 #include "core/framework/multimodal/mm_data.h"
-#include "framework/chat_template/jinja_chat_template.h"
+#include "core/framework/multimodal/mm_input.h"
+#include "framework/chat_template/chat_template.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
 #include "framework/request/request_output.h"
@@ -59,7 +61,7 @@ class VLMRequestFactory final {
       std::function<std::vector<bool>(const std::vector<RequestOutput>&)>;
 
   VLMRequestFactory(MultimodalProcessorBase* processor,
-                    JinjaChatTemplate* chat_template,
+                    ChatTemplate* chat_template,
                     const Tokenizer* tokenizer,
                     const ModelArgs* model_args,
                     const Options* options,
@@ -115,12 +117,36 @@ class VLMRequestFactory final {
                            MMInput mm_input,
                            int32_t& token_count);
 
+  std::vector<std::shared_ptr<Request>> create_batch(
+      std::vector<std::string> prompts,
+      std::vector<MMData> mm_data,
+      const std::vector<RequestParams>& params,
+      const BatchOutputCallback& callback,
+      std::chrono::steady_clock::time_point arrival_time =
+          std::chrono::steady_clock::now());
+
+  std::vector<std::shared_ptr<Request>> create_batch(
+      std::vector<std::vector<Message>> conversations,
+      const std::vector<RequestParams>& params,
+      const BatchOutputCallback& callback,
+      std::chrono::steady_clock::time_point arrival_time =
+          std::chrono::steady_clock::now());
+
  private:
   struct PreparedPrompt {
     std::string text;
     MMData mm_data;
     std::optional<ChatTemplateGenerationMode> generation_mode;
   };
+
+  std::vector<std::shared_ptr<Request>> create_batch(
+      size_t num_requests,
+      const std::vector<RequestParams>& params,
+      const BatchOutputCallback& callback,
+      const std::function<std::optional<PreparedPrompt>(size_t,
+                                                        const OutputCallback&)>&
+          prepare_prompt,
+      std::chrono::steady_clock::time_point arrival_time);
 
   std::optional<PreparedPrompt> prepare_chat_prompt(
       std::vector<Message> messages,
@@ -154,8 +180,9 @@ class VLMRequestFactory final {
       std::optional<ChatTemplateGenerationMode> generation_mode,
       const OutputCallback& callback);
 
+  std::unique_ptr<MMInputTransfer> mm_input_transfer_;
   MultimodalProcessorBase* processor_ = nullptr;
-  JinjaChatTemplate* chat_template_ = nullptr;
+  ChatTemplate* chat_template_ = nullptr;
   const Tokenizer* tokenizer_ = nullptr;
   const ModelArgs* model_args_ = nullptr;
   const Options* options_ = nullptr;

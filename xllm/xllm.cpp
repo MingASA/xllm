@@ -86,7 +86,13 @@ void initialize_configs() {
   const auto flag_inputs = config::FlagInputSnapshot::capture();
   auto scheduler_input = scheduler_config_input_from_flags(flag_inputs);
   auto eplb_input = eplb_config_input_from_flags(flag_inputs);
-  if (const auto& json_config = config::get_parsed_json_config()) {
+  const auto& json_config = config::get_parsed_json_config();
+  ParallelConfig& parallel_config = ParallelConfig::get_instance();
+  parallel_config.initialize();
+  KVCacheConfig::get_instance().initialize(parallel_config);
+  auto speculative_config =
+      config::build_speculative_config(flag_inputs, json_config);
+  if (json_config) {
     merge_scheduler_config_json(scheduler_input, *json_config);
     merge_eplb_config_json(eplb_input, *json_config);
   }
@@ -97,15 +103,13 @@ void initialize_configs() {
   EPLBConfig::get_instance().initialize(eplb_input);
   ExecutionConfig::get_instance().initialize();
   KernelConfig::get_instance().initialize();
-  KVCacheConfig::get_instance().initialize();
   KVCacheStoreConfig::get_instance().initialize();
   LoadConfig::get_instance().initialize();
   ModelConfig::get_instance().initialize();
-  ParallelConfig::get_instance().initialize();
   ProfileConfig::get_instance().initialize();
   SchedulerConfig::get_instance().initialize(scheduler_input);
   ServiceConfig::get_instance().initialize();
-  SpeculativeConfig::get_instance().initialize();
+  SpeculativeConfig::get_instance() = std::move(speculative_config);
 }
 
 Options create_options(const std::string& instance_name, bool is_local) {
@@ -127,11 +131,6 @@ Options create_options(const std::string& instance_name, bool is_local) {
   const KernelConfig& kernel_config = KernelConfig::get_instance();
   const DiTConfig& dit_config = DiTConfig::get_instance();
 
-#if !defined(USE_NPU)
-  CHECK(!speculative_config.enable_mtp_draft_body_tp1())
-      << "enable_mtp_draft_body_tp1 is only supported on the NPU backend";
-#endif
-
   Options options;
 #if defined(USE_NPU)
   options.npu_kernel_backend(kernel_config.npu_kernel_backend());
@@ -143,11 +142,14 @@ Options create_options(const std::string& instance_name, bool is_local) {
 #endif
   options.model_path(model_config.model())
       .model_id(model_config.model_id())
+      .random_seed(execution_config.random_seed())
       .extension_impl(execution_config.extension_impl())
       .task_type(model_config.task())
       .draft_model_path(speculative_config.draft_model())
       .backend(model_config.backend())
       .limit_image_per_prompt(model_config.limit_image_per_prompt())
+      .audio_max_upload_file_mb(model_config.audio_max_upload_file_mb())
+      .audio_max_decode_duration_s(model_config.audio_max_decode_duration_s())
       .max_encoder_cache_size(model_config.max_encoder_cache_size())
       .max_processor_cache_items(model_config.max_processor_cache_items())
       .block_size(kv_cache_config.block_size())
@@ -172,6 +174,8 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .enable_mtp_draft_body_tp1(speculative_config.enable_mtp_draft_body_tp1())
       .num_request_handling_threads(
           service_config.num_request_handling_threads())
+      .max_concurrent_requests(service_config.max_concurrent_requests())
+      .enable_json_object_output(service_config.enable_json_object_output())
       .communication_backend(parallel_config.communication_backend())
       .enable_eplb(eplb_config.enable_eplb())
       .redundant_experts_num(eplb_config.redundant_experts_num())
@@ -181,6 +185,8 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .rank_tablefile(eplb_config.rank_tablefile())
       .expert_parallel_degree(eplb_config.expert_parallel_degree())
       .enable_chunked_prefill(scheduler_config.enable_chunked_prefill())
+      .enable_dp_fair_token_budget(
+          scheduler_config.enable_dp_fair_token_budget())
       .master_node_addr(distributed_config.master_node_addr())
       .instance_role(InstanceRole(disagg_pd_config.instance_role()))
       .transfer_listen_port(
@@ -189,6 +195,9 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .node_rank(distributed_config.node_rank())
       .dp_size(parallel_config.dp_size())
       .cp_size(parallel_config.cp_size())
+      .kv_split_size(parallel_config.kv_split_size())
+      .layerwise_split_size(parallel_config.layerwise_split_size())
+      .enable_mm_encoder_dp(parallel_config.enable_mm_encoder_dp())
       .ep_size(parallel_config.ep_size())
       .tp_size(static_cast<int32_t>(parallel_config.tp_size()))
       .sp_size(static_cast<int32_t>(parallel_config.sp_size()))
@@ -208,10 +217,14 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .reasoning_parser(model_config.reasoning_parser())
       .priority_strategy(scheduler_config.priority_strategy())
       .host_blocks_factor(kv_cache_store_config.host_blocks_factor())
+      .enable_fabric_host_kv(kv_cache_store_config.enable_fabric_host_kv())
+      .enable_fabric_prefill_offload(
+          kv_cache_store_config.enable_fabric_prefill_offload())
       .enable_kvcache_store(kv_cache_store_config.enable_kvcache_store())
       .prefetch_timeout(kv_cache_store_config.prefetch_timeout())
       .prefetch_batch_size(kv_cache_store_config.prefetch_batch_size())
       .layers_wise_copy_batchs(kv_cache_store_config.layers_wise_copy_batchs())
+      .store_backend(kv_cache_store_config.store_backend())
       .store_protocol(kv_cache_store_config.store_protocol())
       .store_rdma_devices(kv_cache_store_config.store_rdma_devices())
       .store_master_server_address(
@@ -227,7 +240,21 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .profile_max_prompt_length(profile_config.profile_max_prompt_length())
       .enable_profile_kv_blocks(profile_config.enable_profile_kv_blocks())
       .disable_ttft_profiling(profile_config.disable_ttft_profiling())
+      .enable_online_profile(profile_config.enable_online_profile())
+      .profile_backend(profile_config.profile_backend())
+      .profile_dir(profile_config.profile_dir())
       .enable_graph(execution_config.enable_graph())
+      .enable_torch_compile(execution_config.enable_torch_compile())
+      .enable_dsa_multi_stream(execution_config.enable_dsa_multi_stream())
+      .disable_graph_warmup(execution_config.disable_graph_warmup())
+      .enable_fia_decode(execution_config.enable_fia_decode())
+      .enable_graph_vmm_pool(execution_config.enable_graph_vmm_pool())
+      .enable_graph_mm_encoder(execution_config.enable_graph_mm_encoder())
+      .mm_encoder_graph_capture_shapes(
+          execution_config.mm_encoder_graph_capture_shapes())
+      .enable_graph_double_buffer(execution_config.enable_graph_double_buffer())
+      .acl_graph_decode_batch_size_limit(
+          execution_config.acl_graph_decode_batch_size_limit())
       .enable_graph_mode_decode_no_padding(
           execution_config.enable_graph_mode_decode_no_padding())
       .enable_prefill_piecewise_graph(
@@ -240,6 +267,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .input_shm_size(execution_config.input_shm_size())
       .output_shm_size(execution_config.output_shm_size())
       .kv_cache_dtype(kv_cache_config.kv_cache_dtype())
+      .indexer_cache_dtype(kv_cache_config.indexer_cache_dtype())
 
       .is_local(is_local);
 

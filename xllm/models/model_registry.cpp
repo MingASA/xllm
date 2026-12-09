@@ -19,20 +19,27 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <iostream>
+#include <string>
 #include <unordered_set>
 #include <utility>
 
 #include "core/common/extension_registry.h"
 #include "core/common/options.h"
+#include "core/framework/config/dit_config.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
+#include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/dit_model_discovery.h"
 #include "core/framework/model_loader/hf_model_config.h"
+#include "core/platform/platform.h"
 #include "llm/py_causal_lm.h"
 #include "models.h"
+#include "models/dit/py_dit_model.h"
 #include "processors/cacheable_multimodal_processor.h"
 #include "processors/multimodal_processor_pipeline.h"
 #include "processors/text_prompt_processor.h"
@@ -70,6 +77,31 @@ namespace {
 }  // anonymous namespace
 
 namespace xllm {
+
+int32_t load_sliding_window(const JsonReader& json,
+                            std::optional<int32_t> enabled_default_window,
+                            std::initializer_list<const char*> window_keys,
+                            int32_t default_window) {
+  for (const char* key : {"use_sliding_window",
+                          "text_config.use_sliding_window",
+                          "transformer_layer_config.use_sliding_window"}) {
+    const auto* enabled = json.resolve(key);
+    if (enabled == nullptr || enabled->is_null() || enabled->is_object()) {
+      continue;
+    }
+    if (!enabled->is_boolean() || !enabled->get<bool>()) {
+      return default_window;
+    }
+    default_window = enabled_default_window.value_or(default_window);
+    break;
+  }
+  for (const char* key : window_keys) {
+    if (const auto window = json.value<int32_t>(key)) {
+      return std::max(/*a=*/0, *window);
+    }
+  }
+  return default_window;
+}
 
 namespace {
 
@@ -233,8 +265,8 @@ void resolve_npu_kernel_backend(Options* options,
 int64_t get_npu_linear_state_cache_block_limit(const std::string& model_type) {
 #if defined(USE_NPU)
   // Native and Python Qwen3.5 use the same MegaGdn state-slot layout.
-  if (is_qwen3_5_target_model_type(model_type) || model_type == "qwen3_5_mtp" ||
-      model_type == "qwen3_5_moe_mtp") {
+  if (is_qwen3_5_target_model_type(model_type) ||
+      is_qwen3_5_mtp_model_type(model_type)) {
     return 1024;
   }
 #endif
@@ -425,10 +457,6 @@ bool ModelRegistry::supports_dcp(const std::string& name) {
   return it != instance->model_registry_.end() && it->second.supports_dcp;
 }
 
-CausalLMFactory ModelRegistry::get_causallm_factory(const std::string& name) {
-  return get_causallm_factory(name, "native");
-}
-
 CausalLMFactory ModelRegistry::get_causallm_factory(
     const std::string& name,
     const std::string& implementation_key) {
@@ -443,10 +471,6 @@ CausalLMFactory ModelRegistry::get_causallm_factory(
     return nullptr;
   }
   return registration->second.factory;
-}
-
-CausalVLMFactory ModelRegistry::get_causalvlm_factory(const std::string& name) {
-  return get_causalvlm_factory(name, "native");
 }
 
 CausalVLMFactory ModelRegistry::get_causalvlm_factory(
@@ -594,27 +618,6 @@ std::string resolve_dit_pipeline_type(
 
 }  // namespace util
 
-void ModelRegistry::register_mtp_args_adapter(const std::string& name,
-                                              MtpArgsAdapter adapter) {
-  get_instance()->model_registry_[name].mtp_args_adapter = std::move(adapter);
-}
-
-void ModelRegistry::register_mtp_capabilities(
-    const std::string& name,
-    MtpModelCapabilities capabilities) {
-  get_instance()->model_registry_[name].mtp_capabilities = capabilities;
-}
-
-MtpModelCapabilities ModelRegistry::get_mtp_capabilities(
-    const std::string& name) {
-  const auto& models = get_instance()->model_registry_;
-  const auto entry = models.find(name);
-  if (entry == models.end()) {
-    return MtpModelCapabilities();
-  }
-  return entry->second.mtp_capabilities;
-}
-
 void ModelRegistry::register_graph_kv_capacity(const std::string& name,
                                                GraphKVCapacityAdapter adapter) {
   get_instance()->model_registry_[name].graph_kv_capacity_adapter =
@@ -630,37 +633,6 @@ int64_t ModelRegistry::get_graph_kv_capacity(const std::string& name,
     return default_capacity;
   }
   return it->second.graph_kv_capacity_adapter(args);
-}
-
-void ModelRegistry::configure_mtp_args(ModelArgs& args,
-                                       std::string_view algorithm,
-                                       bool is_draft_engine,
-                                       bool is_python_model) {
-  if (!is_draft_engine || !SpeculativeConfig::is_mtp_algorithm(algorithm)) {
-    return;
-  }
-  const int64_t num_layers = args.n_layers();
-  const auto& models = get_instance()->model_registry_;
-  const auto entry =
-      models.find(canonical_model_registration_name(args.model_type()));
-  if (entry != models.end() && entry->second.mtp_args_adapter) {
-    entry->second.mtp_args_adapter(args, is_python_model);
-  }
-  const int32_t num_draft_layers = args.num_nextn_predict_layers();
-  if (num_draft_layers <= 0) {
-    return;
-  }
-  if (args.n_layers() != num_draft_layers) {
-    args.mtp_start_layer_idx(args.n_layers()).n_layers(num_draft_layers);
-  }
-  const auto& index_topk_pattern = args.index_topk_pattern();
-  if (num_draft_layers < num_layers &&
-      index_topk_pattern.size() == static_cast<size_t>(num_layers)) {
-    args.index_topk_pattern(
-        index_topk_pattern.substr(/*pos=*/0, num_draft_layers));
-  }
-  args.first_k_dense_replace(
-      std::min(args.first_k_dense_replace(), num_draft_layers));
 }
 
 std::string ModelRegistry::get_model_backend(const std::string& name) {
@@ -691,8 +663,6 @@ std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
   MultimodalProcessorFactory multimodal_processor_factory =
       ModelRegistry::get_multimodal_processor_factory(resolved_name);
   if (multimodal_processor_factory == nullptr &&
-      ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl()) &&
       ModelRegistry::get_model_backend(resolved_name) == "llm") {
     return std::make_unique<MultimodalProcessor<TextPromptProcessor>>(
         model_args,
@@ -837,7 +807,79 @@ std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {
 }
 
 std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
-  // get the factory function for the model type from model registry
+  const auto& config = DiTConfig::get_instance();
+  const auto& parallel = context.get_parallel_args();
+  const bool python_impl =
+      ModelConfig::is_python_model_impl(context.model_impl());
+  const bool minimax_h3 = context.model_type() == "MiniMaxH3ModularPipeline";
+  const bool wan_i2v = context.model_type() == "WanImageToVideoPipeline";
+  const bool python_npu =
+      python_impl && Platform::is_npu() &&
+      context.get_tensor_options().device().type() == Platform::type_torch();
+  const std::string& task_type = config.dit_h3_task_type();
+  const bool a3_ref2va = python_npu && minimax_h3 && task_type == "ref2va" &&
+                         Platform::is_ascend_a3();
+  if (config.dit_minimax_h3_rainfusion_enabled() ||
+      config.dit_minimax_h3_vae_decoder_partition()) {
+    CHECK(a3_ref2va && parallel.world_size() == 16)
+        << "dit_minimax_h3_rainfusion_enabled and "
+           "dit_minimax_h3_vae_decoder_partition require Python MiniMax-H3 "
+           "Ref2VA on 16 Ascend A3 ranks with TP2, SP8 and VAE16";
+  }
+  if (config.enable_cache_dit()) {
+    CHECK(python_impl && (minimax_h3 || wan_i2v))
+        << "Cache-DiT supports Python MiniMax-H3 T2VA/Ref2VA and Wan2.1 I2V";
+  }
+  if (python_impl) {
+    if (wan_i2v && python_npu) {
+      CHECK(!config.dit_sparse_attention_enabled() &&
+            !ExecutionConfig::get_instance().enable_graph() &&
+            !LoadConfig::get_instance().enable_rolling_load())
+          << "Python Wan2.1 I2V requires dense eager execution";
+      CHECK(parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
+            parallel.vae_size() == 1 && parallel.text_encoder_tp_size() == 1)
+          << "Python Wan2.1 I2V supports TP/SP with CFG1, DP1, VAE1 and text "
+             "encoder TP1";
+      CHECK_EQ(config.max_requests_per_batch(), 1);
+      CHECK(context.get_quant_args("transformer").quant_method().empty())
+          << "Python Wan2.1 I2V requires dense floating point weights";
+      return std::make_unique<PyDiTModel>(context);
+    }
+    if (minimax_h3 && python_npu) {
+      CHECK(task_type != "ref2va" || !config.dit_laser_attention_enabled())
+          << "Python MiniMax-H3 Ref2VA requires "
+             "dit_laser_attention_enabled=false";
+      CHECK(!config.dit_sparse_attention_enabled() &&
+            !ExecutionConfig::get_instance().enable_graph() &&
+            !LoadConfig::get_instance().enable_rolling_load())
+          << "Python MiniMax-H3 requires dense eager execution";
+      const int32_t world_size = parallel.world_size();
+      const bool fl2va =
+          task_type == "fl2va" && (world_size == 4 || world_size == 8);
+      const bool ref2va =
+          a3_ref2va &&
+          (world_size == 4 || world_size == 8 || world_size == 16) &&
+          parallel.tp_size() == 2 && parallel.sp_size() == world_size / 2;
+      CHECK((fl2va || ref2va) && parallel.vae_size() == world_size &&
+            parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
+            (parallel.tp_size() == 1 || parallel.dit_tp_group_ != nullptr) &&
+            (parallel.sp_size() == 1 || parallel.dit_sp_group_ != nullptr) &&
+            parallel.dit_vae_group_ != nullptr)
+          << "Python MiniMax-H3 requires FL2VA on 4 or 8 ranks or TP2 Ref2VA "
+             "on 4, 8 or 16 A3 ranks, with TP*SP=world, VAE=world, CFG1 and "
+             "DP1";
+      CHECK_EQ(config.max_requests_per_batch(), 1);
+      const char* transformer_component =
+          task_type == "ref2va" ? "transformer_ref" : "transformer";
+      CHECK(
+          context.get_quant_args(transformer_component).quant_method().empty())
+          << "Python MiniMax-H3 requires dense floating point weights";
+      return std::make_unique<PyDiTModel>(context);
+    }
+    LOG(ERROR) << "Python DiT is unavailable for " << context.model_type()
+               << " on " << context.get_tensor_options().device();
+    return nullptr;
+  }
   auto factory = ModelRegistry::get_dit_model_factory(context.model_type());
   if (factory) {
     return factory(context);

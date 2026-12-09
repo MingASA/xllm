@@ -15,8 +15,13 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -24,10 +29,14 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/scheduler_config.h"
+#include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/platform/platform.h"
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/options.h"
+#include "core/runtime/vlm_worker_impl.h"
+#include "core/util/scope_guard.h"
 #include "models/model_registry.h"
 
 namespace xllm {
@@ -38,11 +47,15 @@ class EplbLoadTestModel final : public CausalLM {
   explicit EplbLoadTestModel(const ModelContext& context)
       : options_(context.get_tensor_options()) {}
 
-  ModelOutput forward(const torch::Tensor& /*tokens*/,
+  ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& /*positions*/,
                       std::vector<KVCache>& /*kv_caches*/,
-                      const ModelParamsView& /*parameters*/) override {
-    return {};
+                      const ModelParams& parameters) override {
+    updates_at_forward = updates.load();
+    if (parameters.expert.expert_load_data.defined()) {
+      parameters.expert.expert_load_data.fill_(7);
+    }
+    return ModelOutput(tokens.unsqueeze(/*dim=*/1));
   }
 
   torch::Tensor logits(const torch::Tensor& /*hidden_states*/,
@@ -56,22 +69,37 @@ class EplbLoadTestModel final : public CausalLM {
 
   const torch::TensorOptions& options() const override { return options_; }
 
+  bool supports_eplb() const override { return true; }
+
   void prepare_expert_weight(
       int32_t /*layer_id*/,
-      const std::vector<int32_t>& /*expert_ids*/) override {}
+      const std::vector<int32_t>& /*expert_ids*/) override {
+    ++prepares;
+  }
 
-  void update_expert_weight(int32_t /*layer_id*/) override {}
+  void start_expert_weight_transfer(int32_t /*layer_id*/) override {
+    ++transfers;
+  }
+  void update_expert_weight(int32_t /*layer_id*/) override { ++updates; }
+
+  std::atomic<int32_t> prepares{0};
+  int32_t transfers = 0;
+  std::atomic<int32_t> updates{0};
+  int32_t updates_at_forward = -1;
 
  private:
   torch::TensorOptions options_;
 };
 
-class EplbInitWorker final : public LLMWorkerImpl {
+template <typename Worker>
+class EplbInitWorkerBase final : public Worker {
  public:
-  using LLMWorkerImpl::LLMWorkerImpl;
+  using Worker::Worker;
+  static constexpr const char* kModelType =
+      std::is_same_v<Worker, VLMWorkerImpl> ? "vlm_eplb_worker_load_test"
+                                            : "eplb_worker_load_test";
 
-  bool initialize_model(int32_t num_speculative_tokens) {
-    constexpr const char* kModelType = "eplb_worker_load_test";
+  bool initialize_model() {
     static const bool registered = ModelRegistry::register_causallm_factory(
         kModelType, "native", [](const ModelContext& context) {
           return std::make_unique<EplbLoadTestModel>(context);
@@ -79,27 +107,51 @@ class EplbInitWorker final : public LLMWorkerImpl {
     if (!registered) {
       return false;
     }
-    context_ = make_context(num_speculative_tokens);
-    return init_model(context_);
+    this->context_ = make_context();
+    return this->init_model(this->context_);
   }
 
-  ModelContext make_context(int32_t num_speculative_tokens) {
+  ModelContext make_context() {
     ModelArgs args;
-    args.model_type("eplb_worker_load_test")
+    args.model_type(kModelType)
         .dtype("float32")
         .n_layers(3)
         .first_k_dense_replace(1)
         .n_routed_experts(4);
-    return load_model_config(std::move(args),
-                             QuantArgs{},
-                             num_speculative_tokens,
-                             /*tokenizer=*/nullptr);
+    const auto& options = this->options();
+    ModelContext context(
+        this->parallel_args_,
+        args,
+        QuantArgs{},
+        torch::TensorOptions().dtype(torch::kFloat32).device(this->device_),
+        options.num_speculative_tokens(),
+        options.enable_chunked_prefill(),
+        ModelBatchLimits{.max_tokens_per_batch = options.max_tokens_per_batch(),
+                         .max_seqs_per_batch = options.max_seqs_per_batch()},
+        options.enable_fia_decode(),
+        options.is_draft_engine(),
+        options.speculative_algorithm());
+    context.set_model_impl(options.model_impl());
+    return context;
   }
 
-  const torch::Tensor& expert_load_data() const { return expert_load_data_; }
+  const torch::Tensor& expert_load_data() const {
+    return this->expert_load_data_;
+  }
 
-  bool has_eplb_executor() const { return eplb_executor_ != nullptr; }
+  bool has_eplb_executor() const { return this->eplb_executor_ != nullptr; }
+
+  void disable_result_driver() {
+    this->driver_ = false;
+    this->dp_driver_ = false;
+  }
+
+  EplbLoadTestModel& model() {
+    return static_cast<EplbLoadTestModel&>(*this->model_);
+  }
 };
+
+using EplbInitWorker = EplbInitWorkerBase<LLMWorkerImpl>;
 
 class EplbWorkerOptionsTest : public ::testing::Test {
  protected:
@@ -153,7 +205,6 @@ TEST_F(EplbWorkerOptionsTest,
     runtime::Options options;
     options.backend("llm")
         .enable_graph(false)
-        .enable_speculative_decode(true)
         .num_speculative_tokens(4)
         .eplb_worker_config(config);
     runtime::Options draft_options = options;
@@ -170,10 +221,8 @@ TEST_F(EplbWorkerOptionsTest,
     draft_options.eplb_worker_config(EplbWorkerConfig{});
     parallel_args.eplb_worker_config(EplbWorkerConfig{});
 
-    ModelContext target_context =
-        target.make_context(/*num_speculative_tokens=*/4);
-    ModelContext draft_context =
-        draft.make_context(/*num_speculative_tokens=*/0);
+    ModelContext target_context = target.make_context();
+    ModelContext draft_context = draft.make_context();
     const ModelContext copied_context = target_context;
     const ModelContext quantized_context =
         draft_context.with_quant_args(QuantArgs{});
@@ -193,15 +242,181 @@ TEST_F(EplbWorkerOptionsTest,
     EXPECT_TRUE(draft.options().is_draft_engine());
     EXPECT_EQ(target.options().num_speculative_tokens(), 4);
     EXPECT_EQ(draft.options().num_speculative_tokens(), 4);
-    EXPECT_EQ(target_context.num_speculative_tokens(), 4);
-    EXPECT_EQ(draft_context.num_speculative_tokens(), 0);
-    EXPECT_EQ(copied_context.num_speculative_tokens(), 4);
-    EXPECT_EQ(quantized_context.num_speculative_tokens(), 0);
   }
 }
 
 TEST_F(EplbWorkerOptionsTest,
-       LoadsFollowInjectedConfigAndExecutorBelongsToTarget) {
+       BatchLimitsFollowIndependentTargetAndDraftOptions) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "An accelerator is required for worker construction.";
+  }
+  SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
+  const int32_t previous_tokens = scheduler_config.max_tokens_per_batch();
+  const int32_t previous_seqs = scheduler_config.max_seqs_per_batch();
+  ScopeGuard restore_config([&] {
+    scheduler_config.max_tokens_per_batch(previous_tokens)
+        .max_seqs_per_batch(previous_seqs);
+  });
+  scheduler_config.max_tokens_per_batch(1).max_seqs_per_batch(1);
+
+  runtime::Options target_options;
+  target_options.backend("llm")
+      .enable_graph(false)
+      .num_speculative_tokens(4)
+      .max_tokens_per_batch(17)
+      .max_seqs_per_batch(5);
+  runtime::Options draft_options = target_options;
+  draft_options.is_draft_engine(true)
+      .max_tokens_per_batch(9)
+      .max_seqs_per_batch(3);
+  const torch::Device device(Platform::type_torch(), /*index=*/0);
+  const ParallelArgs parallel_args(/*rank=*/0,
+                                   /*world_size=*/1,
+                                   /*process_group=*/nullptr);
+  EplbInitWorker target(parallel_args, device, target_options);
+  EplbInitWorker draft(parallel_args, device, draft_options);
+  target_options.max_tokens_per_batch(99).max_seqs_per_batch(99);
+  draft_options.max_tokens_per_batch(99).max_seqs_per_batch(99);
+
+  const ModelContext target_context = target.make_context();
+  const ModelContext draft_context = draft.make_context();
+  scheduler_config.max_tokens_per_batch(2).max_seqs_per_batch(2);
+  const ModelContext parallel_context =
+      target_context.with_parallel_args(parallel_args);
+  const ModelContext quant_context = draft_context.with_quant_args(QuantArgs{});
+  EXPECT_EQ(target_context.batch_limits().max_tokens_per_batch, 17);
+  EXPECT_EQ(target_context.batch_limits().max_seqs_per_batch, 5);
+  EXPECT_EQ(parallel_context.batch_limits().max_tokens_per_batch, 17);
+  EXPECT_EQ(parallel_context.batch_limits().max_seqs_per_batch, 5);
+  EXPECT_EQ(draft_context.batch_limits().max_tokens_per_batch, 9);
+  EXPECT_EQ(draft_context.batch_limits().max_seqs_per_batch, 3);
+  EXPECT_EQ(quant_context.batch_limits().max_tokens_per_batch, 9);
+  EXPECT_EQ(quant_context.batch_limits().max_seqs_per_batch, 3);
+  EXPECT_EQ(target_context.num_decode_tokens_per_req(), 5);
+  EXPECT_EQ(draft_context.num_decode_tokens_per_req(), 1);
+
+  // Capture more rows than the conflicting singleton permits.
+  ModelArgs capture_args;
+  capture_args.hidden_size(2).layers_to_capture({0});
+  const ModelContext* contexts[] = {&parallel_context, &quant_context};
+  for (const ModelContext* context : contexts) {
+    const int32_t tokens = context->batch_limits().max_tokens_per_batch;
+    AuxHiddenCapture capture(
+        capture_args, context->get_tensor_options(), tokens);
+    const torch::Tensor hidden =
+        torch::ones({tokens, 2}, context->get_tensor_options());
+    capture.capture_layer(/*layer_idx=*/0, hidden, std::nullopt);
+    const ModelOutput output = capture.finalize(hidden);
+    ASSERT_TRUE(output.aux_hidden_states.defined());
+    EXPECT_EQ(output.aux_hidden_states.sizes(), hidden.sizes());
+    EXPECT_TRUE(torch::equal(output.aux_hidden_states, hidden));
+  }
+}
+
+TEST_F(EplbWorkerOptionsTest,
+       FiaDecodeFollowsIndependentTargetAndDraftOptions) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "An accelerator is required for worker construction.";
+  }
+  ExecutionConfig& execution_config = ExecutionConfig::get_instance();
+  const bool previous_fia_decode = execution_config.enable_fia_decode();
+  ScopeGuard restore_config(
+      [&]() { execution_config.enable_fia_decode(previous_fia_decode); });
+  const torch::Device device(Platform::type_torch(), /*index=*/0);
+  const ParallelArgs parallel_args(/*rank=*/0,
+                                   /*world_size=*/1,
+                                   /*process_group=*/nullptr);
+  for (const bool enable_fia_decode : {false, true}) {
+    SCOPED_TRACE(enable_fia_decode);
+    execution_config.enable_fia_decode(!enable_fia_decode);
+    runtime::Options target_options;
+    target_options.backend("llm").enable_fia_decode(enable_fia_decode);
+    runtime::Options draft_options = target_options;
+    draft_options.is_draft_engine(true).enable_fia_decode(!enable_fia_decode);
+    EplbInitWorker target(parallel_args, device, target_options);
+    EplbInitWorker draft(parallel_args, device, draft_options);
+    target_options.enable_fia_decode(!enable_fia_decode);
+    draft_options.enable_fia_decode(enable_fia_decode);
+
+    const ModelContext target_context = target.make_context();
+    const ModelContext draft_context = draft.make_context();
+    execution_config.enable_fia_decode(enable_fia_decode);
+    const ModelContext parallel_context =
+        target_context.with_parallel_args(parallel_args);
+    const ModelContext quant_context =
+        draft_context.with_quant_args(QuantArgs{});
+    EXPECT_EQ(target_context.enable_fia_decode(), enable_fia_decode);
+    EXPECT_EQ(parallel_context.enable_fia_decode(), enable_fia_decode);
+    EXPECT_EQ(draft_context.enable_fia_decode(), !enable_fia_decode);
+    EXPECT_EQ(quant_context.enable_fia_decode(), !enable_fia_decode);
+  }
+}
+
+TEST_F(EplbWorkerOptionsTest, ModelImplementationFollowsTargetAndDraftOptions) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "An accelerator is required for worker construction.";
+  }
+  const torch::Device device(Platform::type_torch(), /*index=*/0);
+  const ParallelArgs parallel_args(/*rank=*/0,
+                                   /*world_size=*/1,
+                                   /*process_group=*/nullptr);
+  for (const std::string implementation : {"native", "python", "py", ""}) {
+    SCOPED_TRACE(implementation);
+    const bool is_python = ModelConfig::is_python_model_impl(implementation);
+    ModelConfig::get_instance().model_impl(is_python ? "native" : "python");
+    runtime::Options target_options;
+    target_options.backend("llm").model_impl(implementation);
+    runtime::Options draft_options = target_options;
+    draft_options.is_draft_engine(true);
+    EplbInitWorker target(parallel_args, device, target_options);
+    EplbInitWorker draft(parallel_args, device, draft_options);
+    target_options.model_impl("other");
+    draft_options.model_impl("other");
+
+    const ModelContext target_context = target.make_context();
+    const ModelContext draft_context = draft.make_context();
+    EXPECT_EQ(target_context.get_model_impl(), implementation);
+    EXPECT_EQ(draft_context.get_model_impl(), implementation);
+    const ModelContext derived_context =
+        draft_context.with_quant_args(QuantArgs{});
+    ModelConfig::get_instance().model_impl("changed_after_context_creation");
+    EXPECT_EQ(derived_context.get_model_impl(), implementation);
+
+    auto verify_dummy_input = [&]<typename Input>(const ModelContext& context) {
+      Input input;
+      auto& batch = input.input_params.meta.execution_batch;
+      batch.num_reqs = 2;
+      batch.num_tokens = 2;
+      batch.num_scheduled_tokens = {1, 1};
+      batch.num_computed_tokens = {5, 6};
+      batch.is_prefilling = {false, false};
+      batch.query_start_loc = {0, 1, 2};
+      build_dummy_forward_input(input, /*query_width=*/3, context);
+      EXPECT_EQ(input.token_ids.numel(), 3);
+      EXPECT_EQ(input.token_ids.device(), device);
+      EXPECT_EQ(input.positions.numel(), 3);
+      EXPECT_EQ(input.input_params.embedding.linear_state_indices.numel(), 3);
+      EXPECT_EQ(batch.num_reqs, is_python ? 0 : 2);
+      EXPECT_EQ(batch.num_tokens, is_python ? 3 : 2);
+      EXPECT_EQ(batch.num_scheduled_tokens.empty(), is_python);
+      EXPECT_EQ(batch.num_computed_tokens.empty(), is_python);
+      EXPECT_EQ(batch.is_prefilling.empty(), is_python);
+      const std::vector<int32_t> expected_starts =
+          is_python ? std::vector<int32_t>{0} : std::vector<int32_t>{0, 1, 2};
+      EXPECT_EQ(batch.query_start_loc, expected_starts);
+    };
+    verify_dummy_input.template operator()<ForwardInput>(target_context);
+    verify_dummy_input.template operator()<ForwardInput>(derived_context);
+  }
+}
+
+template <typename Worker>
+class EplbWorkerInitializationTest : public EplbWorkerOptionsTest {};
+using EplbWorkers = testing::Types<LLMWorkerImpl, VLMWorkerImpl>;
+TYPED_TEST_SUITE(EplbWorkerInitializationTest, EplbWorkers);
+
+TYPED_TEST(EplbWorkerInitializationTest,
+           LoadsFollowInjectedConfigAndExecutorBelongsToTarget) {
   if (Platform::device_count() < 1) {
     GTEST_SKIP() << "An accelerator is required for worker initialization.";
   }
@@ -222,18 +437,17 @@ TEST_F(EplbWorkerOptionsTest,
     runtime::Options target_options;
     target_options.backend("llm")
         .enable_graph(false)
-        .enable_speculative_decode(true)
         .num_speculative_tokens(4)
         .eplb_worker_config(config);
     runtime::Options draft_options = target_options;
     draft_options.is_draft_engine(true);
-    EplbInitWorker target(parallel_args, device, target_options);
-    EplbInitWorker draft(parallel_args, device, draft_options);
+    EplbInitWorkerBase<TypeParam> target(parallel_args, device, target_options);
+    EplbInitWorkerBase<TypeParam> draft(parallel_args, device, draft_options);
     target_options.eplb_worker_config(EplbWorkerConfig{});
     draft_options.eplb_worker_config(EplbWorkerConfig{});
 
-    ASSERT_TRUE(target.initialize_model(/*num_speculative_tokens=*/4));
-    ASSERT_TRUE(draft.initialize_model(/*num_speculative_tokens=*/0));
+    ASSERT_TRUE(target.initialize_model());
+    ASSERT_TRUE(draft.initialize_model());
     EXPECT_EQ(target.has_eplb_executor(), enabled);
     EXPECT_FALSE(draft.has_eplb_executor());
     EXPECT_EQ(target.expert_load_data().defined(), enabled);
@@ -252,8 +466,91 @@ TEST_F(EplbWorkerOptionsTest,
     EXPECT_EQ(draft.expert_load_data().device(), device);
     EXPECT_NE(target.expert_load_data().data_ptr(),
               draft.expert_load_data().data_ptr());
-    EXPECT_EQ(target.expert_load_data().count_nonzero().item<int64_t>(), 0);
-    EXPECT_EQ(draft.expert_load_data().count_nonzero().item<int64_t>(), 0);
+    EXPECT_EQ(
+        target.expert_load_data().count_nonzero().template item<int64_t>(), 0);
+    EXPECT_EQ(draft.expert_load_data().count_nonzero().template item<int64_t>(),
+              0);
+  }
+}
+
+TYPED_TEST(EplbWorkerInitializationTest,
+           NonDriverReportsLoadsAndPreparationInBothSyncModes) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "An accelerator is required for worker execution.";
+  }
+  using Input = ForwardInput;
+  const torch::Device device(Platform::type_torch(), /*index=*/0);
+  const ParallelArgs parallel_args(/*rank=*/0,
+                                   /*world_size=*/1,
+                                   /*process_group=*/nullptr);
+  for (bool overlap : {false, true}) {
+    SCOPED_TRACE(overlap);
+    runtime::Options options;
+    options.backend(std::is_same_v<TypeParam, LLMWorkerImpl> ? "llm" : "vlm")
+        .enable_graph(false)
+        .enable_schedule_overlap(overlap)
+        .eplb_worker_config(EplbWorkerConfig{.enabled = true});
+    EplbInitWorkerBase<TypeParam> worker(parallel_args, device, options);
+    ASSERT_TRUE(worker.initialize_model());
+    worker.disable_result_driver();
+    Device execution_device(device);
+    auto stream = execution_device.get_stream_from_pool();
+    Input input(/*is_multimodal=*/std::is_same_v<TypeParam, VLMWorkerImpl>);
+    input.token_ids = torch::tensor({1}, torch::kInt32);
+    input.positions = torch::zeros_like(input.token_ids);
+    input.input_params.meta.num_sequences = 1;
+    input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
+    input.input_params.expert.eplb_info.prepare_layer_id = 0;
+    input.input_params.expert.eplb_info.prepare_token = 19;
+    input.input_params.expert.eplb_info.expert_ids = {0, 1, 2, 3};
+    auto execute = [&]() {
+      Input processed;
+      worker.prepare_work_before_execute(input, processed);
+      WorkerImpl& leaf = worker;
+      auto output = overlap ? leaf.execute_no_sync_on_stream(
+                                  processed,
+                                  *stream,
+                                  WorkerImpl::ForwardCompletion::RECORD_EVENT)
+                            : leaf.step(processed);
+      EXPECT_EQ(stream->synchronize(), 0);
+      return output;
+    };
+    auto output = execute();
+    ASSERT_TRUE(output.has_value());
+    ASSERT_TRUE(output->expert_load_data.defined());
+    EXPECT_TRUE(torch::equal(output->expert_load_data,
+                             torch::full_like(worker.expert_load_data(), 7)));
+    EXPECT_FALSE(output->logits.defined());
+    input.input_params.expert.eplb_info = EplbInfo{};
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (output->prepared_token == -1 &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      output = execute();
+      ASSERT_TRUE(output.has_value());
+    }
+    EXPECT_EQ(output->prepared_token, 19);
+    EXPECT_EQ(worker.model().prepares.load(), 1);
+    input.input_params.expert.eplb_info.update_layer_id = 0;
+    output = execute();
+    ASSERT_TRUE(output.has_value());
+    EXPECT_EQ(output->prepared_token, -1);
+    EXPECT_EQ(worker.model().transfers, 1);
+    EXPECT_EQ(worker.model().updates_at_forward, 0);
+    EXPECT_EQ(worker.model().updates.load(), 1);
+    if constexpr (std::is_same_v<TypeParam, VLMWorkerImpl>) {
+      input = Input(/*is_multimodal=*/true);
+      output = execute();
+      ASSERT_TRUE(output.has_value());
+      ASSERT_TRUE(output->expert_load_data.defined());
+      EXPECT_EQ(
+          output->expert_load_data.count_nonzero().template item<int64_t>(), 0);
+      EXPECT_EQ(output->prepared_token, -1);
+      if (overlap) {
+        EXPECT_NE(output->ready_event, nullptr);
+      }
+    }
   }
 }
 

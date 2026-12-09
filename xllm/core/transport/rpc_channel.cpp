@@ -26,7 +26,7 @@ limitations under the License.
 #include "core/distributed_runtime/worker_model_codec.h"
 #include "core/kv_cache/transfer/kv_transport_codec.h"
 #include "core/runtime/forward_input_encoding.h"
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 
 namespace xllm {
 
@@ -95,6 +95,13 @@ bool RpcChannel::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
   }
 
   return true;
+}
+
+void RpcChannel::get_store_key_layout(proto::StoreKeyLayout* layout) {
+  proto::Empty req;
+  brpc::Controller cntl;
+  stub_->GetStoreKeyLayout(&cntl, &req, layout, nullptr);
+  CHECK(!cntl.Failed()) << cntl.ErrorText();
 }
 
 bool RpcChannel::get_cache_info(uint64_t& cluster_id,
@@ -253,7 +260,7 @@ bool RpcChannel::pull_kv_blocks(
 }
 
 void RpcChannel::execute_llm_model_async(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   execute_llm_model_with_brpc(input, promise, encoding);
@@ -328,15 +335,17 @@ void RpcChannel::transfer_kv_blocks(
       << batch_id;
 }
 
-bool RpcChannel::wait_for_kv_blocks_transfer(uint64_t batch_id) {
+bool RpcChannel::wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                             bool writeback) {
   proto::WaitForKVBlocksTransferRequest request;
   request.set_batch_id(batch_id);
+  request.set_writeback(writeback);
   proto::Status response;
   brpc::Controller controller;
   stub_->WaitForKVBlocksTransfer(&controller, &request, &response, nullptr);
   if (controller.Failed() || !response.ok()) {
-    LOG(ERROR) << "Host KV restore completion RPC failed for batch_id="
-               << batch_id << ": " << controller.ErrorText();
+    LOG(ERROR) << "Host KV completion RPC failed for batch_id=" << batch_id
+               << ": " << controller.ErrorText();
     return false;
   }
   return true;
@@ -460,6 +469,14 @@ class ClientStreamReceiver final : public brpc::StreamInputHandler {
     const size_t batch_size = result_->batch_wire_size();
     // The worker pads a short final batch to the configured batch size. The
     // result object validates the configured size and ignores padding units.
+    if (size == 1 && messages[0]->length() == 1) {
+      uint8_t code = 0;
+      messages[0]->copy_to(&code, sizeof(code));
+      if (code == kPrefetchReadError) {
+        result_->mark_worker_failed();
+        return send_control(id, PrefetchControl::STOP) ? 0 : -1;
+      }
+    }
     const size_t expected_bytes = batch_size * 2;
     if (size != 1 || messages[0]->length() != expected_bytes) {
       LOG(ERROR) << "Invalid Mooncake prefetch result frame: worker="
@@ -596,7 +613,7 @@ bool RpcChannel::get_last_vlm_step_result_async(
 }
 
 bool RpcChannel::execute_llm_model_with_brpc(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   proto::LLMForwardRequest request;
@@ -608,7 +625,7 @@ bool RpcChannel::execute_llm_model_with_brpc(
                : input.to_packed_attachment(request.mutable_packed_input(),
                                             done->cntl.request_attachment());
   if (!encoded) {
-    LOG(ERROR) << "Failed to pack LlmForwardInput for remote execution";
+    LOG(ERROR) << "Failed to pack ForwardInput for remote execution";
     promise.setValue(std::optional<RawForwardOutput>{});
     return false;
   }
@@ -674,14 +691,14 @@ void ExecuteDITModelClosure::Run() {
 }
 
 void RpcChannel::execute_vlm_model_async(
-    const VlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   execute_vlm_model_with_brpc(input, promise, encoding);
 }
 
 bool RpcChannel::execute_vlm_model_with_brpc(
-    const VlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   proto::VLMForwardRequest request;
@@ -693,7 +710,7 @@ bool RpcChannel::execute_vlm_model_with_brpc(
                : input.to_packed_attachment(request.mutable_packed_input(),
                                             done->cntl.request_attachment());
   if (!encoded) {
-    LOG(ERROR) << "Failed to pack VlmForwardInput for remote execution";
+    LOG(ERROR) << "Failed to pack ForwardInput for remote execution";
     promise.setValue(std::optional<RawForwardOutput>{});
     return false;
   }
@@ -738,9 +755,8 @@ void InitModelClosure::Run() {
 void TransferBlocksClosure::Run() {
   std::unique_ptr<TransferBlocksClosure> self_guard(this);
 
-  bool success = !cntl.Failed();
-  if (!success) {
-    promise.setValue(0);
+  if (cntl.Failed()) {
+    promise.setException(std::runtime_error(cntl.ErrorText()));
   } else {
     promise.setValue(response.success_cnt());
   }

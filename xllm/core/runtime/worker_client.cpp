@@ -24,9 +24,13 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 
 namespace xllm {
+
+void WorkerClient::get_store_key_layout(proto::StoreKeyLayout* layout) {
+  worker_->get_store_key_layout(layout);
+}
 
 void WorkerClient::get_cache_info(uint64_t& cluster_id,
                                   std::string& addr,
@@ -70,9 +74,9 @@ WorkerClient::estimate_kv_cache_capacity_async() {
 
 folly::SemiFuture<std::optional<RawForwardOutput>>
 WorkerClient::step_remote_async(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     std::shared_ptr<ForwardInputEncoding> /*encoding*/) {
-  LOG(FATAL) << "WorkerClient Method step_remote_async with LlmForwardInput "
+  LOG(FATAL) << "WorkerClient Method step_remote_async with ForwardInput "
                 "param is UnImplemented.";
   return folly::makeSemiFuture(std::optional<RawForwardOutput>(std::nullopt));
 }
@@ -80,14 +84,6 @@ WorkerClient::step_remote_async(
 folly::SemiFuture<std::optional<RawForwardOutput>>
 WorkerClient::step_remote_async(const DiTForwardInput& /*input*/) {
   LOG(FATAL) << "Native DiT remote execution requires a remote worker";
-  return folly::makeSemiFuture(std::optional<RawForwardOutput>{});
-}
-
-folly::SemiFuture<std::optional<RawForwardOutput>>
-WorkerClient::step_remote_async(
-    const VlmForwardInput& /*input*/,
-    std::shared_ptr<ForwardInputEncoding> /*encoding*/) {
-  LOG(FATAL) << "Native VLM local execution requires step_async";
   return folly::makeSemiFuture(std::optional<RawForwardOutput>{});
 }
 
@@ -129,11 +125,17 @@ void WorkerClient::prefetch_from_storage(
   NOT_IMPLEMENTED();
 }
 
-folly::SemiFuture<uint32_t> WorkerClient::transfer_kv_blocks(
+folly::SemiFuture<bool> WorkerClient::wait_for_host_writeback(
+    uint64_t batch_id) {
+  NOT_IMPLEMENTED();
+  return folly::makeSemiFuture(false);
+}
+
+HostRestoreReceipt WorkerClient::transfer_kv_blocks(
     const uint64_t batch_id,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
   NOT_IMPLEMENTED();
-  return folly::makeSemiFuture(uint32_t(0));
+  return {folly::makeSemiFuture(), folly::makeSemiFuture(uint32_t(0))};
 }
 
 folly::SemiFuture<bool> WorkerClient::sleep_async(MasterStatus master_status,

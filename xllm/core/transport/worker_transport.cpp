@@ -53,6 +53,10 @@ bool WorkerTransport::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
   return channel_->allocate_kv_cache(kv_cache_shape);
 }
 
+void WorkerTransport::get_store_key_layout(proto::StoreKeyLayout* layout) {
+  channel_->get_store_key_layout(layout);
+}
+
 bool WorkerTransport::get_cache_info(uint64_t& cluster_id,
                                      std::string& addr,
                                      uint16_t& port) {
@@ -100,7 +104,7 @@ bool WorkerTransport::pull_kv_blocks(
 }
 
 void WorkerTransport::execute_llm_model_async(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   channel_->execute_llm_model_async(input, promise, encoding);
@@ -113,7 +117,7 @@ void WorkerTransport::execute_dit_model_async(
 }
 
 void WorkerTransport::execute_vlm_model_async(
-    const VlmForwardInput& input,
+    const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,
     ForwardInputEncoding* encoding) {
   channel_->execute_vlm_model_async(input, promise, encoding);
@@ -140,8 +144,9 @@ void WorkerTransport::transfer_kv_blocks(
   channel_->transfer_kv_blocks(batch_id, block_transfer_info);
 }
 
-bool WorkerTransport::wait_for_kv_blocks_transfer(uint64_t batch_id) {
-  return channel_->wait_for_kv_blocks_transfer(batch_id);
+bool WorkerTransport::wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                                  bool writeback) {
+  return channel_->wait_for_kv_blocks_transfer(batch_id, writeback);
 }
 
 void WorkerTransport::prefetch_from_storage(

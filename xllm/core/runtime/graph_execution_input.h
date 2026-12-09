@@ -17,106 +17,47 @@ limitations under the License.
 
 #include <torch/torch.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <vector>
 
-#include "core/common/global_flags.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_params_view.h"
-#include "core/framework/model/seq_lens.h"
+#include "core/framework/model/model_params.h"
 #include "core/layers/common/attention_metadata.h"
-#include "core/layers/common/attention_metadata_builder.h"
 
 namespace xllm {
 
-// Borrow unchanged execution input. Detach host metadata only when graph
-// preparation changes it; tensor storage deliberately remains shared.
-// The source must outlive this adapter, including when it already owns a view.
-template <typename Params>
+class KVCache;
+
+inline constexpr auto kGraphAttentionCacheDtype = torch::kBFloat16;
+
 class GraphExecutionInput final {
  public:
-  explicit GraphExecutionInput(const Params& source) : source_(source) {}
-  GraphExecutionInput(Params&&) = delete;
+  explicit GraphExecutionInput(const ModelParams& source);
+  GraphExecutionInput(ModelParams&&) = delete;
   GraphExecutionInput(const GraphExecutionInput&) = delete;
-  GraphExecutionInput& operator=(const GraphExecutionInput&) = delete;
-  GraphExecutionInput(GraphExecutionInput&&) = default;
-  GraphExecutionInput& operator=(GraphExecutionInput&&) = delete;
 
-  const Params& params() const {
-    return owned_params_ ? *owned_params_ : source_;
-  }
-
-  Params& mutable_params() {
-    if (!owned_params_) {
-      owned_params_.emplace(source_.clone().view());
-    }
-    return *owned_params_;
-  }
-
-  void pad_dp_token_counts(int32_t token_count) {
-    const auto& token_counts = params().parallel.dp_global_token_nums;
-    if (token_counts.size() <= 1 || std::all_of(token_counts.begin(),
-                                                token_counts.end(),
-                                                [token_count](int32_t count) {
-                                                  return count == token_count;
-                                                })) {
-      return;
-    }
-    auto& padded_counts = mutable_params().parallel.dp_global_token_nums;
-    std::fill(padded_counts.begin(), padded_counts.end(), token_count);
-  }
+  const ModelParams& params() const;
+  ModelParams& mutable_params();
+  void pad_dp_token_counts(int32_t token_count);
 
  private:
-  const Params& source_;
-  std::optional<Params> owned_params_;
+  const ModelParams& source_;
+  std::optional<ModelParams> owned_params_;
 };
 
-template <typename Params>
-inline void fill_persistent_graph_cu_seq_lens(const Params& params,
-                                              int64_t actual_batch_size,
-                                              int64_t actual_num_tokens,
-                                              int64_t padded_num_tokens,
-                                              torch::Tensor& q_cu_seq_lens,
-                                              torch::Tensor& kv_cu_seq_lens) {
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "cumsum q_seq_lens into persistent buffer: src shape="
-      << params.attention.device.q_seq_lens.sizes()
-      << ", rows=" << actual_batch_size;
-  util::fill_query_start_loc(
-      params.attention.device.q_seq_lens, actual_batch_size, q_cu_seq_lens);
+void fill_persistent_graph_cu_seq_lens(const ModelParams& params,
+                                       int64_t actual_batch_size,
+                                       int64_t actual_num_tokens,
+                                       int64_t padded_num_tokens,
+                                       torch::Tensor& q_cu_seq_lens,
+                                       torch::Tensor& kv_cu_seq_lens);
 
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "cumsum kv_seq_lens into persistent buffer: src shape="
-      << params.attention.device.kv_seq_lens.sizes()
-      << ", rows=" << actual_batch_size;
-  util::fill_query_start_loc(
-      params.attention.device.kv_seq_lens, actual_batch_size, kv_cu_seq_lens);
+void validate_graph_attention_cache(const std::vector<KVCache>& kv_caches);
 
-  if (params.meta.batch_forward_type.is_decode() &&
-      params.meta.q_max_seq_len <= 1 && padded_num_tokens > actual_num_tokens) {
-    util::pad_query_start_loc(
-        kv_cu_seq_lens, actual_batch_size + 1, padded_num_tokens + 1);
-  }
-}
-
-template <typename Params>
-inline std::shared_ptr<layer::AttentionMetadata> build_graph_attention_metadata(
-    const Params& params,
-    const ModelArgs& args,
-    bool skip_cu_seq_lens) {
-  const layer::AttentionMetadataBuildOptions build_options{
-      .skip_cu_seq_lens = skip_cu_seq_lens};
-  std::shared_ptr<layer::AttentionMetadata> attn_metadata =
-      std::make_shared<layer::AttentionMetadata>(
-          layer::AttentionMetadataBuilder::build(params,
-                                                 args.enable_mla(),
-                                                 /*attn_mask=*/{},
-                                                 /*device=*/std::nullopt,
-                                                 build_options));
-  attn_metadata->enable_cuda_graph = true;
-  return attn_metadata;
-}
+std::shared_ptr<layer::AttentionMetadata> build_graph_attention_metadata(
+    const ModelParams& params,
+    const ModelArgs& args);
 
 }  // namespace xllm

@@ -21,13 +21,13 @@ limitations under the License.
 
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 
 #include "common/macros.h"
 #include "common/metrics.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/sampling/sampler.h"
-#include "core/framework/speculative/draft_extend_input.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
@@ -38,10 +38,9 @@ namespace xllm {
 
 namespace {
 
-void wait_input_ready_events(const VlmForwardInput& input,
-                             const Stream& stream) {
+void wait_input_ready_events(const ForwardInput& input, const Stream& stream) {
   CHECK(stream.wait_event(input.runtime.metadata_ready_event))
-      << "failed to wait VlmForwardInput metadata ready event";
+      << "failed to wait ForwardInput metadata ready event";
 }
 
 }  // namespace
@@ -59,11 +58,26 @@ bool VLMWorkerImpl::init_model(ModelContext& context) {
 
   // initialize model
   context.set_encoder_embedding_mode(false);
-  model_ = create_vlm_model(context);
+  const std::string& model_type = context.get_model_args().model_type();
+  const std::string& implementation = context.get_extension_impl().empty()
+                                          ? context.get_model_impl()
+                                          : context.get_extension_impl();
+  // A model type may register both a text decoder and a vision wrapper.
+  const bool text_model = ModelRegistry::get_causalvlm_factory(
+                              canonical_model_registration_name(model_type),
+                              implementation) == nullptr &&
+                          ModelRegistry::get_model_backend(model_type) == "llm";
+  model_ = text_model ? create_llm_model(context) : create_vlm_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
+  if (options_.eplb_worker_config().enabled) {
+    CHECK(model_->supports_eplb())
+        << "Model does not support EPLB expert weight migration: "
+        << model_type;
+  }
   model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
+  initialize_eplb(context);
   return true;
 }
 
@@ -72,14 +86,14 @@ bool VLMWorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
   return WorkerImpl::virtual_memory_sleep(master_status);
 }
 
-std::optional<ForwardOutput> VLMWorkerImpl::step(const VlmForwardInput& input) {
+std::optional<ForwardOutput> VLMWorkerImpl::step(const ForwardInput& input) {
   std::unique_ptr<Stream> stream = device_.current_stream();
   wait_input_ready_events(input, *stream);
   return step_internal(input, ForwardSyncPolicy::LEGACY);
 }
 
 std::optional<ForwardOutput> VLMWorkerImpl::step_for_schedule_overlap(
-    const VlmForwardInput& input,
+    const ForwardInput& input,
     const std::function<void()>& prepare_sampling) {
   prepare_schedule_overlap(input);
   return execute_no_sync_on_stream(input,
@@ -89,7 +103,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_for_schedule_overlap(
 }
 
 std::optional<ForwardOutput> VLMWorkerImpl::execute_no_sync_on_stream(
-    const VlmForwardInput& input,
+    const ForwardInput& input,
     Stream& compute_stream,
     ForwardCompletion completion,
     const std::function<void()>& prepare_sampling) {
@@ -100,7 +114,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::execute_no_sync_on_stream(
 }
 
 std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
-    const VlmForwardInput& input,
+    const ForwardInput& input,
     ForwardSyncPolicy sync_policy,
     ForwardCompletion completion,
     const std::function<void()>& prepare_sampling) {
@@ -109,7 +123,20 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
       input.input_params.meta.num_sequences == 0 &&
       (!input.token_ids.defined() || input.token_ids.numel() == 0);
   if (empty_shard) {
-    return ForwardOutput{};
+    ForwardOutput output;
+    if (eplb_executor_ != nullptr) {
+      eplb_executor_->eplb_execute(input.input_params.expert.eplb_info);
+      expert_load_data_.zero_();
+      output.expert_load_data = expert_load_data_;
+      output.prepared_token = eplb_executor_->consume_ready_prepare_token();
+    }
+    if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
+      finalize_no_sync_output(output, input, completion);
+    } else if (eplb_executor_ != nullptr) {
+      const int32_t ret = device_.synchronize_default_stream();
+      CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
+    }
+    return output;
   }
 
   KVTransferCompletion kv_transfers = [&]() {
@@ -118,14 +145,11 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
       auto layer_synchronizer = std::make_shared<KVPushSynchronizerImpl>(
           context_.get_model_args().n_layers());
       input.input_params.parallel.layer_synchronizer = layer_synchronizer;
-      auto request_ids =
-          KVTransfer::unique_request_ids(input.transfer_kv_infos);
       return KVTransferCompletion(
           kv_transfer_->push_kv_blocks_async(input.transfer_kv_infos,
                                              context_.get_parallel_args(),
                                              std::move(layer_synchronizer),
-                                             options_.is_draft_engine()),
-          std::move(request_ids));
+                                             options_.is_draft_engine()));
     }
 #endif
     return KVTransferCompletion{};
@@ -135,77 +159,88 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
   };
 
   const auto& sampling_params = input.sampling_params;
+  const bool has_logits_indices = sampling_params.num_sample_seqs() > 0;
   ModelOutput model_output;
-  torch::Tensor logits;
-  torch::Tensor lm_head_input_indices;
-  torch::Tensor selected_hidden_from_lm_head;
+  if (eplb_executor_ != nullptr) {
+    eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
+  }
   {
-    ModelParamsView params(input.input_params);
-    model_output = model_executor_->forward(
-        input.token_ids, input.positions, kv_caches_, params);
-    if (sampling_params.num_sample_seqs() > 0) {
-      lm_head_input_indices =
-          remap_logits_indices(sampling_params.logits_indices(),
-                               params.parallel,
-                               model_output.hidden_states);
-    }
+    ModelParams& params = input.input_params;
+    model_output = forward_model(input.token_ids, input.positions, params);
   }
 
-  if (sampling_params.num_sample_seqs() > 0) {
-    if (options_.enable_speculative_decode()) {
-      logits = model_->logits(model_output.hidden_states,
-                              lm_head_input_indices,
-                              selected_hidden_from_lm_head);
-    } else {
-      logits =
-          model_->logits(model_output.hidden_states, lm_head_input_indices);
-    }
+  if (eplb_executor_ != nullptr) {
+    eplb_executor_->finish_eplb_step();
   }
+
+  if (!model_output.hidden_states.defined()) {
+    wait_kv_push();
+    return std::nullopt;
+  }
+  ForwardOutput output;
+  output.mtp_topk_state = std::move(model_output.mtp_topk_state);
+  torch::Tensor lm_head_input_indices;
+  torch::Tensor selected_hidden;
+  torch::Tensor logits = compute_logits(model_output,
+                                        sampling_params,
+                                        input.input_params.parallel,
+                                        input.return_selected_hidden,
+                                        lm_head_input_indices,
+                                        selected_hidden);
 
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
-  if (!enable_schedule_overlap() && !driver_ && !dp_driver_ &&
-      !options_.enable_speculative_decode()) {
+  const bool return_model_output = enable_schedule_overlap() || is_driver() ||
+                                   options_.num_speculative_tokens() > 0;
+  if (!return_model_output && eplb_executor_ == nullptr) {
     if (sync_policy == ForwardSyncPolicy::LEGACY) {
       const int32_t ret = device_.synchronize_default_stream();
       CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
     }
-    return make_transfer_failure_output(wait_kv_push());
+    wait_kv_push();
+    return std::nullopt;
   }
 
-  ForwardOutput output;
-  if (sampling_params.num_sample_seqs() > 0) {
-    output.logprobs = sampling_params.logprobs();
-    output.max_top_logprobs = sampling_params.max_top_logprobs();
-    if (!input.skip_sampling_for_logits_only) {
-      if (prepare_sampling) {
-        prepare_sampling();
+  if (eplb_executor_ != nullptr) {
+    output.expert_load_data = expert_load_data_;
+    output.prepared_token = eplb_executor_->consume_ready_prepare_token();
+  }
+  if (return_model_output) {
+    if (has_logits_indices) {
+      output.logprobs = sampling_params.logprobs();
+      output.max_top_logprobs = sampling_params.max_top_logprobs();
+      if (!input.skip_sampling_for_logits_only) {
+        if (prepare_sampling) {
+          prepare_sampling();
+        }
+        auto sample_output = sample(logits, sampling_params);
+        COUNTER_ADD(execution_latency_seconds_sampling,
+                    timer.elapsed_seconds());
+
+        output.sample_output = sample_output;
       }
-      auto sample_output = sample(logits, sampling_params);
-      COUNTER_ADD(execution_latency_seconds_sampling, timer.elapsed_seconds());
-
-      output.sample_output = sample_output;
+      output.logits = logits;
     }
-    output.logits = logits;
+    if (options_.num_speculative_tokens() > 0) {
+      set_hidden_states_for_drafter(output.sample_output,
+                                    model_output,
+                                    lm_head_input_indices,
+                                    selected_hidden,
+                                    input.input_params.meta);
+    }
+    if (input.return_selected_hidden) {
+      output.selected_hidden = std::move(selected_hidden);
+    }
   }
 
-  if (options_.enable_speculative_decode()) {
-    output_spec_hidden_states(output.sample_output,
-                              model_output,
-                              lm_head_input_indices,
-                              selected_hidden_from_lm_head,
-                              input.input_params.meta,
-                              options_.is_draft_engine(),
-                              /*cp_enabled=*/options_.cp_size() > 1);
-  }
-
-  output.failed_request_ids = wait_kv_push();
+  wait_kv_push();
   if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
     finalize_no_sync_output(output, input, completion);
     return output;
   }
 
-  if (!can_skip_npu_graph_decode_sync(input.input_params.meta)) {
+  if (!return_model_output ||
+      !can_skip_npu_graph_decode_sync(input.input_params.meta)) {
     const int32_t ret = device_.synchronize_default_stream();
     CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
   }

@@ -31,7 +31,6 @@ limitations under the License.
 #include "core/kv_cache/transfer/prefetch_result.h"
 #include "core/runtime/forward_input_encoding.h"
 #include "core/runtime/forward_params.h"
-#include "core/runtime/vlm_forward_params.h"
 #include "core/transport/packed_forward_codec.h"
 #include "core/transport/shared_memory_transport.h"
 #include "core/util/tensor_codec.h"
@@ -40,9 +39,8 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-template <typename Input>
-void expect_shared_forward_encoding() {
-  Input input;
+void expect_shared_forward_encoding(bool is_multimodal) {
+  ForwardInput input(is_multimodal);
   input.token_ids = torch::arange(32768, torch::kInt32);
   input.positions = torch::tensor({0, 1}, torch::kInt32);
   proto::PackedForwardInput expected_metadata;
@@ -83,11 +81,11 @@ void expect_shared_forward_encoding() {
 }
 
 TEST(TransportCodecTest, LlmFanoutSharesEncodedBlocksAcrossConcurrentWorkers) {
-  expect_shared_forward_encoding<LlmForwardInput>();
+  expect_shared_forward_encoding(/*is_multimodal=*/false);
 }
 
 TEST(TransportCodecTest, VlmFanoutSharesEncodedBlocksAcrossConcurrentWorkers) {
-  expect_shared_forward_encoding<VlmForwardInput>();
+  expect_shared_forward_encoding(/*is_multimodal=*/true);
 }
 
 TEST(TransportCodecTest, RejectsTruncatedPackedInputBuffers) {
@@ -95,8 +93,8 @@ TEST(TransportCodecTest, RejectsTruncatedPackedInputBuffers) {
        ++capacity) {
     std::vector<char> bytes(capacity > 0 ? capacity : 0);
     PackedForwardCodec codec(bytes.data(), capacity);
-    LlmForwardInput llm;
-    VlmForwardInput vlm;
+    ForwardInput llm;
+    ForwardInput vlm(/*is_multimodal=*/true);
     DiTForwardInput dit;
     EXPECT_FALSE(codec.input_read(
         llm,
@@ -110,8 +108,8 @@ TEST(TransportCodecTest, RejectsTruncatedPackedInputBuffers) {
   }
   uint64_t payload_size = 1;
   PackedForwardCodec codec(&payload_size, sizeof(payload_size));
-  LlmForwardInput llm;
-  VlmForwardInput vlm;
+  ForwardInput llm;
+  ForwardInput vlm(/*is_multimodal=*/true);
   DiTForwardInput dit;
   EXPECT_FALSE(codec.input_read(
       llm,
@@ -129,8 +127,8 @@ TEST(TransportCodecTest, RejectsStructurallyTruncatedPackedInputs) {
   const uint64_t payload_size = 1;
   std::memcpy(bytes.data(), &payload_size, sizeof(payload_size));
   PackedForwardCodec codec(bytes.data(), bytes.size());
-  LlmForwardInput llm;
-  VlmForwardInput vlm;
+  ForwardInput llm;
+  ForwardInput vlm(/*is_multimodal=*/true);
   DiTForwardInput dit;
   EXPECT_FALSE(codec.input_read(
       llm,
@@ -145,13 +143,13 @@ TEST(TransportCodecTest, RejectsStructurallyTruncatedPackedInputs) {
 
 TEST(TransportCodecTest, RejectsEncodingIntoNegativeCapacity) {
   PackedForwardCodec codec(nullptr, -1);
-  EXPECT_FALSE(codec.input_write(LlmForwardInput{}));
-  EXPECT_FALSE(codec.input_write(VlmForwardInput{}));
+  EXPECT_FALSE(codec.input_write(ForwardInput{}));
+  EXPECT_FALSE(codec.input_write(ForwardInput(/*is_multimodal=*/true)));
   EXPECT_FALSE(codec.input_write(DiTForwardInput{}));
 }
 
 TEST(TransportCodecTest, PackedBufferMatchesRpcPayloadWithoutShmControl) {
-  LlmForwardInput input;
+  ForwardInput input;
   input.token_ids = torch::arange(32, torch::kInt32);
   proto::PackedForwardInput expected;
   ASSERT_TRUE(input.to_packed_proto(&expected));
@@ -263,7 +261,7 @@ RawForwardOutput original_output() {
 
 TEST(TransportCodecTest, BlockTransferRoundTripPreservesBatchAndHash) {
   const std::vector<BlockTransferInfo> blocks{
-      make_block(/*src_id=*/7, TransferType::D2H2G, BlockType::LINEAR)};
+      make_block(/*src_id=*/7, TransferType::D2H, BlockType::LINEAR)};
   proto::BlockTransferInfos encoded;
   ASSERT_TRUE(block_transfer_info_to_proto(/*batch_id=*/42, blocks, &encoded));
 
@@ -274,7 +272,7 @@ TEST(TransportCodecTest, BlockTransferRoundTripPreservesBatchAndHash) {
   ASSERT_EQ(decoded.size(), 1);
   EXPECT_EQ(decoded[0].src_block_id, 7);
   EXPECT_EQ(decoded[0].dst_block_id, 11);
-  EXPECT_EQ(decoded[0].transfer_type, TransferType::D2H2G);
+  EXPECT_EQ(decoded[0].transfer_type, TransferType::D2H);
   EXPECT_EQ(decoded[0].block_type, BlockType::LINEAR);
   EXPECT_EQ(
       std::memcmp(
@@ -324,6 +322,49 @@ TEST(TransportCodecTest, InvalidBlockTransferEncodePreservesDestination) {
         /*batch_id=*/42, invalid, &destination));
     EXPECT_EQ(destination.SerializeAsString(), original);
   }
+}
+
+TEST(TransportCodecTest,
+     StoreLookupSkipsMissingCheckpointAndStopsAtFirstKvHole) {
+  StoragePrefetchRequest candidates;
+  const uint8_t hash[XXH3_128BITS_HASH_VALUE_LEN]{};
+  for (int i = 0; i < 8; ++i) {
+    candidates.transfer_infos.emplace_back(
+        -1,
+        i,
+        hash,
+        TransferType::G2H,
+        i % 2 == 0 ? BlockType::KV : BlockType::LINEAR);
+  }
+  candidates.units = {{1, 2, true}, {3, 4, true}, {5, 6, true}, {7, 8, true}};
+  const auto selected = candidates.select_present_prefix(
+      {1, 0, 1, 1, 0, 1, 1, 1}, /*required_tail=*/0);
+  ASSERT_TRUE(selected.valid());
+  ASSERT_EQ(selected.units.size(), 2);
+  EXPECT_TRUE(selected.units[0].has_non_gated);
+  EXPECT_EQ(selected.units[0].end, selected.units[0].gated_end);
+  ASSERT_EQ(selected.transfer_infos.size(), 3);
+  EXPECT_EQ(selected.transfer_infos[0].dst_block_id, 0);
+  EXPECT_EQ(selected.transfer_infos[1].dst_block_id, 2);
+  EXPECT_EQ(selected.transfer_infos[2].dst_block_id, 3);
+}
+
+TEST(TransportCodecTest, PutAddressesItsDestinationByHash) {
+  auto info = make_block(7, TransferType::H2G);
+  info.dst_block_id = -1;
+  proto::BlockTransferInfos encoded;
+  ASSERT_TRUE(block_transfer_info_to_proto({info}, &encoded));
+  std::vector<BlockTransferInfo> decoded;
+  uint64_t batch_id = 0;
+  ASSERT_TRUE(proto_to_block_transfer_info(encoded, decoded, &batch_id));
+  ASSERT_EQ(decoded.size(), 1u);
+  EXPECT_EQ(decoded[0].src_block_id, 7);
+  EXPECT_EQ(decoded[0].dst_block_id, -1);
+  EXPECT_EQ(decoded[0].transfer_type, TransferType::H2G);
+  EXPECT_EQ(
+      std::memcmp(
+          info.hash_key, decoded[0].hash_key, XXH3_128BITS_HASH_VALUE_LEN),
+      0);
 }
 
 TEST(TransportCodecTest, PrefetchRoundTripAcceptsUnusedSourceBlock) {
@@ -529,7 +570,8 @@ TEST(TransportCodecTest, OutputRoundTripPreservesTokenAndTensorPayloads) {
   EXPECT_EQ(token.top_tokens, (std::vector<int64_t>{7, 9}));
   EXPECT_EQ(token.top_logprobs, (std::vector<float>{-0.5f, -1.5f}));
   EXPECT_EQ(token.embeddings, (std::vector<float>{1.0f, 2.0f}));
-  EXPECT_EQ(decoded.outputs[0].speculative_token_stats.accepted_tokens, 1);
+  EXPECT_EQ(
+      decoded.outputs[0].speculative_token_stats.num_accepted_draft_tokens_, 1);
   EXPECT_EQ(decoded.outputs[1].speculative_token_stats.proposed_tokens, 3);
   EXPECT_EQ(decoded.outputs[0].speculative_token_stats.verified_rounds,
             kLargeRoundCount);
@@ -827,7 +869,8 @@ TEST(TransportCodecTest, SpeculativeOutputStopsAtPaddingAndPreservesPayloads) {
   EXPECT_EQ(token.top_tokens, (std::vector<int64_t>{9}));
   EXPECT_EQ(token.top_logprobs, (std::vector<float>{-1.5f}));
   EXPECT_EQ(token.embeddings, (std::vector<float>{5.0f}));
-  EXPECT_EQ(decoded.outputs[1].speculative_token_stats.accepted_tokens, 2);
+  EXPECT_EQ(
+      decoded.outputs[1].speculative_token_stats.num_accepted_draft_tokens_, 2);
 }
 
 TEST(TransportCodecTest, MissingLegacyVerifiedRoundsDecodeAsZeroOnReuse) {
@@ -851,7 +894,8 @@ TEST(TransportCodecTest, MissingLegacyVerifiedRoundsDecodeAsZeroOnReuse) {
   ASSERT_TRUE(legacy.ParseFromString(wire));
   ASSERT_TRUE(decode_llm_output(legacy, decoded));
   ASSERT_EQ(decoded.outputs.size(), 1U);
-  EXPECT_EQ(decoded.outputs[0].speculative_token_stats.accepted_tokens, 2);
+  EXPECT_EQ(
+      decoded.outputs[0].speculative_token_stats.num_accepted_draft_tokens_, 2);
   EXPECT_EQ(decoded.outputs[0].speculative_token_stats.proposed_tokens, 7);
   EXPECT_EQ(decoded.outputs[0].speculative_token_stats.verified_rounds, 0);
 }
@@ -883,8 +927,9 @@ TEST(TransportCodecTest,
   ASSERT_TRUE(reader.llm_output_read(decoded));
   ASSERT_EQ(decoded.outputs.size(), stats.size());
   for (size_t row = 0; row < stats.size(); ++row) {
-    EXPECT_EQ(decoded.outputs[row].speculative_token_stats.accepted_tokens,
-              stats[row].accepted_tokens);
+    EXPECT_EQ(
+        decoded.outputs[row].speculative_token_stats.num_accepted_draft_tokens_,
+        stats[row].num_accepted_draft_tokens_);
     EXPECT_EQ(decoded.outputs[row].speculative_token_stats.proposed_tokens,
               stats[row].proposed_tokens);
     EXPECT_EQ(decoded.outputs[row].speculative_token_stats.verified_rounds,
@@ -1014,4 +1059,36 @@ TEST(TransportCodecTest, GenerationParamsAcceptLegacyAndExplicitZeroSeed) {
 }
 
 }  // namespace
+
+TEST(TransportCodecTest, CacheDiTResolvedParametersSurviveProtoRoundTrip) {
+  DiTGenerationParams source;
+  source.enable_cache_dit = true;
+  source.cache_dit_params.fn_compute_blocks = 2;
+  source.cache_dit_params.bn_compute_blocks = 1;
+  source.cache_dit_params.max_warmup_steps = 0;
+  source.cache_dit_params.residual_diff_threshold = 0.4;
+  source.cache_dit_params.max_continuous_cached_steps = -1;
+  source.cache_dit_params.enable_taylorseer = false;
+  source.cache_dit_params.taylorseer_order = 2;
+  proto::DiTGenerationParams encoded;
+  ASSERT_TRUE(source.to_proto(&encoded));
+  DiTGenerationParams decoded;
+  ASSERT_TRUE(decoded.from_proto(encoded));
+  EXPECT_EQ(source, decoded);
+  DiTForwardInput input;
+  input.model_params.batch_size = 1;
+  input.model_params.generation_params = source;
+  proto::PackedForwardInput packed;
+  ASSERT_TRUE(input.to_packed_proto(&packed));
+  DiTForwardInput lazy;
+  ASSERT_TRUE(lazy.from_packed_proto(packed));
+  const DiTForwardInput restored = lazy.to(torch::Device(torch::kCPU));
+  EXPECT_EQ(restored.model_params.generation_params, source);
+  decoded.cache_dit_params.enable_taylorseer = true;
+  EXPECT_NE(source, decoded);
+  decoded = source;
+  decoded.enable_cache_dit = false;
+  EXPECT_NE(source, decoded);
+}
+
 }  // namespace xllm

@@ -39,10 +39,10 @@ limitations under the License.
 #include "core/distributed_runtime/xservice_client.h"
 #include "core/framework/batch/batch_factory.h"
 #include "core/framework/batch/batch_group.h"
-#include "core/framework/block/kv_cache_manager.h"
 #include "core/framework/request/priority_comparator.h"
 #include "core/framework/request/request.h"
 #include "core/framework/request/sequence.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/scheduler/kv_cache_prefetcher.h"
 #include "core/scheduler/profile/profile_manager.h"
 #include "core/scheduler/request_output_dispatcher.h"
@@ -142,8 +142,6 @@ class ContinuousSchedulerBase : public Scheduler {
       std::shared_ptr<DistributedWorkerManager> distributed_worker_manager =
           nullptr);
 
-  void clear_mtp_bootstrap(Request* request);
-  virtual void drain_request_releases() {}
   void populate_heartbeat_request(
       xllm_service::proto::HeartbeatRequest& request,
       bool include_virtual_memory_info);
@@ -186,6 +184,7 @@ class ContinuousSchedulerBase : public Scheduler {
   KVCacheManager* kv_cache_manager_;
 
   std::shared_ptr<SchedulerNotifier> notifier_;
+  std::shared_ptr<SchedulerTaskQueue> scheduler_tasks_;
 
   // a thread safe queue of requests, bounded by options_.request_queue_size()
   // the schedule owns the requests and manages their lifetimes.
@@ -215,9 +214,6 @@ class ContinuousSchedulerBase : public Scheduler {
 
   std::unique_ptr<ProfileManager> profile_manager_;
   std::unique_ptr<SchedulerMetrics> scheduler_metrics_;
-
-  bool enable_prefix_cache_ = false;
-  bool enable_in_batch_prefix_cache_ = false;
 
   // the number of requests that are waiting to be scheduled
   std::atomic<size_t> pending_requests_{0};
@@ -280,6 +276,7 @@ class ContinuousSchedulerBase : public Scheduler {
   bool step_with_schedule_overlap(const absl::Duration& timeout);
 
   void complete_pending_step();
+  void drain_pending_forward();
 
   void refresh_sequences_from_requests(
       const std::vector<std::shared_ptr<Request>>& requests,

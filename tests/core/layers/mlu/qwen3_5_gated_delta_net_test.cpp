@@ -28,7 +28,7 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache_tensors.h"
 #include "core/util/tensor_helper.h"
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "framework/quantization/quant_args.h"
 #include "framework/state_dict/state_dict.h"
@@ -194,13 +194,11 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     metadata.has_initial_states = torch::zeros(
         {batch_size},
         torch::TensorOptions().dtype(torch::kBool).device(device_));
-    metadata.max_query_len = seq_len;
+    metadata.set_query_lengths(std::vector<int32_t>(batch_size, seq_len));
     metadata.max_seq_len = seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";
-    metadata.is_prefill = true;
-    metadata.is_chunked_prefill = false;
-    metadata.is_dummy = false;
+    metadata.batch_forward_type = BatchForwardType::PREFILL;
     AttentionMetadataBuilder::build_linear_prefill(
         metadata, kernel::mlu::kCausalConv1dPrefillBlockSize);
     return metadata;
@@ -210,13 +208,11 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     auto opts_int = torch::dtype(torch::kInt32).device(device_);
     AttentionMetadata metadata;
     metadata.q_cu_seq_lens = torch::arange(0, batch_size + 1, 1, opts_int);
-    metadata.max_query_len = 1;
+    metadata.set_query_lengths(std::vector<int32_t>(batch_size, /*value=*/1));
     metadata.max_seq_len = 1;
     metadata.total_kv_len = batch_size;
     metadata.compute_dtype = "half";
-    metadata.is_prefill = false;
-    metadata.is_chunked_prefill = false;
-    metadata.is_dummy = false;
+    metadata.batch_forward_type = BatchForwardType::DECODE;
     return metadata;
   }
 
@@ -227,15 +223,11 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     metadata.q_cu_seq_lens = torch::arange(
         0, (batch_size + 1) * q_max_seq_len, q_max_seq_len, opts_int);
     metadata.q_seq_lens = torch::full({batch_size}, q_max_seq_len, opts_int);
-    metadata.q_seq_lens_vec.assign(static_cast<size_t>(batch_size),
-                                   static_cast<int32_t>(q_max_seq_len));
-    metadata.max_query_len = q_max_seq_len;
+    metadata.set_query_lengths(std::vector<int32_t>(batch_size, q_max_seq_len));
     metadata.max_seq_len = q_max_seq_len;
     metadata.total_kv_len = batch_size * q_max_seq_len;
     metadata.compute_dtype = "half";
-    metadata.is_prefill = false;
-    metadata.is_chunked_prefill = true;
-    metadata.is_dummy = false;
+    metadata.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
     return metadata;
   }
 
@@ -250,11 +242,11 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     return KVCache(LinearAttentionKVCacheTensors{conv_cache, ssm_cache});
   }
 
-  ModelParamsView MakeSpecVerifyInputParams(
-      std::vector<int64_t> accepted_lengths,
-      int64_t q_max_seq_len = 2) {
+  ModelParams MakeSpecVerifyInputParams(std::vector<int64_t> accepted_lengths,
+                                        int64_t q_max_seq_len = 2) {
     auto opts_int = torch::dtype(torch::kInt32).device(device_);
-    ModelParamsView input_params = ModelInputSnapshot(LlmModelParams()).view();
+    ModelParams input_params_owner;
+    ModelParams& input_params = input_params_owner;
     input_params.meta.batch_forward_type = BatchForwardType::DECODE;
     input_params.meta.q_max_seq_len = q_max_seq_len;
     input_params.num_accepted_tokens =
@@ -265,13 +257,12 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
           static_cast<int32_t>(i) + 1);
     }
     input_params.num_accepted_tokens_host = std::move(accepted_lengths);
-    return input_params;
+    return input_params.clone();
   }
 
-  void ExpectSpecVerifySsmCheckpointsWritten(
-      const KVCache& kv_cache,
-      const ModelParamsView& input_params,
-      int64_t q_max_seq_len) {
+  void ExpectSpecVerifySsmCheckpointsWritten(const KVCache& kv_cache,
+                                             const ModelParams& input_params,
+                                             int64_t q_max_seq_len) {
     std::vector<int64_t> checkpoint_rows;
     checkpoint_rows.reserve(input_params.embedding.linear_state_ids.size() *
                             static_cast<size_t>(q_max_seq_len));
@@ -342,7 +333,8 @@ TEST_F(Qwen3_5GatedDeltaNetTest, PrefillForward) {
   auto hidden = MakeHidden(num_tokens);
   auto metadata = MakePrefillMetadata(batch_size, seq_len);
 
-  ModelParamsView input_params = ModelInputSnapshot(LlmModelParams()).view();
+  ModelParams input_params_owner;
+  ModelParams& input_params = input_params_owner;
   input_params.embedding.linear_state_ids = {1};
 
   auto output = layer->forward(hidden, metadata, kv_cache_, input_params);
@@ -366,7 +358,8 @@ TEST_F(Qwen3_5GatedDeltaNetTest, PrefillStoresSsmStateAtCheckpointGroupBase) {
   auto hidden = MakeHidden(kSequenceLength);
   auto metadata = MakePrefillMetadata(/*batch_size=*/1, kSequenceLength);
   auto spec_kv_cache = MakeSpecVerifyKvCache(kCheckpointStride);
-  ModelParamsView input_params = ModelInputSnapshot(LlmModelParams()).view();
+  ModelParams input_params_owner;
+  ModelParams& input_params = input_params_owner;
   input_params.embedding.linear_state_ids = {kStateId};
 
   layer->forward(hidden, metadata, spec_kv_cache, input_params);
@@ -391,7 +384,8 @@ TEST_F(Qwen3_5GatedDeltaNetTest, DecodeForward) {
   auto hidden = MakeHidden(num_tokens);
   auto metadata = MakeDecodeMetadata(batch_size);
 
-  ModelParamsView input_params = ModelInputSnapshot(LlmModelParams()).view();
+  ModelParams input_params_owner;
+  ModelParams& input_params = input_params_owner;
   input_params.embedding.linear_state_ids = {1, 2};
 
   auto output = layer->forward(hidden, metadata, kv_cache_, input_params);
@@ -403,33 +397,6 @@ TEST_F(Qwen3_5GatedDeltaNetTest, DecodeForward) {
   auto out_cpu = output.flatten().to(torch::kFloat32).cpu();
   ASSERT_TRUE(torch::isfinite(out_cpu).all().item<bool>())
       << "Decode output must be finite";
-}
-
-TEST_F(Qwen3_5GatedDeltaNetTest, SpecVerifyPrefersInputParamsOverPrefillFlag) {
-  auto layer = MakeLayer();
-  auto hidden = MakeHidden(/*num_tokens=*/4);
-  auto metadata = MakeSpecVerifyMetadata(/*batch_size=*/2, /*q_max_seq_len=*/2);
-  metadata.is_prefill = true;
-  auto input_params = MakeSpecVerifyInputParams({1, 2});
-  auto spec_kv_cache = MakeSpecVerifyKvCache(/*q_max_seq_len=*/2);
-
-  auto output = layer->forward(hidden, metadata, spec_kv_cache, input_params);
-  Device xllm_device(device_);
-  xllm_device.synchronize_default_stream();
-
-  ASSERT_EQ(output.sizes(), torch::IntArrayRef({4, kHiddenSize}));
-  ExpectSpecVerifySsmCheckpointsWritten(
-      spec_kv_cache, input_params, /*q_max_seq_len=*/2);
-}
-
-TEST_F(Qwen3_5GatedDeltaNetTest, SpecVerifyRejectsTokenExpandedDecode) {
-  auto layer = MakeLayer();
-  auto hidden = MakeHidden(/*num_tokens=*/2);
-  auto metadata = MakeDecodeMetadata(/*batch_size=*/2);
-  auto input_params = MakeSpecVerifyInputParams({1, 1});
-
-  EXPECT_DEATH(layer->forward(hidden, metadata, kv_cache_, input_params),
-               "Spec Verify requires chunked-prefill Dense Validate Span");
 }
 
 class Qwen3_5GatedDeltaNetSpecVerifyTest

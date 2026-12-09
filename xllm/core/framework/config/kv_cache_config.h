@@ -26,9 +26,12 @@ limitations under the License.
 namespace xllm {
 
 class JsonReader;
+class ParallelConfig;
 
 class KVCacheConfig final {
  public:
+  static constexpr int32_t kDefaultBlockSize = 128;
+
   KVCacheConfig() = default;
   ~KVCacheConfig() = default;
 
@@ -37,7 +40,7 @@ class KVCacheConfig final {
   void from_flags();
   void from_json(const JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;
-  void initialize();
+  void initialize(const ParallelConfig& parallel);
   void validate() const;
 
   [[nodiscard]] static const OptionCategory& option_category() {
@@ -62,7 +65,7 @@ class KVCacheConfig final {
     return kOptionCategory;
   }
 
-  PROPERTY(int32_t, block_size) = 128;
+  PROPERTY(int32_t, block_size) = kDefaultBlockSize;
 
   PROPERTY(int64_t, max_cache_size) = 0;
 

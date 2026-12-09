@@ -17,37 +17,40 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <filesystem>
 #include <future>
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "common/metrics.h"
 #include "core/common/message.h"
+#include "core/disaggregation/pd_service_impl.h"
 #include "core/distributed_runtime/engine_dispatch.h"
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
 #include "core/distributed_runtime/model_residency_coordinator.h"
-#include "core/framework/config/execution_config.h"
+#include "core/distributed_runtime/runtime_options_creator.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/multimodal/mm_codec.h"
 #include "core/framework/multimodal/mm_data.h"
-#include "framework/chat_template/jinja_chat_template.h"
+#include "core/platform/platform.h"
+#include "framework/chat_template/chat_template_factory.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request.h"
 #if defined(USE_NPU)
-#include "core/framework/config/eplb_config.h"
 #include "models/model_registry.h"
 #endif
 #include "core/common/types.h"
@@ -135,113 +138,43 @@ std::optional<std::string> join_message_texts(
 VLMMaster::VLMMaster(const Options& options)
     : Master(options), master_status_(options.master_status()) {
   const SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
-  const bool enable_dp_fair_token_budget =
-      scheduler_config.enable_dp_fair_token_budget();
-  options_.enable_mla(should_enable_mla(
-      std::filesystem::path(options_.model_path()), options_.backend()));
-#if defined(USE_NPU)
-  CHECK(!EPLBConfig::get_instance().enable_eplb())
-      << "EPLB does not support VLM engines because VLMEngine has no EPLB "
-         "control plane.";
-  resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_vlm");
-#endif
-  CHECK(!options_.enable_disagg_pd() ||
-        options_.kv_cache_transfer_mode() != "PULL")
-      << "VLM disaggregated PD does not support KV cache PULL.";
-  const auto& draft_model_path = options_.draft_model_path();
-  const bool use_speculative_engine =
-      draft_model_path && !draft_model_path->empty() &&
-      !SpeculativeConfig::is_suffix_algorithm(options_.speculative_algorithm());
   const std::string model_type =
       get_model_type(options_.model_path(), options_.backend());
+#if defined(USE_NPU)
+  resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_vlm");
+#endif
   options_.validate(model_type);
+  options_.enable_mla(should_enable_mla(model_type, options_.backend()));
+  CHECK(!options_.enable_disagg_pd() ||
+        options_.kv_cache_transfer_mode() == "PUSH")
+      << "Disaggregated VLM requires KV cache PUSH.";
+  const bool use_speculative_engine =
+      options_.num_speculative_tokens() > 0 &&
+      !SpeculativeConfig::is_suffix_algorithm(options_.speculative_algorithm());
   const std::optional<std::string> cp_error = validate_context_parallel_config(
       options_,
       use_speculative_engine ? EngineType::VLMSSM : EngineType::VLM,
-      model_type,
-      options_.nnodes());
+      model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
-  const std::optional<std::string> speculative_error =
-      ModelConfig::validate_python_speculative_decode(
-          ModelConfig::get_instance().model_impl(),
-          model_type,
-          options_.num_speculative_tokens(),
-          options_.speculative_algorithm());
-  CHECK(!speculative_error.has_value()) << speculative_error.value();
-  validate_layerwise_split_size_startup_config(
-      options_, model_type, options_.nnodes());
   CHECK(options_.host_blocks_factor() <= 1.0 || !use_speculative_engine ||
         SpeculativeConfig::supports_host_kv_cache(
             options_.speculative_algorithm()))
       << "Host KV cache requires ordinary generation or model-based "
          "speculative decoding.";
 
-  runtime::Options engine_options;
-  engine_options.model_path(options_.model_path())
-      .model_id(options_.model_id())
-      .model_impl(ModelConfig::get_instance().model_impl())
-      .extension_impl(options_.extension_impl())
-      .devices(devices_)
-      .backend(options_.backend())
-      .max_memory_utilization(options_.max_memory_utilization())
-      .enable_prefix_cache(options_.enable_prefix_cache())
-      .task_type(options_.task_type())
-      .npu_kernel_backend(options_.npu_kernel_backend())
-      .master_node_addr(options_.master_node_addr())
-      .nnodes(options_.nnodes())
-      .node_rank(options_.node_rank())
-      .dp_size(options_.dp_size())
-      .ep_size(options_.ep_size())
-      .cp_size(options_.cp_size())
-      .enable_schedule_overlap(options_.enable_schedule_overlap())
-      .enable_chunked_prefill(options_.enable_chunked_prefill())
-      .enable_dp_fair_token_budget(enable_dp_fair_token_budget)
-      .enable_offline_inference(options_.enable_offline_inference())
-      .disable_log_stats(options_.disable_log_stats())
-      .spawn_worker_path(options_.spawn_worker_path())
-      .enable_shm(options_.enable_shm())
-      .input_shm_size(options_.input_shm_size() * 1024 * 1024)
-      .output_shm_size(options_.output_shm_size() * 1024 * 1024)
-      .is_local(options_.is_local())
-      .block_size(options_.block_size())
-      .max_cache_size(options_.max_cache_size())
-      .max_encoder_cache_size(options_.max_encoder_cache_size())
-      .max_processor_cache_items(options_.max_processor_cache_items())
-      .host_blocks_factor(options_.host_blocks_factor())
-      .enable_kvcache_store(options_.enable_kvcache_store())
-      .store_protocol(options_.store_protocol())
-      .store_rdma_devices(options_.store_rdma_devices())
-      .store_master_server_address(options_.store_master_server_address())
-      .store_metadata_server(options_.store_metadata_server())
-      .store_local_hostname(options_.store_local_hostname())
-      .prefetch_batch_size(options_.prefetch_batch_size())
-      .prefetch_timeout(options_.prefetch_timeout())
-      .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
-      .kv_cache_dtype(options_.kv_cache_dtype())
-      .max_linear_state_cache_slots(options_.max_linear_state_cache_slots())
-      .enable_mla(options_.enable_mla())
-      .enable_flashcomm1(options_.enable_flashcomm1())
-      .flashcomm1_min_prefill_tokens(options_.flashcomm1_min_prefill_tokens())
-      .enable_mmrs_fusion(options_.enable_mmrs_fusion())
-      .mmrs_comm_mode(options_.mmrs_comm_mode())
-      .instance_role(options_.instance_role())
-      .enable_disagg_pd(options_.enable_disagg_pd())
-      .kv_cache_transfer_mode(options_.kv_cache_transfer_mode())
-      .max_tokens_per_batch(options_.max_tokens_per_batch())
-      .max_seqs_per_batch(options_.max_seqs_per_batch())
-      .enable_graph(options_.enable_graph())
-      .enable_graph_mode_decode_no_padding(
-          options_.enable_graph_mode_decode_no_padding())
-      .enable_prefill_piecewise_graph(options_.enable_prefill_piecewise_graph())
-      .max_tokens_for_graph_mode(options_.max_tokens_for_graph_mode())
-      .max_tokens_per_chunk_for_prefill(
-          options_.max_tokens_per_chunk_for_prefill());
+  runtime::Options engine_options = create_runtime_options(options_, devices_);
+  engine_options.max_encoder_cache_size(options_.max_encoder_cache_size())
+      .max_processor_cache_items(options_.max_processor_cache_items());
 
   if (use_speculative_engine) {
-    CHECK(!options_.enable_disagg_pd())
-        << "VLM speculative decoding does not support disaggregated PD";
-    CHECK(!options_.enable_service_routing())
-        << "VLM speculative decoding does not support service routing";
+    CHECK(
+        !options_.enable_disagg_pd() ||
+        (Platform::is_npu() &&
+         ModelConfig::is_python_model_impl(engine_options.model_impl()) &&
+         SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())))
+        << "Disaggregated speculative VLM requires Python MTP with NPU PUSH.";
+    CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd())
+        << "Speculative VLM service routing requires disaggregated PD.";
     engine_options.draft_model_path(options_.draft_model_path())
         .num_speculative_tokens(options_.num_speculative_tokens())
         .speculative_algorithm(options_.speculative_algorithm())
@@ -250,8 +183,7 @@ VLMMaster::VLMMaster(const Options& options)
         .speculative_suffix_cache_max_depth(
             options_.speculative_suffix_cache_max_depth())
         .speculative_suffix_max_cached_requests(
-            options_.speculative_suffix_max_cached_requests())
-        .transfer_listen_port(options_.transfer_listen_port());
+            options_.speculative_suffix_max_cached_requests());
     speculative_engine_ =
         std::make_unique<SpeculativeEngineBase<VLMEngine>>(engine_options);
     draft_model_residency_coordinator_ =
@@ -287,7 +219,12 @@ VLMMaster::VLMMaster(const Options& options)
           .prefetch_batch_size = options_.prefetch_batch_size()},
       distributed_worker_manager_);
 
-  auto finish_engine_initialization = [this](auto* engine) {
+  auto finish_engine_initialization = [this, &engine_options](auto* engine) {
+    if (auto* manager = engine->kv_cache_manager();
+        manager && manager->has_storage_prefetch()) {
+      distributed_worker_manager_->connect_global_kv_store(*manager,
+                                                           engine_options);
+    }
     model_args_ = engine->model_args();
     if (options_.enable_service_routing()) {
       xservice_client_ = XServiceClient::get_instance();
@@ -327,21 +264,29 @@ VLMMaster::VLMMaster(const Options& options)
   }
 
   SchedulerOptions scheduler_options;
-  scheduler_options.max_tokens_per_batch(options_.max_tokens_per_batch())
+  scheduler_options.model_id(engine_options.model_id())
+      .model_impl(engine_options.model_impl())
+      .enable_graph(options_.enable_graph())
+      .disable_graph_warmup(options_.disable_graph_warmup())
+      .enable_fia_decode(engine_options.enable_fia_decode())
+      .enable_prefix_cache(options_.enable_prefix_cache())
+      .enable_in_batch_prefix_cache(
+          KVCacheConfig::get_instance().enable_in_batch_prefix_cache())
+      .max_tokens_per_batch(options_.max_tokens_per_batch())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
+      .max_concurrent_requests(options_.max_concurrent_requests())
+      .num_response_handling_threads(
+          ServiceConfig::get_instance().num_response_handling_threads())
       .request_queue_size(options_.request_queue_size())
       .max_tokens_per_chunk_for_prefill(
           options_.max_tokens_per_chunk_for_prefill())
       .num_speculative_tokens(options_.num_speculative_tokens())
-      .decode_graph_warmup_config(
-          ExecutionConfig::get_instance().decode_graph_warmup_config(
-              options_.num_speculative_tokens(),
-              options_.enable_graph_mode_decode_no_padding(),
-              options_.speculative_algorithm()))
+      .speculative_algorithm(options_.speculative_algorithm())
+      .decode_graph_warmup_config(options_.decode_graph_warmup_config())
       .nnodes(options_.nnodes())
       .dp_size(options_.dp_size())
       .cp_size(options_.cp_size())
-      .kv_split_size(ParallelConfig::get_instance().kv_split_size_effective())
+      .kv_split_size(options_.kv_split_size_effective())
       .enable_mix_batch(scheduler_config.enable_mix_batch())
       .prefill_scheduling_memory_usage_threshold(
           scheduler_config.prefill_scheduling_memory_usage_threshold())
@@ -351,7 +296,7 @@ VLMMaster::VLMMaster(const Options& options)
       .starve_threshold(scheduler_config.starve_threshold())
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_chunked_prefill(options_.enable_chunked_prefill())
-      .enable_dp_fair_token_budget(enable_dp_fair_token_budget)
+      .enable_dp_fair_token_budget(options_.enable_dp_fair_token_budget())
       .instance_name(options_.instance_name())
       .instance_role(options_.instance_role())
       .kv_cache_transfer_mode(options_.kv_cache_transfer_mode())
@@ -361,6 +306,8 @@ VLMMaster::VLMMaster(const Options& options)
       .enable_profile_step_time(options_.enable_profile_step_time())
       .enable_profile_token_budget(options_.enable_profile_token_budget())
       .enable_latency_aware_schedule(options_.enable_latency_aware_schedule())
+      .enable_control_h2d_block_num(
+          KVCacheStoreConfig::get_instance().enable_control_h2d_block_num())
       .profile_max_prompt_length(options_.profile_max_prompt_length())
       .enable_profile_kv_blocks(options_.enable_profile_kv_blocks())
       .disable_ttft_profiling(options_.disable_ttft_profiling())
@@ -370,11 +317,13 @@ VLMMaster::VLMMaster(const Options& options)
       .server_idx(options_.server_idx());
   dispatch_engine(
       [&](auto* engine) {
-        scheduler_ = create_continuous_scheduler(engine,
-                                                 scheduler_options,
-                                                 distributed_worker_manager_,
-                                                 model_residency_coordinator_,
-                                                 kv_transfer_coordinator_);
+        scheduler_ = create_continuous_scheduler(
+            engine,
+            scheduler_options,
+            distributed_worker_manager_,
+            model_residency_coordinator_,
+            kv_transfer_coordinator_,
+            make_pd_service_options(options_, model_args_));
       },
       vlm_engine_.get(),
       speculative_engine_.get());
@@ -386,8 +335,8 @@ VLMMaster::VLMMaster(const Options& options)
 
   dispatch_engine(
       [this](auto* engine) {
-        chat_template_ =
-            std::make_unique<JinjaChatTemplate>(engine->tokenizer_args());
+        chat_template_ = ChatTemplateFactory::create(engine->tokenizer_args(),
+                                                     model_args_.model_type());
         tokenizer_ = engine->tokenizer()->clone();
         processor_ =
             create_multimodal_processor(options_.model_path(),
@@ -620,6 +569,109 @@ void VLMMaster::handle_request(
   });
 }
 
+template <typename Input>
+void VLMMaster::schedule_batch_request(Input inputs,
+                                       std::vector<RequestParams> params,
+                                       BatchOutputCallback callback) {
+  constexpr bool kIsCompletionBatch =
+      std::is_same_v<Input, CompletionBatchInputs>;
+  const size_t num_requests = [&] {
+    if constexpr (kIsCompletionBatch) {
+      return inputs.prompts.size();
+    } else {
+      return inputs.size();
+    }
+  }();
+  CHECK(num_requests == params.size() || params.size() == 1)
+      << "Number of inputs and sampling parameters should be the same";
+  if constexpr (kIsCompletionBatch) {
+    CHECK_EQ(num_requests, inputs.mm_data.size())
+        << "Number of prompts and multimodal payloads should be the same";
+  }
+  if (num_requests == 0) {
+    return;
+  }
+  const bool text_only = [&] {
+    if constexpr (kIsCompletionBatch) {
+      return std::all_of(inputs.mm_data.begin(),
+                         inputs.mm_data.end(),
+                         [](const MMData& data) { return data.empty(); });
+    } else {
+      return std::all_of(
+          inputs.begin(), inputs.end(), [](const auto& messages) {
+            return std::all_of(
+                messages.begin(), messages.end(), [](const Message& message) {
+                  return !message.has_mm_content();
+                });
+          });
+    }
+  }();
+  if (num_requests == 1 || !text_only ||
+      !tokenizer_->parallel_batch_encode_enabled()) {
+    for (size_t i = 0; i < num_requests; ++i) {
+      auto indexed_callback = [i, callback](const RequestOutput& output) {
+        output.log_request_status();
+        return callback(i, output);
+      };
+      RequestParams sp = params.size() == 1 ? params[0] : std::move(params[i]);
+      if constexpr (kIsCompletionBatch) {
+        handle_request(std::move(inputs.prompts[i]),
+                       std::move(inputs.mm_data[i]),
+                       std::move(sp),
+                       std::move(indexed_callback));
+      } else {
+        handle_request(std::move(inputs[i]),
+                       std::move(sp),
+                       MMInput{},
+                       std::move(indexed_callback));
+      }
+    }
+    return;
+  }
+
+  VLOG(1) << "Batch text preprocessing: count=" << num_requests;
+  scheduler_->incr_pending_requests(num_requests);
+  const auto arrival_time = std::chrono::steady_clock::now();
+  threadpool_->schedule([this,
+                         inputs = std::move(inputs),
+                         params = std::move(params),
+                         callback = std::move(callback),
+                         num_requests,
+                         arrival_time]() mutable {
+    AutoCounter handling_latency(
+        kIsCompletionBatch ? COUNTER_request_handling_latency_seconds_completion
+                           : COUNTER_request_handling_latency_seconds_chat);
+    SCOPE_GUARD([this, num_requests] {
+      for (size_t i = 0; i < num_requests; ++i) {
+        scheduler_->decr_pending_requests();
+      }
+    });
+    std::vector<std::shared_ptr<Request>> requests;
+    if constexpr (kIsCompletionBatch) {
+      requests = request_factory_->create_batch(std::move(inputs.prompts),
+                                                std::move(inputs.mm_data),
+                                                params,
+                                                callback,
+                                                arrival_time);
+    } else {
+      requests = request_factory_->create_batch(
+          std::move(inputs), params, callback, arrival_time);
+    }
+    for (auto& request : requests) {
+      if (request == nullptr) {
+        continue;
+      }
+      if (!scheduler_->add_request(request)) {
+        request->state().output_func(
+            RequestOutput{Status{StatusCode::RESOURCE_EXHAUSTED,
+                                 "No available resources to schedule request"},
+                          request->service_request_id(),
+                          request->source_xservice_addr()});
+      }
+    }
+  });
+}
+
 void VLMMaster::handle_batch_request(std::vector<std::string> prompts,
                                      std::vector<RequestParams> params,
                                      BatchOutputCallback callback) {
@@ -634,22 +686,10 @@ void VLMMaster::handle_batch_request(std::vector<std::string> prompts,
                                      std::vector<MMData> mm_datas,
                                      std::vector<RequestParams> sps,
                                      BatchOutputCallback callback) {
-  CHECK_EQ(prompts.size(), mm_datas.size())
-      << "Number of prompts and multimodal payloads should be the same";
-  CHECK(prompts.size() == sps.size() || sps.size() == 1)
-      << "Number of prompts and sampling parameters should be the same";
-
-  const size_t num_requests = prompts.size();
-  for (size_t i = 0; i < num_requests; ++i) {
-    handle_request(std::move(prompts[i]),
-                   std::move(mm_datas[i]),
-                   // the sampling parameter may be shared
-                   sps.size() == 1 ? sps[0] : std::move(sps[i]),
-                   [i, callback](const RequestOutput& output) {
-                     output.log_request_status();
-                     return callback(i, output);
-                   });
-  }
+  schedule_batch_request(
+      CompletionBatchInputs{std::move(prompts), std::move(mm_datas)},
+      std::move(sps),
+      std::move(callback));
 }
 
 // Offline batch entry aligned with the vllm-ascend offline behavior: each
@@ -666,6 +706,14 @@ void VLMMaster::handle_batch_request_with_image_urls(
       << "Number of prompts and image urls should be the same";
   CHECK(prompts.size() == sps.size() || sps.size() == 1)
       << "Number of prompts and sampling parameters should be the same";
+
+  if (std::all_of(image_urls.begin(), image_urls.end(), [](const auto& urls) {
+        return urls.empty();
+      })) {
+    handle_batch_request(
+        std::move(prompts), std::move(sps), std::move(callback));
+    return;
+  }
 
   const size_t num_requests = prompts.size();
   std::vector<std::vector<Message>> conversations;
@@ -697,20 +745,8 @@ void VLMMaster::handle_batch_request(
     std::vector<std::vector<Message>> conversations,
     std::vector<RequestParams> sps,
     BatchOutputCallback callback) {
-  CHECK(conversations.size() == sps.size() || sps.size() == 1)
-      << "Number of conversations and sampling parameters should be the same";
-
-  const size_t num_requests = conversations.size();
-  for (size_t i = 0; i < num_requests; ++i) {
-    handle_request(std::move(conversations[i]),
-                   // the sampling parameter may be shared
-                   sps.size() == 1 ? sps[0] : std::move(sps[i]),
-                   MMInput{},
-                   [i, callback](const RequestOutput& output) {
-                     output.log_request_status();
-                     return callback(i, output);
-                   });
-  }
+  schedule_batch_request(
+      std::move(conversations), std::move(sps), std::move(callback));
 }
 
 void VLMMaster::count_chat_tokens(
@@ -803,8 +839,7 @@ void VLMMaster::run() {
 
   if (!is_sleeping() && !requires_wakeup() &&
       !options_.enable_offline_inference() && !options_.enable_disagg_pd() &&
-      !ExecutionConfig::get_instance().disable_graph_warmup() &&
-      model_args_.image_token_id() != 0) {
+      !options_.disable_graph_warmup() && model_args_.image_token_id() != 0) {
     warmup_multimodal();
   }
 }

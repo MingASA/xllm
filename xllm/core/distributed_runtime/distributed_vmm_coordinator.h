@@ -29,7 +29,8 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/worker_memory_options.h"
 #include "core/framework/allocator/worker_physical_page_budget.h"
-#include "core/kv_cache/storage/kv_cache_page_backend.h"
+#include "core/kv_cache/storage/kv_cache_page_budget.h"
+#include "core/kv_cache/storage/kv_cache_page_mapper.h"
 
 namespace xllm {
 
@@ -38,13 +39,14 @@ class WorkerMemoryServer;
 class VmmKVPageAllocatorImpl;
 struct KVCacheMappingPlan;
 namespace runtime {
-struct Options;
+class Options;
 }
 
 // Coordinates the virtual-memory subsystem across workers, including shared
 // physical-page capacity for KV caches and weights and their mapping commands.
 // Worker-local resources remain owned by WorkerMemoryResources in runtime.
-class DistributedVmmCoordinator final : public KVCachePageBackend {
+class DistributedVmmCoordinator final : public KVCachePageBudget,
+                                        public KVCachePageMapper {
  public:
   static DistributedVmmCoordinator& get_instance() {
     static DistributedVmmCoordinator instance;
@@ -118,7 +120,7 @@ class DistributedVmmCoordinator final : public KVCachePageBackend {
 
   // Returns byte offsets in the worker's shared physical-page pool mapping for
   // virtual-memory KV blocks, rather than offsets in model-local tensor views.
-  bool get_virtual_kv_offsets(
+  bool get_vmm_kv_offsets(
       int32_t dp_rank,
       const std::string& model_id,
       const std::vector<int32_t>& block_ids,
@@ -168,9 +170,9 @@ class DistributedVmmCoordinator final : public KVCachePageBackend {
   void update_memory_usage_locked() const;
 
   // No call into the KV allocator may hold this mutex. KV page operations can
-  // enter this backend while holding the allocator's own mutex.
+  // enter these resource ports while holding the allocator's own mutex.
   mutable std::mutex mutex_;
-  // Serialize initialization without holding the backend budget lock.
+  // Serialize initialization without holding the page budget lock.
   std::mutex initialization_mutex_;
   // A worker retains one reversible mapping transaction. Serializing map and
   // unmap prevents a later allocation from retiring undo state too early.

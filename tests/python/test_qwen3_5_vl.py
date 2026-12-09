@@ -22,12 +22,13 @@ import pytest
 import torch
 from torch import nn
 
+from tests.python.model_config_test_utils import split_parallel_config
 from tests.python.qwen3_5_test_utils import ConstantModule, StateDict, gemma_rms_norm, make_config
 from xllm.python import kernels
 from xllm.python.layers.npu.qwen3_5.attention import NpuQwen3_5Attention
 from xllm.python.layers.qwen3_5.attention import Qwen3_5Attention
 from xllm.python.layers.qwen3_5.common import PartialRotaryEmbedding
-from xllm.python.model_loader import ScopedWeightLoader
+from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.qwen3 import Qwen3Config
 from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5Model
@@ -74,8 +75,10 @@ class _IdentityVLDecoder(nn.Module):
 def test_deepstack_inputs_survive_interleaved_embedding_preparation() -> None:
     model = Qwen3VLForConditionalGeneration.__new__(Qwen3VLForConditionalGeneration)
     nn.Module.__init__(model)
-    cfg = Qwen3Config(hidden_size=4, n_layers=0, n_heads=1, n_kv_heads=1, head_dim=4, vocab_size=16)
-    model.model = Qwen3VLModel(cfg, torch.float32, torch.device("cpu"))
+    cfg = Qwen3Config(
+        hidden_size=4, n_layers=0, n_heads=1, n_kv_heads=1, head_dim=4, vocab_size=16, dtype=torch.float32
+    )
+    model.model = Qwen3VLModel(cfg, torch.device("cpu"))
     model.model.embed_tokens = nn.Embedding.from_pretrained(torch.arange(64).view(16, 4).float())
     model.model.layers = nn.ModuleList([_IdentityVLDecoder()])
     model.model.norm = _IdentityNorm()
@@ -86,18 +89,21 @@ def test_deepstack_inputs_survive_interleaved_embedding_preparation() -> None:
     tokens = torch.tensor([1, 10, 11, 2])
     image = torch.tensor([[100.0] * 4 + [10.0] * 4])
     video = torch.tensor([[200.0] * 4 + [20.0] * 4])
-    embeddings, deepstack = model.get_input_embeddings(tokens, image, video)
+    inputs = model.get_input_embeddings(tokens, image, video)
     model.get_input_embeddings(tokens, image + 1000, video + 1000)
     expected = model.model.embed_tokens(tokens).clone()
     expected[1] = 110
     expected[2] = 220
     torch.testing.assert_close(
-        model.model(tokens, torch.arange(4), embeddings, deepstack_input_embeds=deepstack), expected
+        model.model(
+            tokens, torch.arange(4), inputs.input_embedding, deepstack_input_embeds=inputs.deepstack_input_embeds
+        ),
+        expected,
     )
     torch.testing.assert_close(model.model(tokens, torch.arange(4)), model.model.embed_tokens(tokens))
-    text_embeddings, text_deepstack = model.get_input_embeddings(torch.tensor([3, 4]))
-    assert text_deepstack == ()
-    torch.testing.assert_close(text_embeddings, model.model.embed_tokens(torch.tensor([3, 4])))
+    text_inputs = model.get_input_embeddings(torch.tensor([3, 4]))
+    assert text_inputs.deepstack_input_embeds == ()
+    torch.testing.assert_close(text_inputs.input_embedding, model.model.embed_tokens(torch.tensor([3, 4])))
 
 
 def _unfused_attention(attention_cls: type[Qwen3_5Attention], interleaved: bool, output_gate: bool) -> Qwen3_5Attention:
@@ -215,7 +221,7 @@ def test_explicit_image_video_rows_do_not_leak_into_decode() -> None:
     expected = model.model.embed_tokens(tokens).clone()
     expected[1:3] = image
     expected[4] = video[0]
-    merged = model.get_input_embeddings(tokens, image, video)
+    merged = model.get_input_embeddings(tokens, image, video).input_embedding
     torch.testing.assert_close(merged, expected)
     torch.testing.assert_close(model.model(tokens, torch.zeros(3, 6, dtype=torch.long), merged), expected)
     torch.testing.assert_close(
@@ -231,19 +237,21 @@ def test_chunk_uses_only_current_visual_rows() -> None:
     model = _model()
     for values in (torch.full((2, 4), 100.0), torch.full((2, 4), 200.0), torch.full((1, 4), 300.0)):
         tokens = torch.tensor([1] + [10] * values.shape[0])
-        merged = model.get_input_embeddings(tokens, values)
+        merged = model.get_input_embeddings(tokens, values).input_embedding
         torch.testing.assert_close(merged[1:], values)
         hidden = model.model(tokens, torch.zeros(3, len(tokens), dtype=torch.long), merged)
         torch.testing.assert_close(hidden[1:], values)
     text = torch.tensor([1, 2])
-    torch.testing.assert_close(model.get_input_embeddings(text), model.model.embed_tokens(text))
+    torch.testing.assert_close(model.get_input_embeddings(text).input_embedding, model.model.embed_tokens(text))
     torch.testing.assert_close(model.model(text, torch.tensor([6, 7])), model.model.embed_tokens(text))
 
 
 def test_empty_visual_rows_keep_text_only_execution_state() -> None:
     model = _model()
     tokens = torch.tensor([1, 2])
-    merged = model.get_input_embeddings(tokens, torch.empty(0, 4), torch.empty(0, 4))
+    inputs = model.get_input_embeddings(tokens, torch.empty(0, 4), torch.empty(0, 4))
+    assert inputs.deepstack_input_embeds is None
+    merged = inputs.input_embedding
     torch.testing.assert_close(merged, model.model.embed_tokens(tokens))
     torch.testing.assert_close(model.model(tokens, torch.tensor([0, 1]), merged), model.model.embed_tokens(tokens))
 
@@ -259,11 +267,13 @@ def test_visual_shape_mismatch_does_not_change_decoder_input(shape: tuple[int, i
 
 def test_qwen35_rejects_deepstack_before_constructing_decoder() -> None:
     with pytest.raises(ValueError, match="DeepStack"):
-        Qwen3_5ForConditionalGeneration({"mm_deepstack_visual_indexes": [1]})
+        Qwen3_5ForConditionalGeneration(
+            *split_parallel_config({"mm_deepstack_visual_indexes": [1]}), torch.device("cpu")
+        )
 
 
-@pytest.mark.parametrize("deepstack_indexes", [[], [0]])
-def test_shared_vision_weight_loading(deepstack_indexes: list[int]) -> None:
+@pytest.mark.parametrize("deepstack_indexes,tp_size", [([0], 1), ([], 2)])
+def test_shared_vision_weight_loading(deepstack_indexes: list[int], tp_size: int) -> None:
     cfg = Qwen3VLVisionConfig(
         deepstack_visual_indexes=deepstack_indexes,
         depth=1,
@@ -273,12 +283,20 @@ def test_shared_vision_weight_loading(deepstack_indexes: list[int]) -> None:
         intermediate_size=32,
         out_hidden_size=4,
         num_position_embeddings=16,
+        dtype=torch.float32,
     )
-    vision = Qwen3VLVisionTransformer(cfg, dtype=torch.float32, device=torch.device("cpu"))
+    vision = Qwen3VLVisionTransformer(cfg, torch.device("cpu"), ParallelLoadContext(tp_size - 1, tp_size))
     checkpoint = {}
     for index, (name, parameter) in enumerate(vision.named_parameters()):
         key = name.replace("patch_embed.", "patch_embed.proj.")
-        checkpoint[f"model.visual.{key}"] = torch.full_like(parameter, index + 1)
+        tensor = torch.full_like(parameter, index + 1)
+        if tp_size > 1 and ".attn.qkv." in name:
+            tensor = torch.cat([value for part in tensor.chunk(3) for value in (torch.zeros_like(part), part)])
+        elif tp_size > 1 and (".attn.proj.weight" in name or ".mlp.linear_fc2.weight" in name):
+            tensor = torch.cat((torch.zeros_like(tensor), tensor), dim=1)
+        elif tp_size > 1 and ".mlp.linear_fc1." in name:
+            tensor = torch.cat((torch.zeros_like(tensor), tensor))
+        checkpoint[f"model.visual.{key}"] = tensor
     vision.load_weights(ScopedWeightLoader([StateDict(checkpoint)], src_prefixes=("model.visual.",)))
     for index, parameter in enumerate(vision.parameters()):
         torch.testing.assert_close(parameter, torch.full_like(parameter, index + 1))
@@ -326,16 +344,8 @@ def test_interleaved_visual_rows_preserve_text_and_source(device_type: str, dtyp
     expected[2] = video[0].to(dtype)
     expected[5] = video[1].to(dtype)
 
-    actual = model.get_input_embeddings(tokens, image, video)
+    actual = model.get_input_embeddings(tokens, image, video).input_embedding
 
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(image, image_before, rtol=0, atol=0)
     torch.testing.assert_close(video, video_before, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    "grid,expected",
-    [([[1, 4, 6]], [24]), ([[2, 4, 6], [1, 2, 4], [3, 2, 2]], [24, 48, 56, 60, 64, 68])],
-)
-def test_frame_boundaries_preserve_image_and_video_order(grid: list[list[int]], expected: list[int]) -> None:
-    assert Qwen3VLVisionTransformer._compute_frame_boundaries(grid) == expected

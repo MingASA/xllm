@@ -2,22 +2,69 @@ include(cc_test)
 
 cc_test(
   NAME
-    cache_layout_builder_test
+    cache_restore_test
   CPU_ONLY
   SRCS
-    cache_layout_builder_test.cpp
+    cache_restore_test.cpp
   DEPS
-    :kv_cache
-    :common_layers
+    :cache_restore
     GTest::gtest_main
 )
-target_link_libraries(cache_layout_builder_test
-                      PUBLIC
-                      Python::Python
-                      $<$<BOOL:${USE_NPU}>:ascendcl>
-                      $<$<BOOL:${USE_NPU}>:hccl>
-                      $<$<BOOL:${USE_NPU}>:c_sec>
-                      $<$<BOOL:${USE_NPU}>:nnopbase>)
+
+cc_test(
+  NAME
+    recurrent_state_growth_plan_test
+  CPU_ONLY
+  SRCS
+    recurrent_state_growth_plan_test.cpp
+  DEPS
+    :recurrent_state_growth_plan
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
+    sliding_window_retention_test
+  CPU_ONLY
+  SRCS
+    sliding_window_retention_test.cpp
+  DEPS
+    :sliding_window_retention
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
+    history_growth_plan_test
+  CPU_ONLY
+  SRCS
+    history_growth_plan_test.cpp
+  DEPS
+    :history_growth_plan
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
+    recurrent_cache_partition_test
+  CPU_ONLY
+  SRCS
+    recurrent_cache_partition_test.cpp
+  DEPS
+    :recurrent_cache_partition
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
+    paged_cache_partition_test
+  CPU_ONLY
+  SRCS
+    paged_cache_partition_test.cpp
+  DEPS
+    :paged_cache_partition
+    GTest::gtest_main
+)
 
 cc_test(
   NAME
@@ -25,7 +72,7 @@ cc_test(
   SRCS
     vmm_kv_layout_test.cpp
   DEPS
-    :kv_cache
+    :kv_cache_shape
     GTest::gtest_main
 )
 target_link_libraries(vmm_kv_layout_test
@@ -45,7 +92,7 @@ cc_test(
   DEPS
     :kv_cache
     :kv_cache_estimation
-    $<$<BOOL:${USE_NPU}>:models>
+    :runtime_options_creator
     GTest::gtest_main
 )
 target_link_libraries(kv_cache_estimation_test
@@ -60,12 +107,12 @@ target_link_libraries(kv_cache_estimation_test
 cc_test(
   NO_NPU_RUNTIME
   NAME
-    virtual_kv_page_layout_test
+    vmm_kv_page_layout_test
   SRCS
-    virtual_kv_page_layout_test.cpp
+    vmm_kv_page_layout_test.cpp
   DEPS
-    :virtual_kv_page_layout
-    :virtual_kv_page_state
+    :vmm_kv_page_layout
+    :vmm_kv_page_state
     GTest::gtest_main
     glog::glog
 )

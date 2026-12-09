@@ -27,19 +27,6 @@ limitations under the License.
 namespace xllm {
 namespace layer {
 
-namespace qwen3_5_gdn_internal {
-
-const MegaGdnPrefillIndicesCache& get_or_build_prefill_indices(
-    const AttentionMetadata& attn_metadata,
-    const std::vector<int32_t>& live_slots,
-    const std::vector<int64_t>& validity_mask,
-    const std::vector<int32_t>& read_slots,
-    int64_t checkpoint_stride,
-    int64_t num_slots,
-    const torch::Device& device);
-
-}  // namespace qwen3_5_gdn_internal
-
 class Qwen3_5GatedDeltaNetImpl : public Qwen3NextGatedDeltaNetImpl {
  public:
   Qwen3_5GatedDeltaNetImpl() = default;
@@ -51,7 +38,7 @@ class Qwen3_5GatedDeltaNetImpl : public Qwen3NextGatedDeltaNetImpl {
   torch::Tensor forward(const torch::Tensor& hidden_states,
                         const AttentionMetadata& attn_metadata,
                         KVCache& kv_cache,
-                        const ModelParamsView& input_params) override;
+                        const ModelParams& input_params) override;
 
  protected:
   std::optional<

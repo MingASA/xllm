@@ -27,7 +27,10 @@ limitations under the License.
 
 namespace xllm {
 
-// Initializes the embedded CPython interpreter (idempotent, process-wide).
+// Starts the embedded interpreter and imports the shared Python package.
+void ensure_embedded_python();
+
+// Starts embedded Python and prepares the Python LLM kernel runtime.
 void ensure_python_interpreter();
 
 // Makes the internal StateDict binding importable as xllm_weight_loader.
@@ -39,9 +42,6 @@ class KVCache;
 // Convert caches to Python LayerCache tuples. The caller must hold the GIL.
 // Tuple order must match LayerCache fields in python/attention/backend.py.
 pybind11::list build_python_kv_caches(const std::vector<KVCache>& kv_caches);
-
-// Convert torch dtype to the string form used by Python model config.
-std::string dtype_to_string(const torch::TensorOptions& options);
 
 // PropertyVisitor that writes each field into a pybind11 dict.
 class __attribute__((visibility("hidden"))) PyDictVisitor final

@@ -28,7 +28,7 @@ limitations under the License.
 
 #include "core/distributed_runtime/remote_worker.h"
 #include "core/transport/worker_transport.h"
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 
 namespace xllm {
 namespace {
@@ -232,7 +232,7 @@ class RpcChannelTest : public ::testing::Test {
 };
 
 TEST_F(RpcChannelTest, RoutesLLMInputToItsOwnRpc) {
-  LlmForwardInput input;
+  ForwardInput input;
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
   channel_.execute_llm_model_async(input, promise);
@@ -278,21 +278,23 @@ TEST_F(RpcChannelTest, RestoreAcknowledgesRegistrationBeforeCopyCompletion) {
   auto restored = worker.transfer_kv_blocks(/*batch_id=*/73, {info});
   ASSERT_EQ(registration_requested.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
-  LlmForwardInput input;
+  ForwardInput input;
   auto forward = worker.step_remote_async(input);
   EXPECT_EQ(completion_requested.wait_for(std::chrono::milliseconds(50)),
             std::future_status::timeout);
   EXPECT_FALSE(forward.isReady());
 
+  EXPECT_FALSE(restored.accepted.isReady());
   service_.allow_restore_registration();
+  std::move(restored.accepted).get(std::chrono::seconds(5));
   ASSERT_EQ(completion_requested.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
   const auto output = std::move(forward).get(std::chrono::seconds(5));
   ASSERT_TRUE(output.has_value());
-  EXPECT_FALSE(restored.isReady());
+  EXPECT_FALSE(restored.completed.isReady());
 
   service_.allow_restore_completion();
-  EXPECT_EQ(std::move(restored).get(std::chrono::seconds(5)), 1u);
+  EXPECT_EQ(std::move(restored.completed).get(std::chrono::seconds(5)), 1u);
 }
 
 TEST_F(RpcChannelTest, RejectsCompletionForAnUnregisteredRestore) {
@@ -300,7 +302,7 @@ TEST_F(RpcChannelTest, RejectsCompletionForAnUnregisteredRestore) {
 }
 
 TEST_F(RpcChannelTest, RoutesVLMInputToItsOwnRpc) {
-  VlmForwardInput input;
+  ForwardInput input(/*is_multimodal=*/true);
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
   channel_.execute_vlm_model_async(input, promise);

@@ -33,16 +33,20 @@ limitations under the License.
 #include <vector>
 
 #include "continuous_scheduler.h"
+#include "core/common/scheduler_task_queue.h"
 #include "core/common/types.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/scheduler/request_output_dispatcher.h"
 #include "distributed_runtime/engine.h"
-#include "framework/block/block_manager_pool.h"
 #include "framework/model/model_args.h"
+#include "tests/core/kv_cache/prefix_copy_recorder.h"
 #include "util/utils.h"
 
 namespace xllm {
@@ -79,7 +83,7 @@ class FakeEngine : public Engine {
              bool enable_linear_attention = false,
              int32_t speculative_tokens = 0,
              int32_t linear_state_chunk_stride = 4) {
-    BlockManagerPool::Options opt;
+    KVCacheManager::Options opt;
     opt.num_blocks_ = num_blocks;
     opt.block_size_ = block_size;
     opt.max_seqs_per_batch_ = 1024;
@@ -94,13 +98,18 @@ class FakeEngine : public Engine {
       model_args_.layer_types({"linear_attention"});
     }
     fake_tokenizer_ = std::make_unique<FakeTokenizer>();
-    fake_block_manager_ = std::make_unique<BlockManagerPool>(opt, dp_size);
+    fake_block_manager_ = std::make_unique<KVCacheManager>(opt, dp_size);
   }
 
-  explicit FakeEngine(std::unique_ptr<BlockManagerPool> block_manager)
+  explicit FakeEngine(std::unique_ptr<KVCacheManager> block_manager)
       : fake_tokenizer_(std::make_unique<FakeTokenizer>()),
         fake_block_manager_(std::move(block_manager)) {
-    if (fake_block_manager_->options().enable_linear_state()) {
+    const auto snapshot = fake_block_manager_->capacity_snapshot(/*dp_rank=*/0);
+    if (snapshot &&
+        std::ranges::any_of(
+            snapshot->partitions, [](const CachePartitionCapacity& partition) {
+              return partition.retention == CacheRetention::RECURRENT;
+            })) {
       model_args_.layer_types({"linear_attention"});
     }
   }
@@ -111,7 +120,7 @@ class FakeEngine : public Engine {
     NOT_IMPLEMENTED();
   }
   const Tokenizer* tokenizer() const { return fake_tokenizer_.get(); }
-  BlockManagerPool* block_manager_pool() const {
+  KVCacheManager* kv_cache_manager() const override {
     return fake_block_manager_.get();
   }
   const ModelArgs& model_args() const override { return model_args_; }
@@ -120,23 +129,37 @@ class FakeEngine : public Engine {
 
  private:
   std::unique_ptr<Tokenizer> fake_tokenizer_;
-  std::unique_ptr<BlockManagerPool> fake_block_manager_;
+  std::unique_ptr<KVCacheManager> fake_block_manager_;
   ModelArgs model_args_;
 };
 
-class StaleCapacityBlockManagerPool final : public BlockManagerPool {
+class StaleCapacityKVCacheManager final : public KVCacheManager {
  public:
-  explicit StaleCapacityBlockManagerPool(size_t advisory_capacity)
-      : BlockManagerPool(make_options(), /*dp_size=*/1),
+  explicit StaleCapacityKVCacheManager(size_t advisory_capacity)
+      : KVCacheManager(make_options(), /*dp_size=*/1),
         advisory_capacity_(advisory_capacity) {}
 
   size_t admission_capacity(int32_t /*dp_rank*/) const override {
     return advisory_capacity_;
   }
 
+  std::optional<CacheCapacitySnapshot> capacity_snapshot(
+      int32_t dp_rank) const override {
+    std::optional<CacheCapacitySnapshot> snapshot =
+        KVCacheManager::capacity_snapshot(dp_rank);
+    if (snapshot.has_value()) {
+      for (CachePartitionCapacity& partition : snapshot->partitions) {
+        if (partition.participates_in_admission) {
+          partition.blocks.admission_blocks = advisory_capacity_;
+        }
+      }
+    }
+    return snapshot;
+  }
+
   bool allocate(Sequence* sequence, size_t num_tokens) override {
     allocate_targets_.emplace_back(num_tokens);
-    return BlockManagerPool::allocate(sequence, num_tokens);
+    return KVCacheManager::allocate(sequence, num_tokens);
   }
 
   const std::vector<size_t>& allocate_targets() const {
@@ -144,8 +167,8 @@ class StaleCapacityBlockManagerPool final : public BlockManagerPool {
   }
 
  private:
-  static BlockManagerPool::Options make_options() {
-    BlockManagerPool::Options options;
+  static KVCacheManager::Options make_options() {
+    KVCacheManager::Options options;
     options.num_blocks_ = 9;
     options.block_size_ = 4;
     options.max_seqs_per_batch_ = 16;
@@ -157,11 +180,11 @@ class StaleCapacityBlockManagerPool final : public BlockManagerPool {
   std::vector<size_t> allocate_targets_;
 };
 
-class FailOnAllocationBlockManagerPool final : public BlockManagerPool {
+class FailOnAllocationKVCacheManager final : public KVCacheManager {
  public:
-  explicit FailOnAllocationBlockManagerPool(size_t fail_on_attempt,
-                                            bool enable_prefix_cache = false)
-      : BlockManagerPool(make_options(enable_prefix_cache), /*dp_size=*/1),
+  explicit FailOnAllocationKVCacheManager(size_t fail_on_attempt,
+                                          bool enable_prefix_cache = false)
+      : KVCacheManager(make_options(enable_prefix_cache), /*dp_size=*/1),
         fail_on_attempt_(fail_on_attempt) {}
 
   bool allocate(Sequence* sequence, size_t num_tokens) override {
@@ -169,15 +192,15 @@ class FailOnAllocationBlockManagerPool final : public BlockManagerPool {
     if (allocation_attempts_ == fail_on_attempt_) {
       return false;
     }
-    return BlockManagerPool::allocate(sequence, num_tokens);
+    return KVCacheManager::allocate(sequence, num_tokens);
   }
 
   size_t allocation_attempts() const { return allocation_attempts_; }
   void set_fail_on_attempt(size_t attempt) { fail_on_attempt_ = attempt; }
 
  private:
-  static BlockManagerPool::Options make_options(bool enable_prefix_cache) {
-    BlockManagerPool::Options options;
+  static KVCacheManager::Options make_options(bool enable_prefix_cache) {
+    KVCacheManager::Options options;
     options.num_blocks_ = 32;
     options.block_size_ = 4;
     options.max_seqs_per_batch_ = 16;
@@ -189,10 +212,9 @@ class FailOnAllocationBlockManagerPool final : public BlockManagerPool {
   size_t allocation_attempts_ = 0;
 };
 
-class TrackingBlockManagerPool final : public BlockManagerPool {
+class TrackingKVCacheManager final : public KVCacheManager {
  public:
-  TrackingBlockManagerPool()
-      : BlockManagerPool(make_options(), /*dp_size=*/1) {}
+  TrackingKVCacheManager() : KVCacheManager(make_options(), /*dp_size=*/1) {}
 
   void allocate_shared(Sequence* sequence) override {
     ++allocate_shared_calls_;
@@ -202,8 +224,8 @@ class TrackingBlockManagerPool final : public BlockManagerPool {
   int32_t allocate_shared_calls() const { return allocate_shared_calls_; }
 
  private:
-  static BlockManagerPool::Options make_options() {
-    BlockManagerPool::Options options;
+  static KVCacheManager::Options make_options() {
+    KVCacheManager::Options options;
     options.num_blocks_ = 16;
     options.block_size_ = 128;
     options.max_seqs_per_batch_ = 16;
@@ -214,10 +236,35 @@ class TrackingBlockManagerPool final : public BlockManagerPool {
   int32_t allocate_shared_calls_ = 0;
 };
 
-class RetryRestoreBlockManagerPool final : public BlockManagerPool {
+class HostRestoreKVCacheManager final : public KVCacheManager {
  public:
-  RetryRestoreBlockManagerPool()
-      : BlockManagerPool(make_options(), /*dp_size=*/1) {}
+  explicit HostRestoreKVCacheManager(const Options& options)
+      : KVCacheManager(options, /*dp_size=*/1) {}
+
+  bool supports_host_cache_restore() const override { return true; }
+
+  void allocate_shared(Sequence* sequence) override {
+    sequence->kv_state().set_prefix_cache_matched();
+    sequence->set_host_cache_match(/*restore_tokens=*/2 * block_size(),
+                                   /*copy_units=*/2);
+  }
+
+  HostCacheRestorePoint select_host_cache_restore(
+      Sequence* /*sequence*/,
+      size_t max_copy_units,
+      const PrefillRestoreSources*) override {
+    const size_t copy_units = std::min<size_t>(max_copy_units, 2);
+    return HostCacheRestorePoint{
+        .restore_target_tokens = copy_units * block_size(),
+        .copy_units = copy_units,
+    };
+  }
+};
+
+class RetryRestoreKVCacheManager final : public KVCacheManager {
+ public:
+  RetryRestoreKVCacheManager()
+      : KVCacheManager(make_options(), /*dp_size=*/1) {}
 
   bool allocate(Sequence* sequence, size_t num_tokens) override {
     allocate_targets_.emplace_back(num_tokens);
@@ -253,8 +300,8 @@ class RetryRestoreBlockManagerPool final : public BlockManagerPool {
   int32_t allocate_shared_calls() const { return allocate_shared_calls_; }
 
  private:
-  static BlockManagerPool::Options make_options() {
-    BlockManagerPool::Options options;
+  static KVCacheManager::Options make_options() {
+    KVCacheManager::Options options;
     options.num_blocks_ = 512;
     options.block_size_ = 128;
     options.max_seqs_per_batch_ = 16;
@@ -266,10 +313,10 @@ class RetryRestoreBlockManagerPool final : public BlockManagerPool {
   int32_t allocate_shared_calls_ = 0;
 };
 
-class PendingReleaseBlockManagerPool final : public BlockManagerPool {
+class PendingReleaseKVCacheManager final : public KVCacheManager {
  public:
-  PendingReleaseBlockManagerPool()
-      : BlockManagerPool(make_options(), /*dp_size=*/1) {}
+  PendingReleaseKVCacheManager()
+      : KVCacheManager(make_options(), /*dp_size=*/1) {}
 
   bool allocate(Sequence* /*sequence*/, size_t /*num_tokens*/) override {
     ++allocate_calls_;
@@ -285,8 +332,8 @@ class PendingReleaseBlockManagerPool final : public BlockManagerPool {
   int32_t allocate_calls() const { return allocate_calls_; }
 
  private:
-  static BlockManagerPool::Options make_options() {
-    BlockManagerPool::Options options;
+  static KVCacheManager::Options make_options() {
+    KVCacheManager::Options options;
     // The 34025-token prompt needs 266 data blocks plus padding block zero.
     options.num_blocks_ = 267;
     options.block_size_ = 128;
@@ -298,10 +345,10 @@ class PendingReleaseBlockManagerPool final : public BlockManagerPool {
   int32_t allocate_calls_ = 0;
 };
 
-class RestoreWaitingBlockManagerPool final : public BlockManagerPool {
+class RestoreWaitingKVCacheManager final : public KVCacheManager {
  public:
-  RestoreWaitingBlockManagerPool()
-      : BlockManagerPool(make_options(), /*dp_size=*/1) {}
+  RestoreWaitingKVCacheManager()
+      : KVCacheManager(make_options(), /*dp_size=*/1) {}
 
   bool allocate(Sequence* /*sequence*/, size_t /*num_tokens*/) override {
     ++allocate_calls_;
@@ -326,8 +373,8 @@ class RestoreWaitingBlockManagerPool final : public BlockManagerPool {
   int32_t allocate_shared_calls() const { return allocate_shared_calls_; }
 
  private:
-  static BlockManagerPool::Options make_options() {
-    BlockManagerPool::Options options;
+  static KVCacheManager::Options make_options() {
+    KVCacheManager::Options options;
     options.num_blocks_ = 256;
     options.block_size_ = 128;
     options.max_seqs_per_batch_ = 16;
@@ -340,10 +387,10 @@ class RestoreWaitingBlockManagerPool final : public BlockManagerPool {
   int32_t allocate_shared_calls_ = 0;
 };
 
-class DecodeVictimBlockManagerPool final : public BlockManagerPool {
+class DecodeVictimKVCacheManager final : public KVCacheManager {
  public:
-  DecodeVictimBlockManagerPool()
-      : BlockManagerPool(make_options(), /*dp_size=*/1) {}
+  DecodeVictimKVCacheManager()
+      : KVCacheManager(make_options(), /*dp_size=*/1) {}
 
   bool allocate(Sequence* /*sequence*/, size_t /*num_tokens*/) override {
     return false;
@@ -352,7 +399,7 @@ class DecodeVictimBlockManagerPool final : public BlockManagerPool {
   bool supports_host_cache_restore() const override { return true; }
 
   void deallocate(Request* request) override {
-    BlockManagerPool::deallocate(request);
+    KVCacheManager::deallocate(request);
     pending_async_release_ = true;
   }
 
@@ -363,8 +410,8 @@ class DecodeVictimBlockManagerPool final : public BlockManagerPool {
   void complete_async_release() { pending_async_release_ = false; }
 
  private:
-  static BlockManagerPool::Options make_options() {
-    BlockManagerPool::Options options;
+  static KVCacheManager::Options make_options() {
+    KVCacheManager::Options options;
     options.num_blocks_ = 256;
     options.block_size_ = 128;
     options.max_seqs_per_batch_ = 16;
@@ -375,10 +422,10 @@ class DecodeVictimBlockManagerPool final : public BlockManagerPool {
   bool pending_async_release_ = false;
 };
 
-class RestorePriorityBlockManagerPool final : public BlockManagerPool {
+class RestorePriorityKVCacheManager final : public KVCacheManager {
  public:
-  RestorePriorityBlockManagerPool()
-      : BlockManagerPool(make_options(), /*dp_size=*/1) {}
+  RestorePriorityKVCacheManager()
+      : KVCacheManager(make_options(), /*dp_size=*/1) {}
 
   void set_sequences(Sequence* blocked, Sequence* victim) {
     blocked_ = blocked;
@@ -415,7 +462,7 @@ class RestorePriorityBlockManagerPool final : public BlockManagerPool {
   bool supports_host_cache_restore() const override { return true; }
 
   void deallocate(Request* request) override {
-    BlockManagerPool::deallocate(request);
+    KVCacheManager::deallocate(request);
     pending_async_release_ = true;
   }
 
@@ -429,8 +476,8 @@ class RestorePriorityBlockManagerPool final : public BlockManagerPool {
   }
 
  private:
-  static BlockManagerPool::Options make_options() {
-    BlockManagerPool::Options options;
+  static KVCacheManager::Options make_options() {
+    KVCacheManager::Options options;
     options.num_blocks_ = 10;
     options.block_size_ = 128;
     options.max_seqs_per_batch_ = 16;
@@ -450,6 +497,7 @@ class TestUnifiedPolicy final : public UnifiedPolicy {
  public:
   using SchedulerPolicy::allocate_for_prefill;
   using SchedulerPolicy::compute_prefill_tokens;
+  using SchedulerPolicy::enqueue_decode_restore;
   using UnifiedPolicy::UnifiedPolicy;
 
   void allocate_shared_blocks_for_test(Sequence* sequence,
@@ -503,6 +551,9 @@ SchedulerOptions create_scheduler_options(
   opt.enable_latency_aware_schedule_ = enable_latency_aware_schedule;
   opt.max_global_ttft_ms_ = max_global_ttft_ms;
   opt.max_global_tpot_ms_ = max_global_tpot_ms;
+  opt.enable_prefix_cache(KVCacheConfig::get_instance().enable_prefix_cache())
+      .enable_in_batch_prefix_cache(
+          KVCacheConfig::get_instance().enable_in_batch_prefix_cache());
   return opt;
 }
 
@@ -595,6 +646,14 @@ class TestableContinuousScheduler final : public ContinuousScheduler<> {
 
   BatchGroup prepare_batch_test() { return prepare_batch(); }
 
+  void wait_for_decode_restore(const std::shared_ptr<Request>& request) {
+    decode_restore_waiting_.push_back({request, absl::Now()});
+  }
+
+  void queue_decode(const std::shared_ptr<Request>& request) {
+    decode_queue_->push(request);
+  }
+
   std::vector<std::shared_ptr<Request>> get_running_requests() {
     return running_requests_;
   }
@@ -609,6 +668,51 @@ class TestableContinuousScheduler final : public ContinuousScheduler<> {
 };
 
 }  // namespace
+
+TEST(SchedulerWarmupTest, ForwardsInstanceModeToProfileManager) {
+#if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MLU)
+  class WarmupEngine final : public FakeEngine {
+   public:
+    WarmupEngine() : FakeEngine(/*num_blocks=*/64, /*block_size=*/4) {
+      warmup_args_.vocab_size(128).max_position_embeddings(16);
+    }
+    const ModelArgs& model_args() const override { return warmup_args_; }
+    ForwardOutput step(BatchGroup& /*batch*/) override {
+      ++steps_;
+      return {};
+    }
+    int32_t steps() const { return steps_; }
+
+   private:
+    ModelArgs warmup_args_;
+    int32_t steps_ = 0;
+  };
+  for (const bool graph : {false, true}) {
+    for (const bool disabled : {false, true}) {
+      SCOPED_TRACE(graph);
+      SCOPED_TRACE(disabled);
+      ScopedConfigValue<bool> graph_guard(
+          ExecutionConfig::get_instance().enable_graph(), !graph);
+      ScopedConfigValue<bool> warmup_guard(
+          ExecutionConfig::get_instance().disable_graph_warmup(), !disabled);
+      WarmupEngine engine;
+      SchedulerOptions options;
+      options.enable_graph(graph)
+          .disable_graph_warmup(disabled)
+          .max_tokens_per_batch(4)
+          .max_seqs_per_batch(2)
+          .enable_schedule_overlap(false)
+          .instance_role(InstanceRole::DECODE);
+      TestableContinuousScheduler scheduler(&engine, options);
+      EXPECT_EQ(engine.steps(), graph && !disabled ? 2 : 0);
+      EXPECT_EQ(engine.kv_cache_manager()->num_used_blocks(),
+                (std::vector<size_t>{0}));
+    }
+  }
+#else
+  GTEST_SKIP() << "Startup warmup requires a device execution platform.";
+#endif
+}
 
 TEST(SchedulerBatchModeTest, ExplicitOptionsOverrideConflictingGlobals) {
   ScopedConfigValue<bool> mix_batch_guard(
@@ -708,8 +812,8 @@ TEST(SchedulerPolicyTest, PrioritySettingsOverrideConflictingGlobals) {
           std::tuple{0.0, true, 1.0, 30000, Urgency::URGENT, true},
           std::tuple{0.0, true, 10.0, 30000, Urgency::URGENT, false},
           std::tuple{0.0, false, 1.0, 30000, Urgency::URGENT, false}}) {
-      SCOPED_TRACE(std::make_tuple(
-          mix_batch, aggressive_coeff, prevent_starvation, starve_threshold));
+      SCOPED_TRACE(::testing::PrintToString(std::make_tuple(
+          mix_batch, aggressive_coeff, prevent_starvation, starve_threshold)));
       SchedulerOptions options =
           create_scheduler_options(8, 1, 0, 8, 1, "multi_slo_and_prio", false);
       options.enable_mix_batch(mix_batch)
@@ -738,7 +842,7 @@ TEST(SchedulerPolicyTest, PrioritySettingsOverrideConflictingGlobals) {
 
       EXPECT_EQ(request->urgency(), expected_urgency);
       EXPECT_EQ(request->is_starved(), expected_starved);
-      engine.block_manager_pool()->deallocate(request.get());
+      engine.kv_cache_manager()->deallocate(request.get());
     }
   }
 }
@@ -751,7 +855,7 @@ TEST(SchedulerPolicyTest, PrefillPlanningUsesExplicitSplitAndMatchFrequency) {
   FakeEngine engine(/*num_blocks=*/64,
                     /*block_size=*/16,
                     /*enable_prefix_cache=*/true);
-  BlockManagerPool* pool = engine.block_manager_pool();
+  KVCacheManager* pool = engine.kv_cache_manager();
   auto requests =
       generate_request({1024, 1024}, {1, 1}, std::nullopt, std::nullopt, 2048);
   Sequence* sequence = requests[0]->sequences().front().get();
@@ -840,7 +944,7 @@ TEST(SchedulerPolicyTest, AdmissionThresholdOverridesConflictingGlobal) {
       ASSERT_EQ(batches.size(), 1u);
       EXPECT_EQ(batches.front().size(), threshold == 0.5 ? 1u : 2u);
       for (const auto& request : requests) {
-        engine.block_manager_pool()->deallocate(request.get());
+        engine.kv_cache_manager()->deallocate(request.get());
       }
     }
   }
@@ -913,6 +1017,15 @@ TEST(SchedulerPolicyTest, PrefillBudgetUsesInjectedFairAndChunkSwitches) {
                         /*enable_prefix_cache=*/false,
                         /*dp_size=*/3);
       TestableContinuousScheduler scheduler(&engine, options);
+      // Keep DP 0 as the real manager's preferred rank. Fresh chunked
+      // admission selects a rank again instead of retaining set_dp_rank().
+      auto occupied_ranks =
+          generate_request({64, 64}, {1, 1}, std::nullopt, std::nullopt, 128);
+      for (size_t i = 0; i < occupied_ranks.size(); ++i) {
+        Sequence* sequence = occupied_ranks[i]->sequences().front().get();
+        sequence->set_dp_rank(static_cast<int32_t>(i + 1));
+        ASSERT_TRUE(engine.kv_cache_manager()->allocate(sequence));
+      }
       auto requests = generate_request(
           {30, 30, 30}, {1, 1, 1}, std::nullopt, std::nullopt, 128);
       for (auto& request : requests) {
@@ -998,10 +1111,10 @@ TEST(SchedulerPolicyTest, UnifiedPrefixHitIncludesScheduledSuffixCapacity) {
   auto cached_requests =
       generate_request({kPrefixTokens}, {1}, std::nullopt, std::nullopt, 10000);
   Sequence* cached_sequence = cached_requests[0]->sequences()[0].get();
-  ASSERT_TRUE(engine->block_manager_pool()->allocate(cached_sequence));
+  ASSERT_TRUE(engine->kv_cache_manager()->allocate(cached_sequence));
   cached_sequence->kv_state().set_kv_cache_tokens_num(kPrefixTokens);
-  engine->block_manager_pool()->publish_prefix(cached_sequence);
-  engine->block_manager_pool()->deallocate(cached_sequence);
+  engine->kv_cache_manager()->publish_prefix(cached_sequence);
+  engine->kv_cache_manager()->deallocate(cached_sequence);
 
   auto scheduler =
       std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
@@ -1058,7 +1171,7 @@ TEST(SchedulerPolicyTest, LinearPrefillPlanningAlignsAfterPartialBudget) {
       .running_requests = running_requests,
       .running_sequences = running_sequences,
       .running_sequences_budgets = running_sequence_budgets,
-      .kv_cache_manager = engine.block_manager_pool(),
+      .kv_cache_manager = engine.kv_cache_manager(),
       .profile_manager = nullptr,
       .output_dispatcher = nullptr,
       .model_args = model_args,
@@ -1080,7 +1193,7 @@ TEST(SchedulerPolicyTest, LinearPrefillPlanningAlignsAfterPartialBudget) {
     sequence->kv_state().set_kv_cache_tokens_num(
         sequence->kv_cache_tokens_num() + actual_tokens);
   }
-  engine.block_manager_pool()->deallocate(sequence);
+  engine.kv_cache_manager()->deallocate(sequence);
 }
 
 TEST(SchedulerPolicyTest, LinearSchedulingPreservesReadSourceAcrossPolicies) {
@@ -1209,11 +1322,11 @@ TEST(SchedulerPolicyTest, DecodeQueuePlansColdBestOfCandidatesAsPrefill) {
           auto request = std::make_shared<Request>(
               "best-of", "best-of", "", std::move(request_state), "");
           Sequence* first = request->sequences().front().get();
-          ASSERT_TRUE(engine.block_manager_pool()->allocate(first, 7));
+          ASSERT_TRUE(engine.kv_cache_manager()->allocate(first, 7));
           std::vector<Batch> prefill(1);
           prefill.front().add(first, 7);
           first->kv_state().set_kv_cache_tokens_num(7);
-          first->append_token(1);
+          first->append_token(Token(/*id=*/1));
           scheduler.add_request(request);
           auto batches = scheduler.prepare_batch_test();
           ASSERT_EQ(request->sequences().size(), 2u);
@@ -1236,7 +1349,7 @@ TEST(SchedulerPolicyTest, DecodeQueuePlansColdBestOfCandidatesAsPrefill) {
                     expected_prefill_tokens);
           EXPECT_EQ(batches.front().get_allowed_max_tokens().front(),
                     static_cast<size_t>(1 + speculative_tokens));
-          engine.block_manager_pool()->deallocate(request.get());
+          engine.kv_cache_manager()->deallocate(request.get());
         }
       }
     }
@@ -1329,7 +1442,7 @@ TEST(SchedulerPolicyTest, KvlessCompositeReprobesAfterPartialAllocation) {
       .priority_strategy = "multi_slo_and_prio",
   };
   TestUnifiedPolicy policy(mode, options);
-  TrackingBlockManagerPool block_manager_pool;
+  TrackingKVCacheManager kv_cache_manager;
 
   std::vector<std::shared_ptr<Request>> requests = generate_request(
       {32769}, {1}, std::nullopt, std::nullopt, /*max_context_len=*/40000);
@@ -1358,7 +1471,7 @@ TEST(SchedulerPolicyTest, KvlessCompositeReprobesAfterPartialAllocation) {
       .running_requests = running_requests,
       .running_sequences = running_sequences,
       .running_sequences_budgets = running_sequence_budgets,
-      .kv_cache_manager = &block_manager_pool,
+      .kv_cache_manager = &kv_cache_manager,
       .profile_manager = nullptr,
       .output_dispatcher = nullptr,
       .model_args = model_args,
@@ -1370,7 +1483,156 @@ TEST(SchedulerPolicyTest, KvlessCompositeReprobesAfterPartialAllocation) {
 
   policy.allocate_shared_blocks_for_test(sequence, state);
 
-  EXPECT_EQ(block_manager_pool.allocate_shared_calls(), 1);
+  EXPECT_EQ(kv_cache_manager.allocate_shared_calls(), 1);
+}
+
+TEST(SchedulerPolicyTest, AdmitsTwoHostRestoresWithFourDevicePages) {
+  class ObservedPool final : public KVCacheManager {
+   public:
+    using KVCacheManager::KVCacheManager;
+    HostCacheRestorePoint select_host_cache_restore(
+        Sequence* seq,
+        size_t budget,
+        const PrefillRestoreSources* sources) override {
+      if (!sources && budget != std::numeric_limits<size_t>::max()) {
+        admission_budgets.push_back(budget);
+      }
+      return KVCacheManager::select_host_cache_restore(seq, budget, sources);
+    }
+    std::vector<size_t> admission_budgets;
+  };
+  for (const bool limit_copies : {false, true}) {
+    SCOPED_TRACE(limit_copies);
+    auto copies = std::make_shared<test::PrefixCopyRecorder>();
+    KVCacheManager::Options cache;
+    cache.num_blocks(5)
+        .host_num_blocks(12)
+        .block_size(128)
+        .max_seqs_per_batch(2)
+        .enable_prefix_cache(true)
+        .enable_host_offload(true)
+        .share_fabric_host_storage(true);
+    auto manager = std::make_unique<ObservedPool>(
+        cache, 2, nullptr, std::nullopt, std::nullopt, copies);
+    auto* pool = manager.get();
+    FakeEngine engine(std::move(manager));
+    auto requests = generate_request(
+        {257, 257, 258}, {1, 1, 1}, std::nullopt, std::nullopt, 512);
+    // Seed Host from the other DP so neither read can hit the local HBM cache.
+    auto* seed = requests[0]->sequences().front().get();
+    seed->set_dp_rank(1);
+    ASSERT_TRUE(pool->allocate(seed, 256));
+    seed->kv_state().set_kv_cache_tokens_num(256);
+    pool->deallocate(seed);
+    pool->transfer_blocks();
+    pool->scheduler_tasks()->run_ready();
+    ASSERT_EQ(copies->writes().size(), 2u);
+
+    SchedulerOptions options =
+        create_scheduler_options(4,
+                                 2,
+                                 0,
+                                 4,
+                                 2,
+                                 limit_copies ? "multi_slo_and_prio" : "fcfs",
+                                 /*enable_profile_kv_blocks=*/false);
+    options.enable_chunked_prefill(true)
+        .enable_prefix_cache(true)
+        .enable_in_batch_prefix_cache(false)
+        .model_id("Qwen2-7B")
+        .enable_latency_aware_schedule(limit_copies)
+        .enable_control_h2d_block_num(limit_copies)
+        .enable_mix_batch(limit_copies)
+        .enable_schedule_overlap(false);
+    TestableContinuousScheduler scheduler(&engine, options);
+    if (limit_copies) {
+      // Recomputing a 128-token page costs more than copying it, but the
+      // two short suffixes provide less overlap than a two-page transfer.
+      scheduler.get_profile_manager()->train_prefill_time_predictor(
+          std::vector<std::pair<int32_t, double>>{
+              {1, .02}, {2, .04}, {4, .08}});
+    }
+    for (size_t i = 1; i < requests.size(); ++i) {
+      requests[i]->sequences().front()->set_dp_rank(0);
+      requests[i]->state().scheduler_param.ttft_slo_ms = 60000;
+      requests[i]->state().scheduler_param.tpot_slo_ms = 60000;
+      ASSERT_TRUE(scheduler.add_request(requests[i]));
+    }
+    auto batch = scheduler.prepare_batch_test();
+    ASSERT_EQ(batch[0].size(), 2u);
+    EXPECT_TRUE(batch[1].empty());
+    EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
+    EXPECT_EQ(copies->loads().size(), 2u);
+    EXPECT_EQ(copies->load_dp, 0);
+    if (limit_copies) {
+      EXPECT_EQ(pool->admission_budgets, (std::vector<size_t>{2, 0}));
+    }
+    const auto first = batch[0][0]->kv_state().blocks(BlockType::KV);
+    const auto second = batch[0][1]->kv_state().blocks(BlockType::KV);
+    ASSERT_EQ(first.size(), 3u);
+    ASSERT_EQ(second.size(), 3u);
+    EXPECT_EQ(first[0].id(), second[0].id());
+    EXPECT_EQ(first[1].id(), second[1].id());
+    EXPECT_NE(first[2].id(), second[2].id());
+    pool->scheduler_tasks()->run_ready();
+  }
+}
+
+TEST(SchedulerPolicyTest, UnifiedHostCopyBudgetUsesInstanceOptions) {
+  for (const bool latency_aware : {false, true}) {
+    SCOPED_TRACE(latency_aware);
+    for (const bool control_h2d : {false, true}) {
+      SCOPED_TRACE(control_h2d);
+      ScopedConfigValue<bool> global_control_h2d(
+          KVCacheStoreConfig::get_instance().enable_control_h2d_block_num(),
+          !control_h2d);
+      SchedulerOptions options = create_scheduler_options(
+          /*max_tokens_per_batch=*/512,
+          /*max_seqs_per_batch=*/4,
+          /*num_speculative_tokens=*/0,
+          /*max_tokens_per_chunk_for_prefill=*/512,
+          /*dp_size=*/1,
+          /*priority_strategy=*/"multi_slo_and_prio");
+      options.model_id("Qwen2-7B")
+          .instance_role(InstanceRole::DECODE)
+          .enable_mix_batch(true)
+          .enable_prefix_cache(true)
+          .enable_in_batch_prefix_cache(false)
+          .enable_latency_aware_schedule(latency_aware)
+          .enable_control_h2d_block_num(control_h2d);
+      KVCacheManager::Options cache_options;
+      cache_options.num_blocks(16)
+          .block_size(128)
+          .max_seqs_per_batch(4)
+          .enable_prefix_cache(true);
+      FakeEngine engine(
+          std::make_unique<HostRestoreKVCacheManager>(cache_options));
+      TestableContinuousScheduler scheduler(&engine, options);
+      auto request = generate_request({512},
+                                      {4},
+                                      std::nullopt,
+                                      std::nullopt,
+                                      /*max_context_len=*/1024)
+                         .front();
+      ASSERT_TRUE(scheduler.add_request(request));
+
+      // Without compute samples, compute latency is zero. A positive copy
+      // cost therefore favors recomputation when H2D control is enabled.
+      BatchGroup batch = scheduler.prepare_batch_test();
+
+      ASSERT_EQ(batch.size(), 1u);
+      ASSERT_EQ(batch.front().size(), 1u);
+      Sequence* sequence = request->sequences().front().get();
+      EXPECT_EQ(batch.front()[0], sequence);
+      const bool limit_copies = latency_aware && control_h2d;
+      const size_t restored_tokens = limit_copies ? 0 : 256;
+      EXPECT_EQ(sequence->host_cache_copy_units(), limit_copies ? 0u : 2u);
+      EXPECT_EQ(sequence->kv_cache_tokens_num(), restored_tokens);
+      EXPECT_EQ(scheduler.get_running_sequences_budgets(),
+                (std::vector<size_t>{512 - restored_tokens}));
+      EXPECT_EQ(scheduler.get_waiting_requests_num(), 0u);
+    }
+  }
 }
 
 TEST(SchedulerPolicyTest, UnifiedRetryRefreshesHostRestoreBeforeChunkSizing) {
@@ -1389,7 +1651,7 @@ TEST(SchedulerPolicyTest, UnifiedRetryRefreshesHostRestoreBeforeChunkSizing) {
       .priority_strategy = "multi_slo_and_prio",
   };
   UnifiedPolicy policy(mode, options);
-  RetryRestoreBlockManagerPool block_manager_pool;
+  RetryRestoreKVCacheManager kv_cache_manager;
   auto profile_engine = std::make_unique<FakeEngine>(512, 128);
   ProfileManager::Options profile_options;
   profile_options.max_tokens_per_batch(16384).max_seqs_per_batch(16);
@@ -1427,7 +1689,7 @@ TEST(SchedulerPolicyTest, UnifiedRetryRefreshesHostRestoreBeforeChunkSizing) {
       .running_requests = running_requests,
       .running_sequences = running_sequences,
       .running_sequences_budgets = running_sequence_budgets,
-      .kv_cache_manager = &block_manager_pool,
+      .kv_cache_manager = &kv_cache_manager,
       .profile_manager = &profile_manager,
       .output_dispatcher = nullptr,
       .model_args = model_args,
@@ -1448,9 +1710,9 @@ TEST(SchedulerPolicyTest, UnifiedRetryRefreshesHostRestoreBeforeChunkSizing) {
 
   policy.schedule(state, budget, finished);
 
-  ASSERT_EQ(block_manager_pool.allocate_targets().size(), 2u);
-  EXPECT_EQ(block_manager_pool.allocate_targets()[0], kPromptTokens);
-  EXPECT_EQ(block_manager_pool.allocate_targets()[1], kPromptTokens + 1);
+  ASSERT_EQ(kv_cache_manager.allocate_targets().size(), 2u);
+  EXPECT_EQ(kv_cache_manager.allocate_targets()[0], kPromptTokens);
+  EXPECT_EQ(kv_cache_manager.allocate_targets()[1], kPromptTokens + 1);
   ASSERT_EQ(running_sequences.size(), 1u);
   EXPECT_EQ(running_sequences.front(), decode);
   EXPECT_EQ(running_sequence_budgets, (std::vector<size_t>{1}));
@@ -1467,7 +1729,7 @@ TEST(SchedulerPolicyTest, UnifiedRetryRefreshesHostRestoreBeforeChunkSizing) {
   policy.schedule(state, budget, finished);
 
   EXPECT_EQ(
-      block_manager_pool.allocate_targets(),
+      kv_cache_manager.allocate_targets(),
       (std::vector<size_t>{
           kPromptTokens, kPromptTokens + 1, kPromptTokens, kPromptTokens + 1}));
   ASSERT_EQ(running_sequences.size(), 2u);
@@ -1499,7 +1761,7 @@ TEST(SchedulerPolicyTest, UnifiedReclaimsMutuallyBlockedChunksWhenIdle) {
     };
     UnifiedPolicy policy(mode, options);
     FakeEngine engine(/*num_blocks=*/9, /*block_size=*/16);
-    BlockManagerPool* pool = engine.block_manager_pool();
+    KVCacheManager* pool = engine.kv_cache_manager();
     ProfileManager::Options profile_options;
     profile_options.max_tokens_per_batch(32).max_seqs_per_batch(2);
     ProfileManager profile_manager(&engine, profile_options);
@@ -1580,6 +1842,69 @@ TEST(SchedulerPolicyTest, UnifiedReclaimsMutuallyBlockedChunksWhenIdle) {
   }
 }
 
+TEST(SchedulerPolicyTest, DecodeRestoreWaitsOutsideTheBatch) {
+  auto copies = std::make_shared<test::PrefixCopyRecorder>(/*delay_load=*/true);
+  KVCacheManager::Options cache;
+  cache.num_blocks(16)
+      .host_num_blocks(32)
+      .block_size(128)
+      .max_seqs_per_batch(4)
+      .enable_prefix_cache(true)
+      .enable_host_offload(true)
+      .share_fabric_host_storage(true);
+  auto manager = std::make_unique<KVCacheManager>(
+      cache, 2, nullptr, std::nullopt, std::nullopt, copies);
+  auto* pool = manager.get();
+  FakeEngine engine(std::move(manager));
+  auto requests = generate_request(
+      {257, 257, 20}, {2, 2, 2}, std::nullopt, std::nullopt, 512);
+  // Only Host can match this prefix on the destination DP.
+  auto* seed = requests[0]->sequences().front().get();
+  seed->set_dp_rank(1);
+  ASSERT_TRUE(pool->allocate(seed, 256));
+  seed->kv_state().set_kv_cache_tokens_num(256);
+  pool->deallocate(seed);
+  pool->transfer_blocks();
+  pool->scheduler_tasks()->run_ready();
+  ASSERT_EQ(copies->writes().size(), 2u);
+
+  auto options = create_scheduler_options(16, 4, 0, 16, 2);
+  options.enable_chunked_prefill(true)
+      .enable_prefix_cache(true)
+      .enable_in_batch_prefix_cache(true)
+      .enable_schedule_overlap(false);
+  TestableContinuousScheduler scheduler(&engine, options);
+  auto* restoring = requests[1]->sequences().front().get();
+  auto* ready = requests[2]->sequences().front().get();
+  restoring->set_dp_rank(0);
+  ready->set_dp_rank(0);
+  ASSERT_TRUE(pool->allocate(ready, 20));
+  ready->kv_state().set_kv_cache_tokens_num(20);
+  ready->append_token(Token(1));
+  requests[1]->set_preempted();
+  scheduler.wait_for_decode_restore(requests[1]);
+
+  auto batch = scheduler.prepare_batch_test();
+  EXPECT_TRUE(batch[0].empty());
+  ASSERT_EQ(copies->load_batch_id, 0u);
+  EXPECT_EQ(copies->load_dp, 0);
+  EXPECT_EQ(copies->loads().size(), 2u);
+  EXPECT_EQ(pool->num_blocks_in_prefix_cache()[0], 0u);
+
+  scheduler.queue_decode(requests[2]);
+  batch = scheduler.prepare_batch_test();
+  EXPECT_EQ(batch[0].get_sequences(), (std::vector<Sequence*>{ready}));
+  EXPECT_EQ(pool->num_blocks_in_prefix_cache()[0], 0u);
+  copies->finish_load();
+  update_requests({requests[2]});
+
+  batch = scheduler.prepare_batch_test();
+  EXPECT_EQ(batch[0].get_sequences(), (std::vector<Sequence*>{restoring}));
+  EXPECT_EQ(restoring->kv_state().kv_cache_tokens_num(), 256u);
+  EXPECT_EQ(pool->num_blocks_in_prefix_cache()[0], 2u);
+  pool->deallocate_without_cache(restoring);
+}
+
 TEST(SchedulerPolicyTest, DecodeRestoreRetrySizesChunkAfterHostMatch) {
   ScopedConfigValue<bool> in_batch_cache(
       KVCacheConfig::get_instance().enable_in_batch_prefix_cache(), false);
@@ -1599,17 +1924,16 @@ TEST(SchedulerPolicyTest, DecodeRestoreRetrySizesChunkAfterHostMatch) {
       .priority_strategy = "fcfs",
   };
   DecodeFirstPolicy policy(mode, options);
-  RetryRestoreBlockManagerPool block_manager_pool;
+  RetryRestoreKVCacheManager kv_cache_manager;
   std::vector<std::shared_ptr<Request>> requests = generate_request(
       {40001}, {1}, std::nullopt, std::nullopt, /*max_context_len=*/50000);
   Sequence* sequence = requests.front()->sequences().front().get();
-  ASSERT_TRUE(
-      block_manager_pool.BlockManagerPool::allocate(sequence, kHbmTokens));
+  ASSERT_TRUE(kv_cache_manager.KVCacheManager::allocate(sequence, kHbmTokens));
   Batch hbm_batch(sequence);
   sequence->kv_state().set_kv_cache_tokens_num(kHbmTokens);
   sequence->kv_state().set_prefix_cache_matched();
   ASSERT_GT(sequence->kv_state().num_blocks(BlockType::KV), 0u);
-  block_manager_pool.allocate_shared(sequence);
+  kv_cache_manager.allocate_shared(sequence);
 
   // The retained HBM prefix is at chunk 2, outside the regular match interval
   // of 5 chunks. A released Host match must still be refreshed on retry.
@@ -1633,7 +1957,7 @@ TEST(SchedulerPolicyTest, DecodeRestoreRetrySizesChunkAfterHostMatch) {
       .running_requests = running_requests,
       .running_sequences = running_sequences,
       .running_sequences_budgets = running_sequence_budgets,
-      .kv_cache_manager = &block_manager_pool,
+      .kv_cache_manager = &kv_cache_manager,
       .profile_manager = nullptr,
       .output_dispatcher = nullptr,
       .model_args = model_args,
@@ -1663,7 +1987,7 @@ TEST(SchedulerPolicyTest, DecodeRestoreRetrySizesChunkAfterHostMatch) {
   budget = initial_budget;
   policy.schedule(state, budget, finished);
 
-  EXPECT_EQ(block_manager_pool.allocate_targets(),
+  EXPECT_EQ(kv_cache_manager.allocate_targets(),
             (std::vector<size_t>{kRestoreTokens + kChunkTokens,
                                  kRestoreTokens + kChunkTokens}));
   EXPECT_TRUE(decode_restore_waiting.empty());
@@ -1689,7 +2013,7 @@ TEST_P(AsyncBlockReleasePolicyTest, WaitsWithoutPreemptionThenRetries) {
       .priority_strategy = strategy,
   };
   auto policy = create_scheduler_policy(mode, options);
-  RestoreWaitingBlockManagerPool block_manager_pool;
+  RestoreWaitingKVCacheManager kv_cache_manager;
   FakeEngine profile_engine(256, 128);
   ProfileManager::Options profile_options;
   profile_options.max_tokens_per_batch(1024).max_seqs_per_batch(16);
@@ -1704,7 +2028,7 @@ TEST_P(AsyncBlockReleasePolicyTest, WaitsWithoutPreemptionThenRetries) {
       Sequence* sequence = request->sequences().front().get();
       sequence->kv_state().set_kv_cache_tokens_num(
           sequence->num_prompt_tokens());
-      sequence->append_token(1);
+      sequence->append_token(Token(/*id=*/1));
     }
   }
   DequeQueue prefill_queue;
@@ -1734,7 +2058,7 @@ TEST_P(AsyncBlockReleasePolicyTest, WaitsWithoutPreemptionThenRetries) {
       .running_requests = running_requests,
       .running_sequences = running_sequences,
       .running_sequences_budgets = running_sequence_budgets,
-      .kv_cache_manager = &block_manager_pool,
+      .kv_cache_manager = &kv_cache_manager,
       .profile_manager = &profile_manager,
       .output_dispatcher = nullptr,
       .model_args = model_args,
@@ -1764,7 +2088,7 @@ TEST_P(AsyncBlockReleasePolicyTest, WaitsWithoutPreemptionThenRetries) {
     EXPECT_FALSE(request->preempted());
   }
 
-  block_manager_pool.set_pending_async_release(false);
+  kv_cache_manager.set_pending_async_release(false);
   budget = initial_budget;
   policy->schedule(state, budget, finished);
 
@@ -1793,18 +2117,22 @@ TEST_P(PendingVmmBatchPolicyTest, RetainsRequestsUntilBatchReleasesBlocks) {
       .priority_strategy = strategy,
   };
   auto policy = create_scheduler_policy(mode, options);
-  BlockManagerPool::Options block_options;
+  KVCacheManager::Options block_options;
   block_options.num_blocks_ = 8;
   block_options.block_size_ = 128;
   block_options.max_seqs_per_batch_ = 16;
   block_options.enable_prefix_cache_ = false;
-  BlockManagerPool block_manager_pool(block_options, /*dp_size=*/1);
-  const size_t free_blocks = block_manager_pool.num_free_blocks().front();
-  int32_t dp_rank = 0;
-  std::vector<Block> pending_blocks =
-      block_manager_pool.allocate(free_blocks * 128, dp_rank);
-  ASSERT_EQ(pending_blocks.size(), free_blocks);
-  ASSERT_EQ(block_manager_pool.num_free_blocks().front(), 0u);
+  KVCacheManager kv_cache_manager(block_options, /*dp_size=*/1);
+  const int32_t pending_tokens = kv_cache_manager.num_free_blocks().front() *
+                                 kv_cache_manager.block_size();
+  const auto pending = generate_request({pending_tokens},
+                                        /*max_tokens=*/{1},
+                                        std::nullopt,
+                                        std::nullopt,
+                                        /*max_context_len=*/1024);
+  Sequence* pending_sequence = pending.front()->sequences().front().get();
+  ASSERT_TRUE(kv_cache_manager.allocate(pending_sequence));
+  ASSERT_EQ(kv_cache_manager.num_free_blocks().front(), 0u);
 
   FakeEngine profile_engine(256, 128);
   ProfileManager::Options profile_options;
@@ -1820,7 +2148,7 @@ TEST_P(PendingVmmBatchPolicyTest, RetainsRequestsUntilBatchReleasesBlocks) {
       Sequence* sequence = request->sequences().front().get();
       sequence->kv_state().set_kv_cache_tokens_num(
           sequence->num_prompt_tokens());
-      sequence->append_token(1);
+      sequence->append_token(Token(/*id=*/1));
     }
   }
   DequeQueue prefill_queue;
@@ -1849,7 +2177,7 @@ TEST_P(PendingVmmBatchPolicyTest, RetainsRequestsUntilBatchReleasesBlocks) {
       .running_requests = running_requests,
       .running_sequences = running_sequences,
       .running_sequences_budgets = running_sequence_budgets,
-      .kv_cache_manager = &block_manager_pool,
+      .kv_cache_manager = &kv_cache_manager,
       .profile_manager = &profile_manager,
       .output_dispatcher = nullptr,
       .model_args = model_args,
@@ -1880,7 +2208,7 @@ TEST_P(PendingVmmBatchPolicyTest, RetainsRequestsUntilBatchReleasesBlocks) {
     EXPECT_FALSE(request->preempted());
   }
 
-  pending_blocks.clear();
+  kv_cache_manager.deallocate_without_cache(pending_sequence);
   state.has_pending_vmm_batch = false;
   budget = initial_budget;
   policy->schedule(state, budget, finished);
@@ -1910,7 +2238,7 @@ TEST(SchedulerPolicyTest, DefersWhileAsyncBlockReleaseIsPending) {
       .priority_strategy = "multi_slo_and_prio",
   };
   UnifiedPolicy policy(mode, options);
-  PendingReleaseBlockManagerPool block_manager_pool;
+  PendingReleaseKVCacheManager kv_cache_manager;
   auto profile_engine = std::make_unique<FakeEngine>(256, 128);
   ProfileManager::Options profile_options;
   profile_options.max_tokens_per_batch(16384).max_seqs_per_batch(16);
@@ -1937,7 +2265,7 @@ TEST(SchedulerPolicyTest, DefersWhileAsyncBlockReleaseIsPending) {
       .running_requests = running_requests,
       .running_sequences = running_sequences,
       .running_sequences_budgets = running_sequence_budgets,
-      .kv_cache_manager = &block_manager_pool,
+      .kv_cache_manager = &kv_cache_manager,
       .profile_manager = &profile_manager,
       .output_dispatcher = nullptr,
       .model_args = model_args,
@@ -1957,7 +2285,7 @@ TEST(SchedulerPolicyTest, DefersWhileAsyncBlockReleaseIsPending) {
 
   policy.schedule(state, budget, finished);
 
-  EXPECT_EQ(block_manager_pool.allocate_calls(), 1);
+  EXPECT_EQ(kv_cache_manager.allocate_calls(), 1);
   EXPECT_EQ(unified_queue.size(), 1u);
   EXPECT_TRUE(running_sequences.empty());
   EXPECT_TRUE(finished.empty());
@@ -1979,12 +2307,12 @@ TEST(SchedulerPolicyTest,
       .priority_strategy = "fcfs",
   };
   PrefillFirstPolicy policy(mode, options);
-  RestoreWaitingBlockManagerPool block_manager_pool;
-  BlockManagerPool::Options prefix_cache_options;
+  RestoreWaitingKVCacheManager kv_cache_manager;
+  KVCacheManager::Options prefix_cache_options;
   prefix_cache_options.num_blocks_ = 4;
   prefix_cache_options.block_size_ = 128;
   prefix_cache_options.max_seqs_per_batch_ = 16;
-  BlockManagerPool prefix_cache_pool(prefix_cache_options, /*dp_size=*/1);
+  KVCacheManager prefix_cache_pool(prefix_cache_options, /*dp_size=*/1);
 
   std::vector<std::shared_ptr<Request>> requests =
       generate_request({kPromptTokens},
@@ -2003,7 +2331,7 @@ TEST(SchedulerPolicyTest,
       cached_requests.front()->sequences().front().get();
   sequence->kv_state().set_kv_cache_tokens_num(kPromptTokens);
   for (int32_t token_id = 0; token_id <= kPromptTokens; ++token_id) {
-    sequence->append_token(token_id);
+    sequence->append_token(Token(token_id));
   }
   sequence->kv_state().set_kv_cache_tokens_num(0);
   ASSERT_TRUE(prefix_cache_pool.allocate(cached_sequence));
@@ -2034,7 +2362,7 @@ TEST(SchedulerPolicyTest,
       .running_requests = running_requests,
       .running_sequences = running_sequences,
       .running_sequences_budgets = running_sequence_budgets,
-      .kv_cache_manager = &block_manager_pool,
+      .kv_cache_manager = &kv_cache_manager,
       .profile_manager = nullptr,
       .output_dispatcher = nullptr,
       .model_args = model_args,
@@ -2054,15 +2382,15 @@ TEST(SchedulerPolicyTest,
 
   policy.schedule(state, budget, finished);
 
-  EXPECT_EQ(block_manager_pool.allocate_calls(), 0);
+  EXPECT_EQ(kv_cache_manager.allocate_calls(), 0);
   EXPECT_EQ(decode_restore_waiting.size(), 1u);
   EXPECT_TRUE(running_sequences.empty());
 
-  block_manager_pool.set_pending_async_release(false);
+  kv_cache_manager.set_pending_async_release(false);
   policy.schedule(state, budget, finished);
 
-  EXPECT_EQ(block_manager_pool.allocate_shared_calls(), 1);
-  EXPECT_EQ(block_manager_pool.allocate_calls(), 1);
+  EXPECT_EQ(kv_cache_manager.allocate_shared_calls(), 1);
+  EXPECT_EQ(kv_cache_manager.allocate_calls(), 1);
   EXPECT_TRUE(decode_restore_waiting.empty());
   ASSERT_EQ(running_sequences.size(), 1u);
   EXPECT_EQ(running_sequences.front(),
@@ -2073,9 +2401,107 @@ TEST(SchedulerPolicyTest,
   EXPECT_TRUE(finished.empty());
 }
 
+TEST(SchedulerPolicyTest,
+     DecodeRestoreUsesInstanceAlgorithmAndCacheCapability) {
+  struct TestCase {
+    const char* algorithm;
+    const char* global_algorithm;
+    int32_t num_speculative_tokens;
+    bool supports_host_restore;
+    bool expects_restore_wait;
+  };
+  const TestCase cases[] = {
+      {"MTP", "Eagle3", 2, true, true},
+      {"mTp", "DFlash", 2, true, true},
+      {"Eagle3", "MTP", 2, true, false},
+      {"Eagle3", "MTP", 0, true, true},
+      {"MTP", "MTP", 2, false, false},
+  };
+  for (const TestCase& test_case : cases) {
+    SCOPED_TRACE(test_case.algorithm);
+    SCOPED_TRACE(test_case.num_speculative_tokens);
+    SCOPED_TRACE(test_case.supports_host_restore);
+    ScopedConfigValue<std::string> global_algorithm(
+        SpeculativeConfig::get_instance().speculative_algorithm(),
+        test_case.global_algorithm);
+    ScopedConfigValue<double> global_host_blocks_factor(
+        KVCacheStoreConfig::get_instance().host_blocks_factor(),
+        test_case.supports_host_restore ? 0.0 : 2.0);
+    SchedulerOptions options = create_scheduler_options(
+        /*max_tokens_per_batch=*/64,
+        /*max_seqs_per_batch=*/4,
+        test_case.num_speculative_tokens,
+        /*max_tokens_per_chunk_for_prefill=*/64,
+        /*dp_size=*/1);
+    options.speculative_algorithm(test_case.algorithm)
+        .enable_disagg_pd(true)
+        .instance_role(InstanceRole::DECODE)
+        .enable_schedule_overlap(false)
+        .enable_prefix_cache(true);
+    TestUnifiedPolicy policy(create_batch_mode(options), options);
+    std::unique_ptr<KVCacheManager> kv_cache_manager;
+    if (test_case.supports_host_restore) {
+      kv_cache_manager = std::make_unique<DecodeVictimKVCacheManager>();
+    } else {
+      KVCacheManager::Options pool_options;
+      pool_options.num_blocks(32).block_size(4).enable_prefix_cache(true);
+      kv_cache_manager =
+          std::make_unique<KVCacheManager>(pool_options, /*dp_size=*/1);
+    }
+    auto requests = generate_request({4},
+                                     {16},
+                                     std::nullopt,
+                                     std::nullopt,
+                                     /*max_context_len=*/64);
+    const auto& request = requests.front();
+    Sequence* sequence = request->sequences().front().get();
+    sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+    sequence->append_token(Token(1));
+    DequeQueue prefill_queue;
+    DequeQueue chunk_queue;
+    DequeQueue decode_queue;
+    std::list<std::shared_ptr<Request>> unified_queue;
+    std::deque<DecodeRestoreEntry> decode_restore_waiting;
+    std::vector<std::shared_ptr<Request>> running_requests;
+    std::vector<Sequence*> running_sequences;
+    std::vector<size_t> running_sequence_budgets;
+    bool last_step_prefill = false;
+    ModelArgs model_args;
+    SchedulerState state{
+        .prefill_queue = prefill_queue,
+        .chunk_queue = chunk_queue,
+        .decode_queue = decode_queue,
+        .unified_queue = unified_queue,
+        .decode_restore_waiting = decode_restore_waiting,
+        .running_requests = running_requests,
+        .running_sequences = running_sequences,
+        .running_sequences_budgets = running_sequence_budgets,
+        .kv_cache_manager = kv_cache_manager.get(),
+        .profile_manager = nullptr,
+        .output_dispatcher = nullptr,
+        .model_args = model_args,
+        .last_step_prefill = last_step_prefill,
+        .options = options,
+        .min_speculative_tokens_required = 0,
+        .enable_prefix_cache = true,
+    };
+
+    policy.enqueue_decode_restore(request, state);
+
+    EXPECT_TRUE(request->preempted());
+    if (test_case.expects_restore_wait) {
+      ASSERT_EQ(decode_restore_waiting.size(), 1u);
+      EXPECT_EQ(decode_restore_waiting.front().request.get(), request.get());
+      EXPECT_TRUE(prefill_queue.empty());
+    } else {
+      EXPECT_TRUE(decode_restore_waiting.empty());
+      ASSERT_EQ(prefill_queue.size(), 1u);
+      EXPECT_EQ(prefill_queue.top().get(), request.get());
+    }
+  }
+}
+
 TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
-  ScopedConfigValue<double> host_blocks_factor(
-      KVCacheStoreConfig::get_instance().host_blocks_factor(), 2.0);
   SchedulerOptions options = create_scheduler_options(
       /*max_tokens_per_batch=*/16384,
       /*max_seqs_per_batch=*/16,
@@ -2091,7 +2517,7 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
       .priority_strategy = "fcfs",
   };
   PrefillFirstPolicy policy(mode, options);
-  DecodeVictimBlockManagerPool block_manager_pool;
+  DecodeVictimKVCacheManager kv_cache_manager;
 
   std::vector<std::shared_ptr<Request>> requests =
       generate_request({128, 128, 128},
@@ -2126,7 +2552,7 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
       .running_requests = running_requests,
       .running_sequences = running_sequences,
       .running_sequences_budgets = running_sequence_budgets,
-      .kv_cache_manager = &block_manager_pool,
+      .kv_cache_manager = &kv_cache_manager,
       .profile_manager = nullptr,
       .output_dispatcher = nullptr,
       .model_args = model_args,
@@ -2176,7 +2602,7 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
   EXPECT_EQ(decode_queue.back().get(), requests[1].get());
   EXPECT_EQ(pending_budget.num_preempted_requests, 0u);
 
-  block_manager_pool.complete_async_release();
+  kv_cache_manager.complete_async_release();
   ScheduleBudget released_budget{
       .remaining_token_budget = 16384,
       .remaining_seq_budget = 16,
@@ -2193,8 +2619,6 @@ TEST(SchedulerPolicyTest, PendingDecodeReleaseStopsFurtherPreemption) {
 }
 
 TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
-  ScopedConfigValue<double> host_blocks_factor(
-      KVCacheStoreConfig::get_instance().host_blocks_factor(), 2.0);
   SchedulerOptions options = create_scheduler_options(
       /*max_tokens_per_batch=*/16384,
       /*max_seqs_per_batch=*/16,
@@ -2210,7 +2634,7 @@ TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
       .priority_strategy = "fcfs",
   };
   PrefillFirstPolicy policy(mode, options);
-  RestorePriorityBlockManagerPool block_manager_pool;
+  RestorePriorityKVCacheManager kv_cache_manager;
 
   std::vector<std::shared_ptr<Request>> requests =
       generate_request({128, 128},
@@ -2225,7 +2649,7 @@ TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
     sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
     sequence->append_token(Token(1));
   }
-  block_manager_pool.set_sequences(blocked, victim);
+  kv_cache_manager.set_sequences(blocked, victim);
 
   DequeQueue prefill_queue;
   DequeQueue chunk_queue;
@@ -2248,7 +2672,7 @@ TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
       .running_requests = running_requests,
       .running_sequences = running_sequences,
       .running_sequences_budgets = running_sequence_budgets,
-      .kv_cache_manager = &block_manager_pool,
+      .kv_cache_manager = &kv_cache_manager,
       .profile_manager = nullptr,
       .output_dispatcher = nullptr,
       .model_args = model_args,
@@ -2274,7 +2698,7 @@ TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
   EXPECT_EQ(decode_queue.top().get(), requests[0].get());
   EXPECT_TRUE(running_sequences.empty());
 
-  block_manager_pool.complete_release();
+  kv_cache_manager.complete_release();
   ScheduleBudget released_budget{
       .remaining_token_budget = 16384,
       .remaining_seq_budget = 16,
@@ -2294,8 +2718,6 @@ TEST(SchedulerPolicyTest, RetriesBlockedDecodeBeforeRestoringVictim) {
 
 TEST(SchedulerPolicyTest,
      DecodeFirstRetriesBlockedDecodeBeforeRestoringVictim) {
-  ScopedConfigValue<double> host_blocks_factor(
-      KVCacheStoreConfig::get_instance().host_blocks_factor(), 2.0);
   SchedulerOptions options = create_scheduler_options(
       /*max_tokens_per_batch=*/16384,
       /*max_seqs_per_batch=*/16,
@@ -2311,7 +2733,7 @@ TEST(SchedulerPolicyTest,
       .priority_strategy = "fcfs",
   };
   DecodeFirstPolicy policy(mode, options);
-  RestorePriorityBlockManagerPool block_manager_pool;
+  RestorePriorityKVCacheManager kv_cache_manager;
 
   std::vector<std::shared_ptr<Request>> requests =
       generate_request({128, 128},
@@ -2326,7 +2748,7 @@ TEST(SchedulerPolicyTest,
     sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
     sequence->append_token(Token(1));
   }
-  block_manager_pool.set_sequences(blocked, victim);
+  kv_cache_manager.set_sequences(blocked, victim);
 
   DequeQueue prefill_queue;
   DequeQueue chunk_queue;
@@ -2349,7 +2771,7 @@ TEST(SchedulerPolicyTest,
       .running_requests = running_requests,
       .running_sequences = running_sequences,
       .running_sequences_budgets = running_sequence_budgets,
-      .kv_cache_manager = &block_manager_pool,
+      .kv_cache_manager = &kv_cache_manager,
       .profile_manager = nullptr,
       .output_dispatcher = nullptr,
       .model_args = model_args,
@@ -2375,7 +2797,7 @@ TEST(SchedulerPolicyTest,
   EXPECT_EQ(decode_queue.top().get(), requests[0].get());
   EXPECT_TRUE(running_sequences.empty());
 
-  block_manager_pool.complete_release();
+  kv_cache_manager.complete_release();
   ScheduleBudget released_budget{
       .remaining_token_budget = 16384,
       .remaining_seq_budget = 16,
@@ -2468,14 +2890,13 @@ TEST(SchedulerPolicyTest, NormalSchedule) {
   for (auto req : requests) {
     scheduler->add_request(req);
   }
-  auto total_blocks =
-      util::max(engine->block_manager_pool()->num_free_blocks());
+  auto total_blocks = util::max(engine->kv_cache_manager()->num_free_blocks());
   auto batch = scheduler->prepare_batch_test();
   EXPECT_TRUE(batch.size() == 1);
   EXPECT_TRUE(batch[0].size() == 3);
   auto seq_use_blocks =
       (100 / block_size + 1) + (200 / block_size + 1) + (300 / block_size + 1);
-  EXPECT_TRUE(util::max(engine->block_manager_pool()->num_free_blocks()) ==
+  EXPECT_TRUE(util::max(engine->kv_cache_manager()->num_free_blocks()) ==
               (total_blocks - seq_use_blocks));
   update_requests(requests);
 
@@ -2570,18 +2991,18 @@ TEST(SchedulerPolicyTest, PreemptSchedule) {
   EXPECT_TRUE(batch[0].size() == 2);
   update_requests(running_requests);
 
-  BlockManagerPool* block_manager_pool = engine->block_manager_pool();
+  KVCacheManager* kv_cache_manager = engine->kv_cache_manager();
   int free_blocks_before_preempt =
-      util::max(block_manager_pool->num_free_blocks());
+      util::max(kv_cache_manager->num_free_blocks());
   batch = scheduler->prepare_batch_test();
   EXPECT_TRUE(batch.size() == 1);
   EXPECT_TRUE(batch[0].size() == 1);
   int free_blocks_after_preempt =
-      util::max(block_manager_pool->num_free_blocks());
+      util::max(kv_cache_manager->num_free_blocks());
   EXPECT_TRUE(free_blocks_after_preempt > free_blocks_before_preempt);
   EXPECT_TRUE(scheduler->get_waiting_requests_num() == 1);
   // append a new block
-  block_manager_pool->allocate(batch[0][0]);
+  kv_cache_manager->allocate(batch[0][0]);
   // remove preempted request from running_requests
   running_requests.pop_back();
   update_requests(running_requests);
@@ -2811,7 +3232,7 @@ TEST(SchedulerPolicyTest, SharedArenaAdmissionReservesFullAndLinearResources) {
     SCOPED_TRACE(linear_slots);
     const uint32_t prompt_slots = 4 + linear_slots;
     const uint32_t num_slots = 2 * prompt_slots;
-    BlockManagerPool::Options pool_options;
+    KVCacheManager::Options pool_options;
     pool_options.num_blocks(num_slots)
         .block_size(2)
         .enable_prefix_cache(false)
@@ -2819,7 +3240,7 @@ TEST(SchedulerPolicyTest, SharedArenaAdmissionReservesFullAndLinearResources) {
         .linear_state_num_slots(num_slots)
         .enable_shared_kv_cache(true)
         .shared_linear_state_slots(linear_slots);
-    FakeEngine engine(std::make_unique<BlockManagerPool>(pool_options));
+    FakeEngine engine(std::make_unique<KVCacheManager>(pool_options));
     SchedulerOptions options = create_scheduler_options(4, 4, 0, 2, 1);
     options.enable_mix_batch(true);
     options.enable_chunked_prefill(true)
@@ -2836,9 +3257,8 @@ TEST(SchedulerPolicyTest, SharedArenaAdmissionReservesFullAndLinearResources) {
     ASSERT_EQ(batches.size(), 1u);
     EXPECT_EQ(batches.front().size(), 1u);
     EXPECT_EQ(scheduler.get_waiting_requests_num(), 1u);
-    EXPECT_EQ(engine.block_manager_pool()->admission_capacity(0),
-              num_slots - 1);
-    EXPECT_EQ(engine.block_manager_pool()->sequence_resource_units(8),
+    EXPECT_EQ(engine.kv_cache_manager()->admission_capacity(0), num_slots - 1);
+    EXPECT_EQ(engine.kv_cache_manager()->sequence_resource_units(8),
               prompt_slots);
   }
 }
@@ -2862,7 +3282,7 @@ TEST(SchedulerPolicyTest, SharedSlabPreservesByteUnitsAboveFourGiB) {
     ASSERT_EQ(layout.num_reserved_slabs(), 2u);
     spec.num_slabs = layout.num_reserved_slabs() + num_allocatable_slabs;
     ASSERT_LE(spec.num_slabs, layout.max_slab_count());
-    BlockManagerPool::Options options;
+    KVCacheManager::Options options;
     options.num_blocks(64)
         .block_size(2)
         .enable_prefix_cache(false)
@@ -2870,7 +3290,7 @@ TEST(SchedulerPolicyTest, SharedSlabPreservesByteUnitsAboveFourGiB) {
         .linear_state_num_slots(64)
         .enable_shared_kv_cache(true)
         .shared_layout(std::make_shared<const StaticKVLayout>(std::move(spec)));
-    BlockManagerPool pool(options);
+    KVCacheManager pool(options);
     // Only mappings are allocated; no multi-GiB backing tensor is needed.
     EXPECT_EQ(pool.sequence_resource_units(4), 4 * kGiB + kGiB / 2);
     EXPECT_EQ(pool.admission_capacity(0), num_allocatable_slabs * 2 * kGiB);
@@ -2895,8 +3315,8 @@ TEST(SchedulerPolicyTest, StaleCapacityReservesFullPromptBeforeFirstChunk) {
           .enable_schedule_overlap(false)
           .disable_log_stats(true);
       auto block_manager =
-          std::make_unique<StaleCapacityBlockManagerPool>(advisory_capacity);
-      StaleCapacityBlockManagerPool* pool = block_manager.get();
+          std::make_unique<StaleCapacityKVCacheManager>(advisory_capacity);
+      StaleCapacityKVCacheManager* pool = block_manager.get();
       FakeEngine engine(std::move(block_manager));
       TestableContinuousScheduler scheduler(&engine, options);
       const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
@@ -2944,9 +3364,9 @@ TEST(SchedulerPolicyTest, StaleCapacityDefersFailedFullPromptReservation) {
     options.enable_chunked_prefill(true)
         .enable_schedule_overlap(false)
         .disable_log_stats(true);
-    auto block_manager = std::make_unique<StaleCapacityBlockManagerPool>(
+    auto block_manager = std::make_unique<StaleCapacityKVCacheManager>(
         /*advisory_capacity=*/0);
-    StaleCapacityBlockManagerPool* pool = block_manager.get();
+    StaleCapacityKVCacheManager* pool = block_manager.get();
     FakeEngine engine(std::move(block_manager));
     TestableContinuousScheduler scheduler(&engine, options);
     const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
@@ -3028,9 +3448,9 @@ TEST(SchedulerPolicyTest, PersistentPrefillAllocationFailureUnblocksFollower) {
     options.enable_chunked_prefill(true)
         .enable_schedule_overlap(false)
         .disable_log_stats(true);
-    auto block_manager = std::make_unique<FailOnAllocationBlockManagerPool>(
+    auto block_manager = std::make_unique<FailOnAllocationKVCacheManager>(
         /*fail_on_attempt=*/0);
-    FailOnAllocationBlockManagerPool* pool = block_manager.get();
+    FailOnAllocationKVCacheManager* pool = block_manager.get();
     FakeEngine engine(std::move(block_manager));
     TestableContinuousScheduler scheduler(&engine, options);
     const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
@@ -3091,9 +3511,9 @@ TEST(SchedulerPolicyTest, SuccessfulPrefillResetsAllocationFailureWindow) {
     options.enable_chunked_prefill(true)
         .enable_schedule_overlap(false)
         .disable_log_stats(true);
-    auto block_manager = std::make_unique<FailOnAllocationBlockManagerPool>(
+    auto block_manager = std::make_unique<FailOnAllocationKVCacheManager>(
         /*fail_on_attempt=*/0);
-    FailOnAllocationBlockManagerPool* pool = block_manager.get();
+    FailOnAllocationKVCacheManager* pool = block_manager.get();
     FakeEngine engine(std::move(block_manager));
     TestableContinuousScheduler scheduler(&engine, options);
     const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
@@ -3153,9 +3573,9 @@ TEST(SchedulerPolicyTest, TransientDecodeAllocationFailurePreservesRequest) {
     options.enable_chunked_prefill(true)
         .enable_schedule_overlap(false)
         .disable_log_stats(true);
-    auto block_manager = std::make_unique<FailOnAllocationBlockManagerPool>(
+    auto block_manager = std::make_unique<FailOnAllocationKVCacheManager>(
         /*fail_on_attempt=*/0);
-    FailOnAllocationBlockManagerPool* pool = block_manager.get();
+    FailOnAllocationKVCacheManager* pool = block_manager.get();
     FakeEngine engine(std::move(block_manager));
     TestableContinuousScheduler scheduler(&engine, options);
     const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
@@ -3229,9 +3649,9 @@ TEST(SchedulerPolicyTest, DecodeAllocationFailureDefersNewPrefill) {
   options.enable_chunked_prefill(true)
       .enable_schedule_overlap(false)
       .disable_log_stats(true);
-  auto block_manager = std::make_unique<FailOnAllocationBlockManagerPool>(
+  auto block_manager = std::make_unique<FailOnAllocationKVCacheManager>(
       /*fail_on_attempt=*/0);
-  FailOnAllocationBlockManagerPool* pool = block_manager.get();
+  FailOnAllocationKVCacheManager* pool = block_manager.get();
   FakeEngine engine(std::move(block_manager));
   TestableContinuousScheduler scheduler(&engine, options);
   const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
@@ -3307,9 +3727,9 @@ TEST(SchedulerPolicyTest, ChunkAllocationFailureDefersOtherPrefillQueue) {
     options.enable_chunked_prefill(true)
         .enable_schedule_overlap(false)
         .disable_log_stats(true);
-    auto block_manager = std::make_unique<FailOnAllocationBlockManagerPool>(
+    auto block_manager = std::make_unique<FailOnAllocationKVCacheManager>(
         /*fail_on_attempt=*/0);
-    FailOnAllocationBlockManagerPool* pool = block_manager.get();
+    FailOnAllocationKVCacheManager* pool = block_manager.get();
     FakeEngine engine(std::move(block_manager));
     TestableContinuousScheduler scheduler(&engine, options);
     const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
@@ -3395,7 +3815,7 @@ TEST(SchedulerPolicyTest, StaticCapacityRejectsDecodeBeyondArena) {
         .enable_schedule_overlap(false)
         .disable_log_stats(true);
     FakeEngine engine(/*num_blocks=*/3, /*block_size=*/4);
-    BlockManagerPool* pool = engine.block_manager_pool();
+    KVCacheManager* pool = engine.kv_cache_manager();
     TestableContinuousScheduler scheduler(&engine, options);
     const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
     auto request =
@@ -3444,7 +3864,7 @@ TEST(SchedulerPolicyTest, IdleChunkContinuationExceedsUtilizationThreshold) {
         .enable_schedule_overlap(false)
         .disable_log_stats(true);
     FakeEngine engine(/*num_blocks=*/8, /*block_size=*/4);
-    BlockManagerPool* pool = engine.block_manager_pool();
+    KVCacheManager* pool = engine.kv_cache_manager();
     TestableContinuousScheduler scheduler(&engine, options);
     const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
     auto request =
@@ -3503,9 +3923,9 @@ TEST(SchedulerPolicyTest, StaticCapacityRejectsPromptWithoutReservation) {
     options.enable_chunked_prefill(true)
         .enable_schedule_overlap(false)
         .disable_log_stats(true);
-    auto block_manager = std::make_unique<StaleCapacityBlockManagerPool>(
+    auto block_manager = std::make_unique<StaleCapacityKVCacheManager>(
         /*advisory_capacity=*/0);
-    StaleCapacityBlockManagerPool* pool = block_manager.get();
+    StaleCapacityKVCacheManager* pool = block_manager.get();
     FakeEngine engine(std::move(block_manager));
     TestableContinuousScheduler scheduler(&engine, options);
     const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
@@ -3550,9 +3970,9 @@ TEST(SchedulerPolicyTest, StaticCapacityRejectsBestOfWithoutReservation) {
     options.enable_chunked_prefill(true)
         .enable_schedule_overlap(false)
         .disable_log_stats(true);
-    auto block_manager = std::make_unique<StaleCapacityBlockManagerPool>(
+    auto block_manager = std::make_unique<StaleCapacityKVCacheManager>(
         /*advisory_capacity=*/0);
-    StaleCapacityBlockManagerPool* pool = block_manager.get();
+    StaleCapacityKVCacheManager* pool = block_manager.get();
     FakeEngine engine(std::move(block_manager));
     TestableContinuousScheduler scheduler(&engine, options);
     const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
@@ -3602,9 +4022,9 @@ TEST(SchedulerPolicyTest, StaticCapacityRejectsPromptWithActiveRequest) {
     options.enable_chunked_prefill(true)
         .enable_schedule_overlap(false)
         .disable_log_stats(true);
-    auto block_manager = std::make_unique<StaleCapacityBlockManagerPool>(
+    auto block_manager = std::make_unique<StaleCapacityKVCacheManager>(
         /*advisory_capacity=*/0);
-    StaleCapacityBlockManagerPool* pool = block_manager.get();
+    StaleCapacityKVCacheManager* pool = block_manager.get();
     FakeEngine engine(std::move(block_manager));
     TestableContinuousScheduler scheduler(&engine, options);
     auto requests = generate_request({4, 40},
@@ -3663,8 +4083,8 @@ TEST(SchedulerPolicyTest, BestOfAllocationFailureKeepsSuccessfulSequence) {
       .enable_schedule_overlap(false)
       .disable_log_stats(true);
   auto block_manager =
-      std::make_unique<FailOnAllocationBlockManagerPool>(/*fail_on_attempt=*/2);
-  FailOnAllocationBlockManagerPool* pool = block_manager.get();
+      std::make_unique<FailOnAllocationKVCacheManager>(/*fail_on_attempt=*/2);
+  FailOnAllocationKVCacheManager* pool = block_manager.get();
   FakeEngine engine(std::move(block_manager));
   TestableContinuousScheduler scheduler(&engine, options);
   const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
@@ -3725,8 +4145,8 @@ TEST(SchedulerPolicyTest, BestOfAllocationFailurePreservesExistingChunk) {
       .enable_schedule_overlap(false)
       .disable_log_stats(true);
   auto block_manager =
-      std::make_unique<FailOnAllocationBlockManagerPool>(/*fail_on_attempt=*/2);
-  FailOnAllocationBlockManagerPool* pool = block_manager.get();
+      std::make_unique<FailOnAllocationKVCacheManager>(/*fail_on_attempt=*/2);
+  FailOnAllocationKVCacheManager* pool = block_manager.get();
   FakeEngine engine(std::move(block_manager));
   TestableContinuousScheduler scheduler(&engine, options);
   const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
@@ -3738,7 +4158,7 @@ TEST(SchedulerPolicyTest, BestOfAllocationFailurePreservesExistingChunk) {
   auto request = std::make_shared<Request>(
       "best-of-existing", "best-of-existing", "", std::move(request_state), "");
   Sequence* first = request->sequences().front().get();
-  ASSERT_TRUE(pool->BlockManagerPool::allocate(first, /*num_tokens=*/4));
+  ASSERT_TRUE(pool->KVCacheManager::allocate(first, /*num_tokens=*/4));
   first->kv_state().set_kv_cache_tokens_num(4);
   const int64_t first_block_id =
       first->kv_state().blocks(BlockType::KV).front().id();
@@ -3779,16 +4199,16 @@ TEST(SchedulerPolicyTest, BestOfPartialAdmissionReleasesPrefixUsage) {
   options.enable_chunked_prefill(true)
       .enable_schedule_overlap(false)
       .disable_log_stats(true);
-  auto block_manager = std::make_unique<FailOnAllocationBlockManagerPool>(
+  auto block_manager = std::make_unique<FailOnAllocationKVCacheManager>(
       /*fail_on_attempt=*/2, /*enable_prefix_cache=*/true);
-  FailOnAllocationBlockManagerPool* pool = block_manager.get();
+  FailOnAllocationKVCacheManager* pool = block_manager.get();
   FakeEngine engine(std::move(block_manager));
 
   auto cached_request =
       generate_request({4}, {1}, std::nullopt, std::nullopt, 64)[0];
   Sequence* cached_sequence = cached_request->sequences().front().get();
-  ASSERT_TRUE(pool->BlockManagerPool::allocate(cached_sequence,
-                                               /*num_tokens=*/4));
+  ASSERT_TRUE(pool->KVCacheManager::allocate(cached_sequence,
+                                             /*num_tokens=*/4));
   cached_sequence->kv_state().set_kv_cache_tokens_num(4);
   pool->publish_prefix(cached_sequence);
   pool->deallocate(cached_request.get());
@@ -3880,7 +4300,7 @@ TEST(SchedulerPolicyTest,
                         /*enable_prefix_cache=*/false,
                         /*dp_size=*/1,
                         enable_linear_attention);
-      BlockManagerPool* pool = engine.block_manager_pool();
+      KVCacheManager* pool = engine.kv_cache_manager();
       const std::vector<size_t> initial_free_blocks = pool->num_free_blocks();
       std::vector<std::shared_ptr<Request>> requests = generate_request(
           {7, 7},
@@ -3893,11 +4313,13 @@ TEST(SchedulerPolicyTest,
       const std::shared_ptr<Request>& live = requests[1];
       for (const std::shared_ptr<Request>& request : requests) {
         Sequence* sequence = request->sequences().front().get();
-        ASSERT_TRUE(pool->try_allocate(sequence));
+        ASSERT_TRUE(pool->allocate(sequence));
+        sequence->kv_state().set_kv_cache_tokens_num(sequence->num_tokens());
         sequence->append_token(Token(1));
         ASSERT_FALSE(sequence->is_prefill_stage());
         ASSERT_GT(sequence->kv_state().num_blocks(BlockType::KV), 0u);
-        ASSERT_EQ(sequence->has_linear_state_slot(), enable_linear_attention);
+        ASSERT_EQ(sequence->get_linear_state_slot_id() >= 0,
+                  enable_linear_attention);
         ASSERT_FALSE(request->finished());
       }
       Sequence* cancelled_sequence = cancelled->sequences().front().get();
@@ -3977,11 +4399,10 @@ TEST(SchedulerPolicyTest,
       EXPECT_EQ(cancelled_sequence->kv_state().num_blocks(BlockType::KV), 0u);
       EXPECT_EQ(cancelled_sequence->kv_state().num_blocks(BlockType::LINEAR),
                 0u);
-      EXPECT_FALSE(cancelled_sequence->has_linear_state_slot());
       EXPECT_EQ(pool->num_free_blocks().front(),
                 allocated_free_blocks.front() + cancelled_kv_blocks);
       EXPECT_GT(live_sequence->kv_state().num_blocks(BlockType::KV), 0u);
-      EXPECT_EQ(live_sequence->has_linear_state_slot(),
+      EXPECT_EQ(live_sequence->get_linear_state_slot_id() >= 0,
                 enable_linear_attention);
 
       pool->deallocate(live.get());
@@ -4003,12 +4424,12 @@ TEST(SchedulerPolicyTest, FcfsDecodeHandoffAndTerminalCleanup) {
       .priority_strategy = "fcfs",
   };
   DecodeFirstPolicy policy(mode, options);
-  BlockManagerPool::Options pool_options;
+  KVCacheManager::Options pool_options;
   pool_options.num_blocks_ = 64;
   pool_options.block_size_ = 128;
   pool_options.max_seqs_per_batch_ = 1;
   pool_options.enable_prefix_cache_ = true;
-  BlockManagerPool block_manager_pool(pool_options, /*dp_size=*/1);
+  KVCacheManager kv_cache_manager(pool_options, /*dp_size=*/1);
 
   std::vector<std::shared_ptr<Request>> requests =
       generate_request({128, 128},
@@ -4043,7 +4464,7 @@ TEST(SchedulerPolicyTest, FcfsDecodeHandoffAndTerminalCleanup) {
       .running_requests = running_requests,
       .running_sequences = running_sequences,
       .running_sequences_budgets = running_sequence_budgets,
-      .kv_cache_manager = &block_manager_pool,
+      .kv_cache_manager = &kv_cache_manager,
       .profile_manager = nullptr,
       .output_dispatcher = nullptr,
       .model_args = model_args,

@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 
 #include "core/common/macros.h"
+#include "core/framework/config/cache_dit_config.h"
 #include "core/framework/config/option_category.h"
 
 namespace xllm {
@@ -42,19 +43,15 @@ class DiTConfig final {
     static const OptionCategory kOptionCategory = {
         "DiT MODEL OPTIONS",
         {"max_requests_per_batch",
-         "dit_cache_policy",
-         "dit_cache_warmup_steps",
-         "dit_cache_n_derivatives",
-         "dit_cache_skip_interval_steps",
-         "dit_cache_residual_diff_threshold",
-         "dit_cache_start_steps",
-         "dit_cache_end_steps",
-         "dit_cache_start_blocks",
-         "dit_cache_end_blocks",
+         "enable_cache_dit",
+         "cache_dit_config",
          "dit_sp_communication_overlap",
          "dit_debug_print",
          "dit_laser_attention_enabled",
          "dit_h3_task_type",
+         "dit_minimax_h3_video_vae_fp16",
+         "dit_minimax_h3_rainfusion_enabled",
+         "dit_minimax_h3_vae_decoder_partition",
          "dit_generation_image_area_max",
          "dit_vae_image_size",
          "dit_enable_vae_tiling",
@@ -70,23 +67,9 @@ class DiTConfig final {
 
   PROPERTY(int32_t, max_requests_per_batch) = 1;
 
-  PROPERTY(std::string, dit_cache_policy) = "TaylorSeer";
-
-  PROPERTY(int64_t, dit_cache_warmup_steps) = 0;
-
-  PROPERTY(int64_t, dit_cache_n_derivatives) = 3;
-
-  PROPERTY(int64_t, dit_cache_skip_interval_steps) = 3;
-
-  PROPERTY(double, dit_cache_residual_diff_threshold) = 0.09;
-
-  PROPERTY(int64_t, dit_cache_start_steps) = 5;
-
-  PROPERTY(int64_t, dit_cache_end_steps) = 5;
-
-  PROPERTY(int64_t, dit_cache_start_blocks) = 5;
-
-  PROPERTY(int64_t, dit_cache_end_blocks) = 5;
+  PROPERTY(bool, enable_cache_dit) = false;
+  PROPERTY(std::string, cache_dit_config);
+  PROPERTY(CacheDiTConfig, cache_dit_params);
 
   PROPERTY(bool, dit_sp_communication_overlap) = true;
 
@@ -95,6 +78,10 @@ class DiTConfig final {
   PROPERTY(bool, dit_laser_attention_enabled) = false;
 
   PROPERTY(std::string, dit_h3_task_type) = "fl2va";
+
+  PROPERTY(bool, dit_minimax_h3_rainfusion_enabled) = false;
+
+  PROPERTY(bool, dit_minimax_h3_vae_decoder_partition) = false;
 
   PROPERTY(int64_t, dit_generation_image_area_max) = 0;
 
@@ -115,6 +102,8 @@ class DiTConfig final {
   PROPERTY(int64_t, dit_sparse_attention_mask_refresh_steps) = 1;
 
   PROPERTY(int32_t, max_sequence_length) = 0;
+
+  PROPERTY(bool, dit_minimax_h3_video_vae_fp16) = false;
 };
 
 }  // namespace xllm

@@ -20,7 +20,6 @@ limitations under the License.
 #include <cmath>
 #include <cstdlib>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,7 +30,7 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/layers/cuda/attention.h"
 #include "core/layers/cuda/flashinfer_workspace.h"
 #include "core/platform/device.h"
@@ -101,7 +100,6 @@ class CudaGraphExecutorTestEnvironment : public ::testing::Environment {
     // Keep the test minimal and deterministic.
     KVCacheConfig::get_instance().block_size(1);
     SchedulerConfig::get_instance().max_tokens_per_batch(128);
-    ExecutionConfig::get_instance().enable_graph_mode_decode_no_padding(true);
 
     // Seed all RNGs once per test environment.
     torch::manual_seed(0);
@@ -178,13 +176,13 @@ class FakeAttnCausalLM final : public CausalLM {
         head_dim,
         scale,
         /*num_kv_heads=*/args_.n_kv_heads().value_or(n_heads),
-        /*sliding_window=*/-1);
+        /*sliding_window=*/0);
   }
 
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& params) override {
+                      const ModelParams& params) override {
     (void)positions;
     CHECK(!kv_caches.empty());
 
@@ -195,6 +193,9 @@ class FakeAttnCausalLM final : public CausalLM {
     } else {
       attn_meta =
           layer::AttentionMetadataBuilder::build(params, /*enable_mla=*/false);
+    }
+    if (attn_meta.enable_cuda_graph) {
+      ++graph_forward_count_;
     }
     CHECK(attn_meta.plan_info) << "attn_meta.plan_info must be set";
     attn_meta.plan_info->layer_id = 0;
@@ -214,6 +215,8 @@ class FakeAttnCausalLM final : public CausalLM {
     return ModelOutput(out);
   }
 
+  int64_t graph_forward_count() const { return graph_forward_count_; }
+
   const torch::TensorOptions& options() const override { return options_; }
 
   torch::Tensor logits(const torch::Tensor& hidden_states,
@@ -232,6 +235,7 @@ class FakeAttnCausalLM final : public CausalLM {
   void update_expert_weight(int32_t) override {}
 
  private:
+  int64_t graph_forward_count_ = 0;
   ModelArgs args_;
   torch::Device device_;
   torch::TensorOptions options_;
@@ -242,8 +246,9 @@ class FakeAttnCausalLM final : public CausalLM {
   std::unique_ptr<layer::AttentionImpl> attn_;
 };
 
-ModelParamsView MakeDecodeParams(const torch::Device& device) {
-  ModelParamsView p = ModelInputSnapshot(LlmModelParams()).view();
+ModelParams MakeDecodeParams(const torch::Device& device) {
+  ModelParams p_owner;
+  ModelParams& p = p_owner;
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = 1;
   p.meta.kv_max_seq_len = 4;
@@ -265,14 +270,15 @@ ModelParamsView MakeDecodeParams(const torch::Device& device) {
   p.attention.device.paged_kv_indices = torch::tensor({0, 1, 2, 3}, iopt);
   p.attention.device.paged_kv_last_page_len = torch::tensor({1}, iopt);
 
-  return p;
+  return p.clone();
 }
 
-ModelParamsView MakeBatchDecodeParams(const torch::Device& device,
-                                      int32_t num_sequences) {
+ModelParams MakeBatchDecodeParams(const torch::Device& device,
+                                  int32_t num_sequences) {
   CHECK_GT(num_sequences, 0);
 
-  ModelParamsView p = ModelInputSnapshot(LlmModelParams()).view();
+  ModelParams p_owner;
+  ModelParams& p = p_owner;
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = num_sequences;
   p.meta.kv_max_seq_len = 1;
@@ -294,14 +300,14 @@ ModelParamsView MakeBatchDecodeParams(const torch::Device& device,
   p.attention.device.paged_kv_indices = torch::arange(0, num_sequences, iopt);
   p.attention.device.paged_kv_last_page_len =
       torch::ones({num_sequences}, iopt);
-  return p;
+  return p.clone();
 }
 
-ModelParamsView MakePrefillParams(const torch::Device& device,
-                                  int32_t num_tokens) {
+ModelParams MakePrefillParams(const torch::Device& device, int32_t num_tokens) {
   CHECK_GT(num_tokens, 0);
 
-  ModelParamsView p = ModelInputSnapshot(LlmModelParams()).view();
+  ModelParams p_owner;
+  ModelParams& p = p_owner;
   p.meta.batch_forward_type = BatchForwardType::PREFILL;
   p.meta.num_sequences = 1;
   p.meta.kv_max_seq_len = num_tokens;
@@ -323,7 +329,7 @@ ModelParamsView MakePrefillParams(const torch::Device& device,
   p.attention.device.paged_kv_indices = torch::arange(0, num_tokens, iopt);
   p.attention.device.paged_kv_last_page_len = torch::tensor({1}, iopt);
 
-  return p;
+  return p.clone();
 }
 
 std::vector<KVCache> MakeKvCaches(const torch::Device& device,
@@ -377,12 +383,14 @@ ModelArgs make_test_model_args() {
 runtime::Options make_test_runtime_options(int64_t max_seqs_per_batch) {
   runtime::Options options;
   options.block_size(1);
+  options.enable_graph_mode_decode_no_padding(true);
   options.max_seqs_per_batch(max_seqs_per_batch);
   return options;
 }
 
-ModelParamsView make_multi_sequence_decode_params(const torch::Device& device) {
-  ModelParamsView p = ModelInputSnapshot(LlmModelParams()).view();
+ModelParams make_multi_sequence_decode_params(const torch::Device& device) {
+  ModelParams p_owner;
+  ModelParams& p = p_owner;
   p.meta.batch_forward_type = BatchForwardType::DECODE;
   p.meta.num_sequences = 2;
   p.meta.kv_max_seq_len = 9;
@@ -400,7 +408,7 @@ ModelParamsView make_multi_sequence_decode_params(const torch::Device& device) {
   p.attention.device.paged_kv_indptr = torch::tensor({0, 1, 3}, iopt);
   p.attention.device.paged_kv_indices = torch::tensor({2, 4, 6}, iopt);
   p.attention.device.paged_kv_last_page_len = torch::tensor({1, 2}, iopt);
-  return p;
+  return p.clone();
 }
 
 TEST(CudaGraphExecutorTest, DecodeMetadataFastPathUpdatesPersistentBuffers) {
@@ -420,24 +428,9 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathUpdatesPersistentBuffers) {
       torch::TensorOptions().dtype(torch::kInt32).device(device);
   torch::Tensor tokens = torch::tensor({10, 11}, iopt);
   torch::Tensor positions = torch::tensor({20, 21}, iopt);
-  ModelParamsView params = make_multi_sequence_decode_params(device);
-  std::vector<KVCache> kv = MakeKvCaches(device,
-                                         /*num_pages=*/16,
-                                         /*page_size=*/1,
-                                         /*num_kv_heads=*/1,
-                                         /*head_dim=*/128);
-
-  std::optional<ModelParamsView> updated =
-      persistent.update(tokens,
-                        kv[0].get_k_cache(),
-                        kv[0].get_v_cache(),
-                        positions,
-                        params,
-                        /*padded_num_tokens=*/4,
-                        /*return_capture_params=*/true);
-
-  ASSERT_TRUE(updated.has_value());
-  ASSERT_TRUE(updated->attn_metadata);
+  ModelParams params = make_multi_sequence_decode_params(device);
+  const auto metadata =
+      persistent.update(tokens, positions, params, /*padded_num_tokens=*/4);
 
   EXPECT_TRUE(
       torch::equal(persistent.persistent_tokens(/*actual_tokens=*/4).cpu(),
@@ -453,35 +446,35 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathUpdatesPersistentBuffers) {
       torch::tensor({4, 5, 0, 0}, torch::dtype(torch::kInt32))));
 
   EXPECT_TRUE(torch::equal(
-      updated->attn_metadata->q_cu_seq_lens.cpu(),
+      metadata->q_cu_seq_lens.cpu(),
       torch::tensor({0, 1, 2, 3, 4}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(torch::equal(
-      updated->attn_metadata->kv_cu_seq_lens.cpu(),
+      metadata->kv_cu_seq_lens.cpu(),
       torch::tensor({0, 4, 9, 9, 9}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(
-      torch::equal(updated->attn_metadata->kv_seq_lens.cpu(),
+      torch::equal(metadata->kv_seq_lens.cpu(),
                    torch::tensor({4, 5, 0, 0}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(
-      torch::equal(updated->attn_metadata->slot_mapping.cpu(),
+      torch::equal(metadata->slot_mapping.cpu(),
                    torch::tensor({5, 7, -1, -1}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(torch::equal(
-      updated->attn_metadata->paged_kv_indptr.cpu(),
+      metadata->paged_kv_indptr.cpu(),
       torch::tensor({0, 1, 3, 3, 3}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(
-      torch::equal(updated->attn_metadata->paged_kv_indices
+      torch::equal(metadata->paged_kv_indices
                        .slice(/*dim=*/0,
                               /*start=*/0,
                               /*end=*/3)
                        .cpu(),
                    torch::tensor({2, 4, 6}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(
-      torch::equal(updated->attn_metadata->paged_kv_last_page_len.cpu(),
+      torch::equal(metadata->paged_kv_last_page_len.cpu(),
                    torch::tensor({1, 2, 1, 1}, torch::dtype(torch::kInt32))));
-  ASSERT_TRUE(updated->attn_metadata->qo_indptr.has_value());
+  ASSERT_TRUE(metadata->qo_indptr.has_value());
   EXPECT_TRUE(torch::equal(
-      updated->attn_metadata->qo_indptr.value().cpu(),
+      metadata->qo_indptr.value().cpu(),
       torch::tensor({0, 1, 2, 3, 4}, torch::dtype(torch::kInt32))));
-  EXPECT_TRUE(torch::equal(updated->attn_metadata->block_table.cpu(),
+  EXPECT_TRUE(torch::equal(metadata->block_table.cpu(),
                            params.attention.device.block_tables.cpu()));
 }
 
@@ -502,29 +495,16 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathUpdatesLinearStateIndices) {
       torch::TensorOptions().dtype(torch::kInt32).device(device);
   torch::Tensor tokens = torch::tensor({10, 11}, iopt);
   torch::Tensor positions = torch::tensor({20, 21}, iopt);
-  ModelParamsView params = make_multi_sequence_decode_params(device);
+  ModelParams params = make_multi_sequence_decode_params(device);
   params.embedding.linear_state_ids = {8, 6};
   params.embedding.linear_state_indices = torch::tensor({8, 6}, iopt);
-  std::vector<KVCache> kv = MakeKvCaches(device,
-                                         /*num_pages=*/16,
-                                         /*page_size=*/1,
-                                         /*num_kv_heads=*/1,
-                                         /*head_dim=*/128);
-
-  std::optional<ModelParamsView> updated =
-      persistent.update(tokens,
-                        kv[0].get_k_cache(),
-                        kv[0].get_v_cache(),
-                        positions,
-                        params,
-                        /*padded_num_tokens=*/4,
-                        /*return_capture_params=*/true);
-
-  ASSERT_TRUE(updated.has_value());
+  auto capture_params = params.clone();
+  persistent.update(
+      tokens, positions, params, /*padded_num_tokens=*/4, &capture_params);
   EXPECT_TRUE(torch::equal(
       persistent.persistent_linear_state_indices(/*actual_batch_size=*/2).cpu(),
       torch::tensor({8, 6}, torch::dtype(torch::kInt32))));
-  EXPECT_TRUE(torch::equal(updated->embedding.linear_state_indices.cpu(),
+  EXPECT_TRUE(torch::equal(capture_params.embedding.linear_state_indices.cpu(),
                            torch::tensor({8, 6}, torch::dtype(torch::kInt32))));
 }
 
@@ -548,8 +528,8 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathFallbackMatchesLegacyPath) {
       torch::TensorOptions().dtype(torch::kInt32).device(device);
   torch::Tensor tokens = torch::tensor({10, 11, 12}, iopt);
   torch::Tensor positions = torch::tensor({20, 21, 22}, iopt);
-  ModelParamsView fast_params = MakeBatchDecodeParams(device, 3);
-  ModelParamsView fallback_params = MakeBatchDecodeParams(device, 3);
+  ModelParams fast_params = MakeBatchDecodeParams(device, 3);
+  ModelParams fallback_params = MakeBatchDecodeParams(device, 3);
   torch::Tensor new_cache_slots_base =
       torch::tensor({0, 99, 1, 88, 2, 77}, iopt).view({3, 2});
   fallback_params.attention.device.new_cache_slots =
@@ -557,33 +537,10 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathFallbackMatchesLegacyPath) {
   ASSERT_FALSE(
       fallback_params.attention.device.new_cache_slots.is_contiguous());
 
-  std::vector<KVCache> kv = MakeKvCaches(device,
-                                         /*num_pages=*/16,
-                                         /*page_size=*/1,
-                                         /*num_kv_heads=*/1,
-                                         /*head_dim=*/128);
-
-  std::optional<ModelParamsView> fast_updated =
-      fast_path_persistent.update(tokens,
-                                  kv[0].get_k_cache(),
-                                  kv[0].get_v_cache(),
-                                  positions,
-                                  fast_params,
-                                  /*padded_num_tokens=*/4,
-                                  /*return_capture_params=*/true);
-  std::optional<ModelParamsView> fallback_updated =
-      fallback_persistent.update(tokens,
-                                 kv[0].get_k_cache(),
-                                 kv[0].get_v_cache(),
-                                 positions,
-                                 fallback_params,
-                                 /*padded_num_tokens=*/4,
-                                 /*return_capture_params=*/true);
-
-  ASSERT_TRUE(fast_updated.has_value());
-  ASSERT_TRUE(fallback_updated.has_value());
-  ASSERT_TRUE(fast_updated->attn_metadata);
-  ASSERT_TRUE(fallback_updated->attn_metadata);
+  const auto fast_metadata = fast_path_persistent.update(
+      tokens, positions, fast_params, /*padded_num_tokens=*/4);
+  const auto fallback_metadata = fallback_persistent.update(
+      tokens, positions, fallback_params, /*padded_num_tokens=*/4);
 
   EXPECT_TRUE(torch::equal(
       fast_path_persistent.persistent_tokens(/*actual_tokens=*/4).cpu(),
@@ -601,31 +558,24 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathFallbackMatchesLegacyPath) {
           .cpu(),
       fallback_persistent.persistent_kv_seq_lens_delta(/*actual_batch_size=*/4)
           .cpu()));
-  EXPECT_TRUE(torch::equal(fast_updated->attn_metadata->kv_seq_lens.cpu(),
-                           fallback_updated->attn_metadata->kv_seq_lens.cpu()));
-  EXPECT_TRUE(
-      torch::equal(fast_updated->attn_metadata->q_cu_seq_lens.cpu(),
-                   fallback_updated->attn_metadata->q_cu_seq_lens.cpu()));
-  EXPECT_TRUE(
-      torch::equal(fast_updated->attn_metadata->kv_cu_seq_lens.cpu(),
-                   fallback_updated->attn_metadata->kv_cu_seq_lens.cpu()));
-  EXPECT_TRUE(
-      torch::equal(fast_updated->attn_metadata->slot_mapping.cpu(),
-                   fallback_updated->attn_metadata->slot_mapping.cpu()));
-  EXPECT_TRUE(
-      torch::equal(fast_updated->attn_metadata->paged_kv_indptr.cpu(),
-                   fallback_updated->attn_metadata->paged_kv_indptr.cpu()));
-  EXPECT_TRUE(
-      torch::equal(fast_updated->attn_metadata->paged_kv_indices.cpu(),
-                   fallback_updated->attn_metadata->paged_kv_indices.cpu()));
-  EXPECT_TRUE(torch::equal(
-      fast_updated->attn_metadata->paged_kv_last_page_len.cpu(),
-      fallback_updated->attn_metadata->paged_kv_last_page_len.cpu()));
-  ASSERT_TRUE(fast_updated->attn_metadata->qo_indptr.has_value());
-  ASSERT_TRUE(fallback_updated->attn_metadata->qo_indptr.has_value());
-  EXPECT_TRUE(
-      torch::equal(fast_updated->attn_metadata->qo_indptr.value().cpu(),
-                   fallback_updated->attn_metadata->qo_indptr.value().cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->kv_seq_lens.cpu(),
+                           fallback_metadata->kv_seq_lens.cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->q_cu_seq_lens.cpu(),
+                           fallback_metadata->q_cu_seq_lens.cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->kv_cu_seq_lens.cpu(),
+                           fallback_metadata->kv_cu_seq_lens.cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->slot_mapping.cpu(),
+                           fallback_metadata->slot_mapping.cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->paged_kv_indptr.cpu(),
+                           fallback_metadata->paged_kv_indptr.cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->paged_kv_indices.cpu(),
+                           fallback_metadata->paged_kv_indices.cpu()));
+  EXPECT_TRUE(torch::equal(fast_metadata->paged_kv_last_page_len.cpu(),
+                           fallback_metadata->paged_kv_last_page_len.cpu()));
+  ASSERT_TRUE(fast_metadata->qo_indptr.has_value());
+  ASSERT_TRUE(fallback_metadata->qo_indptr.has_value());
+  EXPECT_TRUE(torch::equal(fast_metadata->qo_indptr.value().cpu(),
+                           fallback_metadata->qo_indptr.value().cpu()));
 }
 
 TEST(CudaGraphExecutorTest, BatchDecodeCaptureAndReplay) {
@@ -652,7 +602,9 @@ TEST(CudaGraphExecutorTest, BatchDecodeCaptureAndReplay) {
   args.n_kv_heads(1);
 
   runtime::Options options;
+  options.enable_graph_vmm_pool(false);
   options.block_size(1);
+  options.enable_graph_mode_decode_no_padding(true);
   options.max_seqs_per_batch(1);
 
   auto model = std::make_unique<FakeAttnCausalLM>(args, device);
@@ -697,7 +649,7 @@ TEST(CudaGraphExecutorTest, BatchDecodePaddedBucket100CaptureAndReplay) {
   ExecutionConfig::get_instance()
       .enable_graph(true)
       .enable_graph_vmm_pool(false)
-      .enable_graph_mode_decode_no_padding(false);
+      .enable_graph_mode_decode_no_padding(true);
   SchedulerConfig::get_instance().max_tokens_per_batch(128);
 
   const torch::Device device = InitXllmCudaDeviceForTest(/*device_index=*/0);
@@ -708,6 +660,8 @@ TEST(CudaGraphExecutorTest, BatchDecodePaddedBucket100CaptureAndReplay) {
   args.max_position_embeddings(16);
   runtime::Options options =
       make_test_runtime_options(/*max_seqs_per_batch=*/100);
+  options.enable_graph_vmm_pool(false);
+  options.enable_graph_mode_decode_no_padding(false);
 
   runtime::cuda::CudaGraphPersistentParam persistent(args, device, options);
   EXPECT_EQ(
@@ -732,7 +686,7 @@ TEST(CudaGraphExecutorTest, BatchDecodePaddedBucket100CaptureAndReplay) {
       torch::TensorOptions().dtype(torch::kInt32).device(device);
   torch::Tensor tokens = torch::arange(1, kActualBatchSize + 1, iopt);
   torch::Tensor positions = torch::zeros({kActualBatchSize}, iopt);
-  ModelParamsView params = MakeBatchDecodeParams(device, kActualBatchSize);
+  ModelParams params = MakeBatchDecodeParams(device, kActualBatchSize);
 
   std::vector<KVCache> kv = MakeKvCaches(device,
                                          /*num_pages=*/kActualBatchSize,
@@ -770,7 +724,7 @@ TEST(CudaGraphExecutorTest, BatchDecodeNoPaddingBucket100CaptureAndReplay) {
   ExecutionConfig::get_instance()
       .enable_graph(true)
       .enable_graph_vmm_pool(false)
-      .enable_graph_mode_decode_no_padding(true);
+      .enable_graph_mode_decode_no_padding(false);
   SchedulerConfig::get_instance().max_tokens_per_batch(128);
 
   const torch::Device device = InitXllmCudaDeviceForTest(/*device_index=*/0);
@@ -781,6 +735,7 @@ TEST(CudaGraphExecutorTest, BatchDecodeNoPaddingBucket100CaptureAndReplay) {
   args.max_position_embeddings(16);
   runtime::Options options =
       make_test_runtime_options(/*max_seqs_per_batch=*/100);
+  options.enable_graph_vmm_pool(false);
 
   runtime::cuda::CudaGraphPersistentParam persistent(args, device, options);
   EXPECT_EQ(
@@ -805,7 +760,7 @@ TEST(CudaGraphExecutorTest, BatchDecodeNoPaddingBucket100CaptureAndReplay) {
       torch::TensorOptions().dtype(torch::kInt32).device(device);
   torch::Tensor tokens = torch::arange(1, kActualBatchSize + 1, iopt);
   torch::Tensor positions = torch::zeros({kActualBatchSize}, iopt);
-  ModelParamsView params = MakeBatchDecodeParams(device, kActualBatchSize);
+  ModelParams params = MakeBatchDecodeParams(device, kActualBatchSize);
 
   std::vector<KVCache> kv = MakeKvCaches(device,
                                          /*num_pages=*/kActualBatchSize,
@@ -861,7 +816,9 @@ TEST(CudaGraphExecutorTest,
   args.layer_types({"linear_attention", "full_attention"});
 
   runtime::Options options;
+  options.enable_graph_vmm_pool(false);
   options.block_size(1);
+  options.enable_graph_mode_decode_no_padding(true);
   options.max_seqs_per_batch(1);
 
   auto model = std::make_unique<FakeAttnCausalLM>(args, device);
@@ -900,9 +857,9 @@ TEST(CudaGraphExecutorTest, PrefillPiecewiseCaptureAndReplay) {
   ExecutionConfig::get_instance()
       .enable_graph(true)
       .enable_graph_mode_decode_no_padding(true)
-      .enable_prefill_piecewise_graph(true)
+      .enable_prefill_piecewise_graph(false)
       .enable_graph_vmm_pool(false)
-      .max_tokens_for_graph_mode(128);
+      .max_tokens_for_graph_mode(1);
   SchedulerConfig::get_instance().max_tokens_per_batch(128);
 
   const torch::Device device = InitXllmCudaDeviceForTest(/*device_index=*/0);
@@ -921,12 +878,18 @@ TEST(CudaGraphExecutorTest, PrefillPiecewiseCaptureAndReplay) {
   args.n_kv_heads(1);
 
   runtime::Options options;
+  options.enable_graph_vmm_pool(false);
   options.block_size(1);
+  options.enable_graph_mode_decode_no_padding(true);
+  options.enable_prefill_piecewise_graph(true).max_tokens_for_graph_mode(113);
   options.max_seqs_per_batch(1);
 
   auto model = std::make_unique<FakeAttnCausalLM>(args, device);
   auto graph_exec = std::make_unique<runtime::cuda::CudaGraphExecutorImpl>(
       model.get(), args, device, options);
+  // Construction captures the worker settings even if the caller changes its
+  // copy.
+  options.enable_prefill_piecewise_graph(false).max_tokens_for_graph_mode(1);
 
   constexpr int32_t kNumTokens = 113;
   auto iopt = torch::TensorOptions().dtype(torch::kInt32).device(device);
@@ -961,6 +924,7 @@ TEST(CudaGraphExecutorTest, PrefillPiecewiseCaptureAndReplay) {
   out2 = out2.clone();
   torch::cuda::synchronize();
 
+  EXPECT_GT(model->graph_forward_count(), 0);
   EXPECT_EQ(out1.size(0), kNumTokens);
   EXPECT_EQ(out1.size(1), args.hidden_size());
   EXPECT_EQ(out2.size(0), kNumTokens);
@@ -976,6 +940,28 @@ TEST(CudaGraphExecutorTest, PrefillPiecewiseCaptureAndReplay) {
       << "prefill second run (replay) should match eager";
   EXPECT_TRUE(torch::allclose(out1, out2, /*rtol=*/1e-2, /*atol=*/1e-2))
       << "prefill first and second runs should be consistent";
+
+  ExecutionConfig::get_instance()
+      .enable_prefill_piecewise_graph(true)
+      .max_tokens_for_graph_mode(128);
+  for (const bool piecewise_enabled : {false, true}) {
+    SCOPED_TRACE(piecewise_enabled);
+    runtime::Options eager_options = options;
+    eager_options.enable_prefill_piecewise_graph(piecewise_enabled)
+        .max_tokens_for_graph_mode(piecewise_enabled ? 112 : 128);
+    runtime::cuda::CudaGraphExecutorImpl eager_executor(
+        model.get(), args, device, eager_options);
+    const int64_t graph_forward_count = model->graph_forward_count();
+    auto eager_caches = MakeSingleKvCaches(kv[0].get_k_cache().clone(),
+                                           kv[0].get_v_cache().clone());
+    const torch::Tensor output =
+        eager_executor.run(tokens, positions, eager_caches, params)
+            .hidden_states;
+    torch::cuda::synchronize();
+    EXPECT_EQ(model->graph_forward_count(), graph_forward_count);
+    EXPECT_TRUE(
+        torch::allclose(output, eager_out, /*rtol=*/1e-2, /*atol=*/1e-2));
+  }
 }
 
 TEST(CudaGraphExecutorTest, CompareMqa2v1AndMqa8v1) {
@@ -984,11 +970,8 @@ TEST(CudaGraphExecutorTest, CompareMqa2v1AndMqa8v1) {
   }
 
   ScopedConfigSnapshot config_snapshot;
-  ExecutionConfig::get_instance()
-      .enable_graph(true)
-      .enable_prefill_piecewise_graph(true)
-      .enable_graph_vmm_pool(false)
-      .max_tokens_for_graph_mode(128);
+  ExecutionConfig::get_instance().enable_graph(true).enable_graph_vmm_pool(
+      false);
   SchedulerConfig::get_instance().max_tokens_per_batch(128);
   ModelConfig::get_instance().flashinfer_workspace_buffer_size(256 * 1024 *
                                                                1024);
@@ -1020,7 +1003,10 @@ TEST(CudaGraphExecutorTest, CompareMqa2v1AndMqa8v1) {
     args.n_kv_heads(n_kv_heads);
 
     runtime::Options options;
+    options.enable_graph_vmm_pool(false);
     options.block_size(1);
+    options.enable_graph_mode_decode_no_padding(true);
+    options.enable_prefill_piecewise_graph(true).max_tokens_for_graph_mode(128);
     options.max_seqs_per_batch(1);
 
     auto model = std::make_unique<FakeAttnCausalLM>(args, device);
@@ -1088,115 +1074,14 @@ TEST(CudaGraphExecutorTest, CompareMqa2v1AndMqa8v1) {
   EXPECT_TRUE(std::isfinite(mean_abs_delta));
 }
 
-TEST(CudaGraphExecutorTest, GraphVmmPoolMemoryReuseAcrossMultiShape) {
-  if (!torch::cuda::is_available()) {
-    GTEST_SKIP() << "CUDA is not available at runtime.";
-  }
-
-  ScopedConfigSnapshot config_snapshot;
-  ExecutionConfig::get_instance()
-      .enable_graph(true)
-      .enable_prefill_piecewise_graph(true)
-      .max_tokens_for_graph_mode(256);
-  SchedulerConfig::get_instance().max_tokens_per_batch(256);
-
-  const torch::Device device = InitXllmCudaDeviceForTest(/*device_index=*/0);
-  xllm::layer::flashinfer::FlashinferWorkspace::get_instance().initialize(
-      device);
-
-  ModelArgs args;
-  args.model_type("fake_attn");
-  args.dtype("bfloat16");
-  args.hidden_size(256);
-  args.max_position_embeddings(512);
-  args.vocab_size(2048);
-  args.n_layers(1);
-  args.n_heads(2);
-  args.head_dim(128);
-  args.n_kv_heads(1);
-
-  runtime::Options options;
-  options.block_size(1);
-  options.max_seqs_per_batch(1);
-
-  auto create_executor = [&]() {
-    auto model = std::make_unique<FakeAttnCausalLM>(args, device);
-    auto exec = std::make_unique<runtime::cuda::CudaGraphExecutorImpl>(
-        model.get(), args, device, options);
-    return std::make_pair(std::move(model), std::move(exec));
-  };
-
-  auto run_prefill_capture_sweep = [&](bool enable_graph_vmm_pool) {
-    ExecutionConfig::get_instance().enable_graph_vmm_pool(
-        enable_graph_vmm_pool);
-    auto [model, exec] = create_executor();
-
-    auto iopt = torch::TensorOptions().dtype(torch::kInt32).device(device);
-    auto all_tokens = torch::arange(1, 257, iopt);
-    auto all_positions = torch::arange(0, 256, iopt);
-    auto kv = MakeKvCaches(device,
-                           /*num_pages=*/256,
-                           /*page_size=*/1,
-                           /*num_kv_heads=*/1,
-                           /*head_dim=*/128);
-
-    std::vector<size_t> memory_usage_bytes;
-    memory_usage_bytes.reserve(9);
-    for (int32_t num_tokens = 256; num_tokens >= 128; num_tokens -= 16) {
-      auto tokens =
-          all_tokens.slice(/*dim=*/0, /*start=*/0, /*end=*/num_tokens);
-      auto positions =
-          all_positions.slice(/*dim=*/0, /*start=*/0, /*end=*/num_tokens);
-      auto params = MakePrefillParams(device, num_tokens);
-      auto out = exec->run(tokens, positions, kv, params).hidden_states;
-      (void)out;
-      torch::cuda::synchronize();
-      memory_usage_bytes.push_back(exec->get_graph_memory_usage_bytes());
-    }
-    return memory_usage_bytes;
-  };
-
-  const auto vmm_usage =
-      run_prefill_capture_sweep(/*enable_graph_vmm_pool=*/true);
-  ASSERT_FALSE(vmm_usage.empty());
-  for (size_t i = 1; i < vmm_usage.size(); ++i) {
-    EXPECT_EQ(vmm_usage[i], vmm_usage.front())
-        << "With enable_graph_vmm_pool=true, memory should remain stable "
-        << "during 256->128 multi-shape capture sweep, step=" << i
-        << ", baseline=" << vmm_usage.front() << ", current=" << vmm_usage[i];
-  }
-
-  const auto no_vmm_usage =
-      run_prefill_capture_sweep(/*enable_graph_vmm_pool=*/false);
-  ASSERT_FALSE(no_vmm_usage.empty());
-
-  size_t grow_steps = 0;
-  for (size_t i = 1; i < no_vmm_usage.size(); ++i) {
-    if (no_vmm_usage[i] > no_vmm_usage[i - 1]) {
-      ++grow_steps;
-    }
-  }
-
-  EXPECT_GT(no_vmm_usage.back(), no_vmm_usage.front())
-      << "With enable_graph_vmm_pool=false, memory should grow during "
-      << "256->128 multi-shape capture sweep, first=" << no_vmm_usage.front()
-      << ", last=" << no_vmm_usage.back();
-  EXPECT_GT(grow_steps, 0U)
-      << "With enable_graph_vmm_pool=false, expected at least one increasing "
-      << "step during 256->128 sweep.";
-}
-
 TEST(CudaGraphExecutorTest, GraphVmmPoolEnabledPrefillCorrectness) {
   if (!torch::cuda::is_available()) {
     GTEST_SKIP() << "CUDA is not available at runtime.";
   }
 
   ScopedConfigSnapshot config_snapshot;
-  ExecutionConfig::get_instance()
-      .enable_graph(true)
-      .enable_prefill_piecewise_graph(true)
-      .max_tokens_for_graph_mode(256)
-      .enable_graph_vmm_pool(true);
+  ExecutionConfig::get_instance().enable_graph(true).enable_graph_vmm_pool(
+      true);
   SchedulerConfig::get_instance().max_tokens_per_batch(256);
 
   const torch::Device device = InitXllmCudaDeviceForTest(/*device_index=*/0);
@@ -1216,6 +1101,8 @@ TEST(CudaGraphExecutorTest, GraphVmmPoolEnabledPrefillCorrectness) {
 
   runtime::Options options;
   options.block_size(1);
+  options.enable_graph_mode_decode_no_padding(true);
+  options.enable_prefill_piecewise_graph(true).max_tokens_for_graph_mode(256);
   options.max_seqs_per_batch(1);
 
   auto model = std::make_unique<FakeAttnCausalLM>(args, device);

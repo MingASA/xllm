@@ -20,7 +20,7 @@ limitations under the License.
 #include <unordered_set>
 
 #include "core/framework/model/model_output.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/multimodal/mposition.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/lm_head.h"
@@ -44,7 +44,6 @@ limitations under the License.
 #include "core/layers/qwen3_5_decoder_layer.h"
 #include "core/layers/qwen3_vision_layer.h"
 #include "models/llm/llm_model_base.h"
-#include "qwen3_vl.h"
 #endif
 
 namespace xllm {
@@ -55,7 +54,7 @@ class Qwen3_5ModelImpl final
  public:
   Qwen3_5ModelImpl(const ModelContext& context)
       : LlmModelImplBase<layer::Qwen3_5DecoderLayer>(context.get_model_args()) {
-    auto model_args = context.get_model_args();
+    const auto& model_args = context.get_model_args();
     auto options = context.get_tensor_options();
     auto parallel_args = context.get_parallel_args();
     dp_size_ = parallel_args.dp_size();
@@ -104,7 +103,7 @@ class Qwen3_5ModelImpl final
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) override {
+                      const ModelParams& input_params) override {
     if (dp_size_ > 1) {
       if (tokens.numel() == 0) {
         tokens = torch::tensor({1}).to(torch::kInt32).to(tokens.device());
@@ -145,7 +144,7 @@ class Qwen3_5ModelImpl final
  private:
   int32_t dp_size_ = 1;
   layer::Qwen3NextRMSNorm rms_norm_{nullptr};
-  layer::AttentionMetadata get_attention_metadata(const ModelParamsView& params,
+  layer::AttentionMetadata get_attention_metadata(const ModelParams& params,
                                                   const torch::Tensor& h) {
 #if defined(USE_MLU)
     constexpr int64_t prefill_block_size =
@@ -281,9 +280,16 @@ TORCH_MODULE(Qwen3_5ForConditionalGeneration);
     return args->mm_hidden_size() / args->mm_num_attention_heads();            \
   })
 
-// qwen3_5/qwen3_5_moe are multimodal entry points. On NPU, text-only serving
-// uses qwen3_5_text/qwen3_5_moe_text from llm/qwen3_5.h because the VLM
-// request protocol currently requires array-form chat content.
+// Multimodal entry points reuse the Qwen3.5 text decoder and retain its
+// DCP attention contract.
+#if defined(USE_NPU)
+const bool kQwen35VlmDcpRegistered = []() {
+  ModelRegistry::register_dcp_capability("qwen3_5");
+  ModelRegistry::register_dcp_capability("qwen3_5_moe");
+  return true;
+}();
+#endif
+
 REGISTER_CAUSAL_VLM_MODEL(qwen3_5, Qwen3_5ForConditionalGeneration);
 REGISTER_MPOSITION_GENERATOR(qwen3_5, Qwen3VLMPositionGenerator);
 using Qwen35MultimodalProcessor = MultimodalProcessor<Qwen3VLPromptProcessor,

@@ -41,7 +41,6 @@ limitations under the License.
 #include "core/util/tensor_helper.h"
 #include "runtime/dit_forward_params.h"
 #include "runtime/forward_params.h"
-#include "runtime/vlm_forward_params.h"
 #include "util/timer.h"
 
 namespace xllm {
@@ -50,22 +49,11 @@ namespace {
 std::vector<SpeculativeTokenStats> record_speculative_metrics(
     const ForwardOutput& output,
     const torch::Tensor& verify_tokens_host) {
-  if (output.is_graph_warmup) {
+  if (output.is_graph_warmup || !output.verify_json_object_mask_) {
     return {};
   }
-  if (output.spec_verify_stats.requests.empty()) {
-    if (output.is_verify_stats_deferred) {
-      const SpecVerifyStats stats =
-          make_verify_stats(verify_tokens_host, output.constrained_mask);
-      SpecMetrics metrics = make_spec_metrics(stats);
-      record_spec_metrics(metrics);
-      return std::move(metrics.sequence_stats);
-    }
-    return {};
-  }
-  SpecMetrics metrics = make_spec_metrics(output.spec_verify_stats);
-  record_spec_metrics(metrics);
-  return std::move(metrics.sequence_stats);
+  return record_spec_metrics(verify_tokens_host,
+                             *output.verify_json_object_mask_);
 }
 
 template <typename Input>
@@ -81,12 +69,8 @@ int32_t get_decode_sequence_count(const Input& input) {
     return 0;
   }
   Input unpacked_input;
-  const bool unpacked = detail::unpack_from_input_host_buffer(
-      input,
-      torch::Device(torch::kCPU),
-      torch::kFloat32,
-      unpacked_input,
-      /*materialize_device_buffer=*/false);
+  const bool unpacked =
+      detail::unpack_from_input_host_buffer(input, unpacked_input);
   return unpacked ? static_cast<int32_t>(
                         unpacked_input.sampling_params.num_sample_seqs())
                   : 0;
@@ -237,33 +221,39 @@ class WorkerPrefetchSession final
     Slice<BlockTransferInfo> batch_slice =
         Slice<BlockTransferInfo>(request_.transfer_infos)
             .slice(transfer_begin, transfer_end);
-    const std::vector<uint8_t> transfer_hits =
-        worker_->prefetch_kv_blocks(batch_slice);
-    if (transfer_hits.size() != transfer_end - transfer_begin) {
-      fail_and_close(stream_id_);
-      return;
-    }
-    std::fill(gated_hits_.begin() + unit_count, gated_hits_.end(), 0);
-    std::fill(non_gated_hits_.begin() + unit_count, non_gated_hits_.end(), 0);
-    bool gate_complete = true;
-    size_t unit_gated_begin = transfer_begin;
-    for (size_t local = 0; local < unit_count; ++local) {
-      const PrefetchUnit& unit = request_.units[unit_begin + local];
-      const bool gated_hit = std::all_of(
-          transfer_hits.begin() + (unit_gated_begin - transfer_begin),
-          transfer_hits.begin() + (unit.gated_end - transfer_begin),
-          [](uint8_t hit) { return hit != 0; });
-      const bool non_gated_hit =
-          !unit.has_non_gated ||
-          (unit.gated_end < unit.end &&
-           std::all_of(
-               transfer_hits.begin() + (unit.gated_end - transfer_begin),
-               transfer_hits.begin() + (unit.end - transfer_begin),
-               [](uint8_t hit) { return hit != 0; }));
-      gated_hits_[local] = gated_hit ? 1 : 0;
-      non_gated_hits_[local] = non_gated_hit ? 1 : 0;
-      gate_complete = gate_complete && gated_hit;
-      unit_gated_begin = unit.end;
+    const auto transfer_hits = worker_->prefetch_kv_blocks(batch_slice);
+    bool gate_complete = false;
+    butil::IOBuf result;
+    if (!transfer_hits.hasValue()) {
+      LOG(ERROR) << "Global KV prefetch Get failed: " << transfer_hits.error();
+      result.append(&kPrefetchReadError, sizeof(kPrefetchReadError));
+    } else {
+      CHECK_EQ(transfer_hits->size(), transfer_end - transfer_begin);
+      std::fill(gated_hits_.begin() + unit_count, gated_hits_.end(), 0);
+      std::fill(non_gated_hits_.begin() + unit_count, non_gated_hits_.end(), 0);
+      gate_complete = true;
+      size_t unit_gated_begin = transfer_begin;
+      for (size_t local = 0; local < unit_count; ++local) {
+        const PrefetchUnit& unit = request_.units[unit_begin + local];
+        const bool gated_hit = std::all_of(
+            transfer_hits->begin() + (unit_gated_begin - transfer_begin),
+            transfer_hits->begin() + (unit.gated_end - transfer_begin),
+            [](uint8_t hit) { return hit != 0; });
+        const bool non_gated_hit =
+            !unit.has_non_gated ||
+            (unit.gated_end < unit.end &&
+             std::all_of(
+                 transfer_hits->begin() + (unit.gated_end - transfer_begin),
+                 transfer_hits->begin() + (unit.end - transfer_begin),
+                 [](uint8_t hit) { return hit != 0; }));
+        gated_hits_[local] = gated_hit ? 1 : 0;
+        non_gated_hits_[local] = non_gated_hit ? 1 : 0;
+        gate_complete = gate_complete && gated_hit;
+        unit_gated_begin = unit.end;
+      }
+
+      result.append(gated_hits_.data(), gated_hits_.size());
+      result.append(non_gated_hits_.data(), non_gated_hits_.size());
     }
 
     bool close_after_result = false;
@@ -277,9 +267,6 @@ class WorkerPrefetchSession final
       state_ = close_after_result ? State::COMPLETED : State::WAITING_DECISION;
     }
 
-    butil::IOBuf result;
-    result.append(gated_hits_.data(), gated_hits_.size());
-    result.append(non_gated_hits_.data(), non_gated_hits_.size());
     if (brpc::StreamWrite(stream_id_, result) != 0) {
       fail_and_close(stream_id_);
     } else if (close_after_result) {
@@ -431,7 +418,6 @@ void WorkerService::collect_llm_output(
     std::vector<SpeculativeTokenStats>& stats) {
   cpu_output.prepared_token = output.prepared_token;
   cpu_output.json_object_errors = output.json_object_errors;
-  cpu_output.failed_request_ids = output.failed_request_ids;
   const auto& sample = output.sample_output;
   auto copy_output_to_host = [&]() {
     // Every D2H, including expert data, runs under the selected output stream.
@@ -486,7 +472,7 @@ void WorkerService::collect_llm_output(
 }
 
 void WorkerService::step_llm_model(
-    LlmForwardInput& input,
+    ForwardInput& input,
     ForwardOutput& cpu_output,
     std::vector<SpeculativeTokenStats>& speculative_token_stats) {
   speculative_token_stats.clear();
@@ -531,8 +517,9 @@ void WorkerService::poll_llm_shm(
           ? InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE
           : InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ;
   while (true) {
-    LlmForwardInput input;
-    if (!input_shm_manager_->input_read(input, device_, policy)) {
+    ForwardInput input;
+    if (!input_shm_manager_->input_read(input, device_, policy) ||
+        input.has_multimodal()) {
       break;
     }
     Timer timer;
@@ -566,7 +553,7 @@ void WorkerService::ExecuteLLMModel(
       controller->SetFailed("LLM requires a packed input payload");
       return;
     }
-    LlmForwardInput input;
+    ForwardInput input;
     // The native reader checks schema, layout, and domain before preparation.
     const auto& attachment =
         static_cast<brpc::Controller*>(controller)->request_attachment();
@@ -574,7 +561,7 @@ void WorkerService::ExecuteLLMModel(
         attachment.empty()
             ? input.from_packed_proto(request->packed_input())
             : input.from_packed_attachment(request->packed_input(), attachment);
-    if (!decoded) {
+    if (!decoded || input.has_multimodal()) {
       controller->SetFailed("Invalid LLM input domain, schema, or layout");
       return;
     }
@@ -632,7 +619,6 @@ void WorkerService::collect_vlm_output(
     std::vector<SpeculativeTokenStats>& stats) {
   cpu_output.prepared_token = output.prepared_token;
   cpu_output.json_object_errors = output.json_object_errors;
-  cpu_output.failed_request_ids = output.failed_request_ids;
   const auto& sample = output.sample_output;
   auto copy_output_to_host = [&]() {
     // Every D2H, including expert data, runs under the selected output stream.
@@ -681,7 +667,7 @@ void WorkerService::collect_vlm_output(
 }
 
 void WorkerService::step_vlm_model(
-    VlmForwardInput& input,
+    ForwardInput& input,
     ForwardOutput& cpu_output,
     std::vector<SpeculativeTokenStats>& speculative_token_stats) {
   speculative_token_stats.clear();
@@ -723,8 +709,9 @@ void WorkerService::poll_vlm_shm(
           ? InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE
           : InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ;
   while (true) {
-    VlmForwardInput input;
-    if (!input_shm_manager_->input_read(input, device_, policy)) {
+    ForwardInput input(/*is_multimodal=*/true);
+    if (!input_shm_manager_->input_read(input, device_, policy) ||
+        !input.has_multimodal()) {
       break;
     }
     Timer timer;
@@ -758,7 +745,7 @@ void WorkerService::ExecuteVLMModel(
       controller->SetFailed("VLM requires a packed input payload");
       return;
     }
-    VlmForwardInput input;
+    ForwardInput input(/*is_multimodal=*/true);
     // The native reader checks schema, layout, and domain before preparation.
     const auto& attachment =
         static_cast<brpc::Controller*>(controller)->request_attachment();
@@ -766,7 +753,7 @@ void WorkerService::ExecuteVLMModel(
         attachment.empty()
             ? input.from_packed_proto(request->packed_input())
             : input.from_packed_attachment(request->packed_input(), attachment);
-    if (!decoded) {
+    if (!decoded || !input.has_multimodal()) {
       controller->SetFailed("Invalid VLM input domain, schema, or layout");
       return;
     }
@@ -962,6 +949,14 @@ void WorkerService::AllocateKVCacheWithTransfer(
   return;
 }
 
+void WorkerService::GetStoreKeyLayout(::google::protobuf::RpcController*,
+                                      const proto::Empty*,
+                                      proto::StoreKeyLayout* resp,
+                                      ::google::protobuf::Closure* done) {
+  brpc::ClosureGuard done_guard(done);
+  worker_->get_store_key_layout(resp);
+}
+
 void WorkerService::GetCacheInfo(::google::protobuf::RpcController* controller,
                                  const proto::Empty* req,
                                  proto::CacheInfo* resp,
@@ -1019,6 +1014,17 @@ void WorkerService::TransferBlocks(
     return;
   }
 
+  if (batch_id == 0 && !block_transfer_info.empty() &&
+      block_transfer_info.front().transfer_type == TransferType::H2D) {
+    copy_threadpool_.schedule([this,
+                               blocks = std::move(block_transfer_info),
+                               resp,
+                               done = done_guard.release()] {
+      brpc::ClosureGuard guard(done);
+      resp->set_success_cnt(worker_->transfer_kv_blocks(0, blocks));
+    });
+    return;
+  }
   resp->set_success_cnt(
       worker_->transfer_kv_blocks(batch_id, block_transfer_info));
 }
@@ -1030,10 +1036,11 @@ void WorkerService::WaitForKVBlocksTransfer(
     google::protobuf::Closure* done) {
   copy_threadpool_.schedule([this, controller, req, resp, done]() mutable {
     brpc::ClosureGuard done_guard(done);
-    const bool success = worker_->wait_for_kv_blocks_transfer(req->batch_id());
+    const bool success =
+        worker_->wait_for_kv_blocks_transfer(req->batch_id(), req->writeback());
     resp->set_ok(success);
     if (!success) {
-      controller->SetFailed("Host KV restore copy failed");
+      controller->SetFailed("Host KV copy failed");
     }
   });
 }
@@ -1054,7 +1061,7 @@ void WorkerService::PrefetchFromStorage(
   }
 
   auto session = std::make_shared<WorkerPrefetchSession>(
-      worker_.get(), &copy_threadpool_, std::move(request), req->batch_size());
+      worker_.get(), &store_threadpool_, std::move(request), req->batch_size());
 
   brpc::StreamId stream_id;
   brpc::StreamOptions stream_options;

@@ -18,24 +18,20 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "core/framework/model/aux_hidden_capture.h"
-#include "core/framework/speculative/draft_config.h"
 #include "runtime/llm_worker_impl.h"
 
 namespace xllm {
 
-template <typename TargetInput>
-Eagle3WorkerImpl<TargetInput>::Eagle3WorkerImpl(
-    const ParallelArgs& parallel_args,
-    const torch::Device& device,
-    const runtime::Options& options,
-    WorkerType worker_type)
-    : MTPWorkerImpl<TargetInput>(
+Eagle3WorkerImpl::Eagle3WorkerImpl(const ParallelArgs& parallel_args,
+                                   const torch::Device& device,
+                                   const runtime::Options& options,
+                                   WorkerType worker_type)
+    : MTPWorkerImpl(
           parallel_args,
           device,
           options,
           [&options] {
-            auto draft_opts =
-                MTPWorkerImpl<TargetInput>::draft_options(options);
+            auto draft_opts = MTPWorkerImpl::draft_options(options);
             draft_opts.enable_graph(/*enable_graph=*/false)
                 .enable_graph_mode_decode_no_padding(
                     /*enable_graph_mode_decode_no_padding=*/false)
@@ -43,44 +39,21 @@ Eagle3WorkerImpl<TargetInput>::Eagle3WorkerImpl(
                     /*enable_prefill_piecewise_graph=*/false);
             return draft_opts;
           }(),
-          worker_type) {
-  // Context parallelism does not expose the auxiliary hidden states.
-  CHECK_LE(parallel_args.cp_size(), 1)
-      << "EAGLE-3 speculative decoding does not support context parallelism "
-         "(cp_size > 1).";
+          worker_type) {}
+
+Eagle3WorkerImpl::~Eagle3WorkerImpl() { this->drain_pending_execution(); }
+
+int64_t Eagle3WorkerImpl::get_embedding_placeholder_size() const {
+  const auto& args = context_.get_model_args();
+  constexpr int64_t kDefaultCaptureLayers = 3;
+  return args.layers_to_capture().empty()
+             ? kDefaultCaptureLayers * args.hidden_size()
+             : AuxHiddenCapture::aux_hidden_dim(args);
 }
 
-template <typename TargetInput>
-Eagle3WorkerImpl<TargetInput>::~Eagle3WorkerImpl() {
-  this->drain_pending_execution();
-}
-
-#if defined(USE_NPU)
-template <typename TargetInput>
-void Eagle3WorkerImpl<TargetInput>::apply_target_model_overrides(
-    ModelArgs& args) const {
-  if (!args.layers_to_capture().empty()) {
-    return;
-  }
-  auto layers = read_capture_layer_ids(
-      this->options_.draft_model_path().value(), /*required=*/false);
-  if (layers.empty()) {
-    layers = AuxHiddenCapture::legacy_default_capture_layer_ids(
-        static_cast<int32_t>(args.n_layers()));
-  }
-  args.layers_to_capture(std::move(layers));
-}
-#endif
-
-template <typename TargetInput>
-int64_t Eagle3WorkerImpl<TargetInput>::get_embedding_placeholder_size() const {
-  return AuxHiddenCapture::aux_hidden_dim(context_.get_model_args());
-}
-
-template <typename TargetInput>
-void Eagle3WorkerImpl<TargetInput>::check_draft_input_embedding(
+void Eagle3WorkerImpl::check_draft_input_embedding(
     const torch::Tensor& embedding,
-    const std::string& phase) const {
+    std::string_view phase) const {
   if (!embedding.defined()) {
     CHECK_NE(phase, "prefill")
         << "Eagle3 prefill requires verifier aux hidden-state embeddings. "
@@ -89,7 +62,8 @@ void Eagle3WorkerImpl<TargetInput>::check_draft_input_embedding(
   }
 
   const int64_t expected_hidden_size = get_embedding_placeholder_size();
-  const int64_t draft_hidden_size = draft_impl_->hidden_size();
+  const int64_t draft_hidden_size =
+      draft_impl_->context_.get_model_args().hidden_size();
   CHECK_EQ(embedding.dim(), 2)
       << "Eagle3 " << phase << " embedding must be a 2-D tensor, got dim "
       << embedding.dim();
@@ -112,11 +86,5 @@ void Eagle3WorkerImpl<TargetInput>::check_draft_input_embedding(
       << ". Check that the target model captures its aux hidden-state layers "
          "for Eagle3.";
 }
-
-template <typename TargetInput>
-void Eagle3WorkerImpl<TargetInput>::apply_draft_model_overrides(ModelArgs&) {}
-
-template class Eagle3WorkerImpl<LlmForwardInput>;
-template class Eagle3WorkerImpl<VlmForwardInput>;
 
 }  // namespace xllm

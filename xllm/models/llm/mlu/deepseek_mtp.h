@@ -17,15 +17,13 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/layers/mlu/deepseek_v2_decoder_layer_impl.h"
 #include "models/llm/llm_model_base.h"
 #include "models/llm/mlu/mtp_model_base.h"
-
-// DeepSeek v2 compatible with huggingface weights
-// ref to:
-// https://github.com/vllm-project/vllm/blob/v0.6.6/vllm/model_executor/models/deepseek_v2.py
+#include "models/model_registry.h"
 
 namespace xllm::mlu::model {
 
@@ -69,6 +67,8 @@ TORCH_MODULE(DeepseekMtpForCausalLM);
 
 // register the causal model
 REGISTER_CAUSAL_MODEL(deepseek_v3_mtp, DeepseekMtpForCausalLM);
+REGISTER_CAUSAL_MODEL(glm_moe_dsa_mtp, DeepseekMtpForCausalLM);
+REGISTER_CAUSAL_MODEL(joyai_llm_flash_mtp, DeepseekMtpForCausalLM);
 
 // example config:
 // https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json
@@ -86,8 +86,7 @@ REGISTER_MODEL_ARGS(deepseek_v3_mtp, [&] {
   LOAD_ARG_OR(eos_token_id, "eos_token_id", 1);
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 0);
   LOAD_ARG_OR(rope_theta, "rope_theta", 10000.0f);
-  LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
-  LOAD_ARG_OR(sliding_window, "sliding_window", 4096);
+  LOAD_SLIDING_WINDOW(/*default_value=*/4096);
   LOAD_ARG_OR(max_window_layers, "max_window_layers", 61);
 
   LOAD_ARG_OR(first_k_dense_replace, "first_k_dense_replace", 0);

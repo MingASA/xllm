@@ -20,6 +20,8 @@ from __future__ import annotations
 import ctypes
 import functools
 import os
+from importlib import import_module
+from importlib.util import find_spec
 from pathlib import Path
 
 
@@ -29,6 +31,16 @@ def _prepend_env_path(name: str, path: Path) -> None:
     if existing is not None:
         paths.extend(existing.split(os.pathsep))
     os.environ[name] = os.pathsep.join(dict.fromkeys(paths))
+
+
+def _prepare_mindiesd() -> None:
+    selection = os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION")
+    if selection in ("mindiesd", "npu.mindiesd.laser_attention") or (
+        not selection and find_spec("mindiesd") is not None
+    ):
+        # CANN snapshots custom operator registrations during NPU initialization.
+        # Import the SDK before loading an extension or starting native workers.
+        import_module("mindiesd")
 
 
 def configure_npu_runtime(binary_path: str) -> Path | None:
@@ -41,12 +53,15 @@ def configure_npu_runtime(binary_path: str) -> Path | None:
     current process; changing LD_LIBRARY_PATH only affects future processes.
     """
     binary = Path(binary_path)
-    kernel_vendor = binary.absolute().parent.parent / "xllm_kernel/ascendc_opp/xllm_kernel"
-    if kernel_vendor.is_dir():
-        _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", kernel_vendor)
+    kernel_opp = binary.absolute().parent.parent / "xllm_kernel/ascendc_opp"
+    for name in ("xllm_kernel_math", "xllm_kernel"):
+        vendor = kernel_opp / name
+        if vendor.is_dir():
+            _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", vendor)
 
     opp_root = binary.resolve().parent / "opp"
     if not os.path.lexists(opp_root):
+        _prepare_mindiesd()
         return
 
     vendor_root = opp_root / "vendors" / "custom_xllm_math"
@@ -61,6 +76,7 @@ def configure_npu_runtime(binary_path: str) -> Path | None:
 
     _prepend_env_path("LD_LIBRARY_PATH", library_dir)
     _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", vendor_root)
+    _prepare_mindiesd()
     return required_library
 
 

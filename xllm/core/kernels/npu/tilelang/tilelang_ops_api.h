@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <torch/types.h>
 
-#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -27,70 +26,6 @@ limitations under the License.
 namespace xllm::kernel::npu::tilelang {
 
 // Public TileLang kernel APIs exported to the xLLM NPU runtime.
-
-// Slab metadata mapping without temporary tensors. All tensors are int32 on
-// one NPU, and outputs are preallocated contiguous non-overlapping storage.
-// rows is [2*groups, capacity] with unit inner stride; gaps between rows are
-// supported. ids is contiguous [batch] and out is [groups, batch, 2].
-// ids <= 0 maps to -1; positive ids must be within the row capacity.
-void shared_linear_state_indices_out(const torch::Tensor& ids,
-                                     const torch::Tensor& rows,
-                                     torch::Tensor& out);
-
-// Map Full read tables and write slots in a single current-stream launch.
-// block_table is [batch, columns], slots is [tokens], rows is [layers,
-// capacity] with unit inner stride, and outputs are [layers, batch, columns]
-// and [layers, tokens]. Negative sentinels are preserved. Read-table zero maps
-// to padding_row, while write-slot zero still addresses writable scratch. Live
-// logical ids must be within capacity and translated token slots fit int32.
-void shared_full_indices_out(const torch::Tensor& block_table,
-                             const torch::Tensor& slots,
-                             const torch::Tensor& rows,
-                             int64_t page_size,
-                             int64_t padding_row,
-                             torch::Tensor& out_tables,
-                             torch::Tensor& out_slots);
-
-// Draft5/7 adaptive verification. All buffers are preallocated contiguous
-// tensors on one NPU; these APIs enqueue on its current stream without copying
-// tensor values to Host. Admission validates the supported geometry first.
-// Allocation distributes exactly budget candidates into anchor-inclusive
-// widths [B]. TP consensus must precede packing.
-void dspark_allocate_verify_prefixes(const torch::Tensor& confidence,
-                                     torch::Tensor& widths,
-                                     int64_t budget);
-
-// Fixed-capacity graph ABI. The compact arena retains proposal/confidence/
-// width packing for the live Device count B. The control word's low 32 bits
-// contain B, and its high 32 bits suppress KV writes during cold profiling.
-// Host admission guarantees 0 <= B <= min(batch_capacity, capacity). The
-// allocator selects K=min(draft_width*B, capacity-B) without a Host confidence
-// read.
-void dspark_allocate_verify_prefixes_graph(torch::Tensor& arena,
-                                           const torch::Tensor& control,
-                                           int64_t capacity,
-                                           int64_t draft_width = 7);
-
-// Pack request-contiguous prefixes into a known physical graph capacity G.
-// Cache slots use base_positions, while base_kv_lengths already includes the
-// anchor. Padding has token/KV/query length 1, slot/owner/column -1 and table
-// 0. Outputs include offsets [B+1], G-row int32 inputs and block_table [G,W].
-void dspark_pack_verify_inputs(const torch::Tensor& anchors,
-                               const torch::Tensor& proposals,
-                               const torch::Tensor& base_positions,
-                               const torch::Tensor& base_kv_lengths,
-                               const torch::Tensor& base_block_table,
-                               const torch::Tensor& widths,
-                               torch::Tensor& offsets,
-                               torch::Tensor& tokens,
-                               torch::Tensor& positions,
-                               torch::Tensor& kv_seq_lens,
-                               torch::Tensor& slot_mapping,
-                               torch::Tensor& block_table,
-                               torch::Tensor& q_seq_lens,
-                               torch::Tensor& owners,
-                               torch::Tensor& columns,
-                               int64_t block_size);
 
 // Verify greedy token IDs without changing input layouts. Each input is int32
 // or int64 with values representable as int32. The device kernel converts int64
@@ -112,29 +47,20 @@ torch::Tensor greedy_prefix_verify(const torch::Tensor& draft,
 // provide at least eight elements.
 void spec_verify_token_update(const torch::Tensor& base_tokens,
                               const std::vector<torch::Tensor>& draft_tokens,
-                              torch::Tensor& persistent_tokens,
-                              int64_t spec_width);
+                              torch::Tensor& persistent_tokens);
 
-bool has_spec_verify_token_update_specialization(int64_t spec_width);
-
-bool has_spec_verify_attention_tiling_update_specialization(int64_t spec_width,
-                                                            int64_t block_size);
-
-bool has_spec_verify_graph_update_specialization(int64_t spec_width,
-                                                 int64_t block_size);
+bool has_decode_token_update_kernel(int32_t q_len);
 
 // Update only replay-varying fields in graph-owned CustomPagedAttention tiling
 // storage on the current NPU stream: max KV length, KV split length, and
-// per-row KV lengths. `layout` must describe a recognized ATB tiling schema;
-// `spec_width` equals the MTP depth plus one.
+// per-row KV lengths. `layout` must describe a recognized ATB tiling schema.
 void spec_verify_attention_tiling_update(
     const torch::Tensor& src_kv_seq_lens,
     torch::Tensor& tiling_data,
     const PagedAttentionTilingLayout& layout,
-    int64_t spec_width,
-    int64_t block_size,
-    int64_t max_kv_seq_len,
-    int64_t kv_split_core_count);
+    int32_t block_size,
+    int32_t max_kv_seq_len,
+    uint32_t kv_split_core_count);
 
 //
 // Return whether the packed allowed-token mask can use the TileLang fast path.
@@ -146,13 +72,6 @@ bool can_apply_token_bitmask_inplace(const torch::Tensor& logits,
 // an ATen fallback is available.
 void apply_token_bitmask_inplace(torch::Tensor& logits,
                                  const torch::Tensor& bitmask);
-
-// Apply TileLang RoPE kernel in-place on a single input tensor.
-// Invalid inputs trigger CHECK failures.
-// Supports input not contiguous, with stride.
-void rope_in_place(torch::Tensor& input,
-                   const torch::Tensor& sin_cache,
-                   const torch::Tensor& cos_cache);
 
 // Compute fused GDN gating outputs on NPU.
 // Invalid inputs trigger CHECK failures.
@@ -193,23 +112,6 @@ split_qkv_rmsnorm_mrope(const torch::Tensor& qkvg,
 bool has_split_qkv_rmsnorm_mrope_specialization(int64_t num_q_heads,
                                                 int64_t num_kv_heads,
                                                 int64_t head_size);
-
-// Compute chunk_gated_delta_rule forward pass for hidden state on NPU.
-// Returns (h, v_new, final_state).
-//   h: [N, NT_max, H, K, V] (flattened per-sequence chunks)
-//   v_new: [T_total, H, V] (updated values)
-//   final_state: [N, H, K, V] (optional, empty tensor if !output_final_state)
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
-chunk_gated_delta_rule_fwd_h(const torch::Tensor& k,
-                             const torch::Tensor& w,
-                             const torch::Tensor& u,
-                             const std::optional<torch::Tensor>& g,
-                             const std::optional<torch::Tensor>& initial_state,
-                             bool output_final_state,
-                             int64_t chunk_size,
-                             bool save_new_value,
-                             const std::optional<torch::Tensor>& cu_seqlens,
-                             const std::optional<torch::Tensor>& chunk_offsets);
 
 // CausalConv1D decode kernel for batched single-token decode on NPU.
 //
@@ -263,36 +165,5 @@ torch::Tensor causal_conv1d(torch::Tensor& conv_state,
                             const torch::Tensor& current_indices,
                             const torch::Tensor& initial_state_mode,
                             bool has_silu);
-
-// Remap logical DCP sparse indices onto this rank's local KV slots and
-// compact owned entries to the front. ``out`` and ``idx_scratch`` must be
-// caller-owned, contiguous NPU storage so ACL graph replay can reuse them.
-void sfa_dcp_remap_out(const torch::Tensor& topk_indices,
-                       int64_t physical_block_size,
-                       int64_t shard_size,
-                       int64_t shard_rank,
-                       torch::Tensor& out,
-                       torch::Tensor& idx_scratch);
-
-// Run fused sigmoid-gating delta-rule SSM scan on NPU.
-// Returns (out, final_state).
-//   out: [T_padded, nv, dv] (padded token dim; caller strips padding)
-//   final_state: [num_seqs, nv, dk, dv], float32 accumulator state
-// Invalid inputs trigger CHECK failures.
-std::tuple<torch::Tensor, torch::Tensor> fused_sigmoid_gating_delta_rule(
-    const torch::Tensor& A_log,
-    const torch::Tensor& a,
-    const torch::Tensor& dt_bias,
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    const torch::Tensor& beta,
-    const torch::Tensor& init_state,
-    const torch::Tensor& ssm_state_indices,
-    const torch::Tensor& cu_seqlens,
-    std::optional<float> scale,
-    bool use_qk_l2norm_in_kernel,
-    float softplus_beta,
-    float softplus_threshold);
 
 }  // namespace xllm::kernel::npu::tilelang

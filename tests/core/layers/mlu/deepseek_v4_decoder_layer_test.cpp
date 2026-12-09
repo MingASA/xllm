@@ -123,7 +123,7 @@ class DeepseekV4DecoderLayerTest : public ::testing::Test {
     args.o_groups() = 2;
     args.o_lora_rank() = 8;
     args.compress_ratios() = {1, 1};
-    args.window_size() = 4;
+    args.sliding_window() = 4;
     args.index_n_heads() = 4;
     args.index_head_dim() = 16;
     args.index_topk() = 2;
@@ -330,14 +330,12 @@ class DeepseekV4DecoderLayerTest : public ::testing::Test {
     dsa->caches_info = &caches_info_;
 
     AttentionMetadata metadata;
-    metadata.is_prefill = true;
-    metadata.is_chunked_prefill = false;
-    metadata.is_dummy = false;
+    metadata.batch_forward_type = BatchForwardType::PREFILL;
     metadata.q_cu_seq_lens = dsa->q_cu_seq_lens;
     metadata.kv_cu_seq_lens = dsa->kv_cu_seq_lens;
     metadata.q_seq_lens = dsa->q_seq_lens;
     metadata.kv_seq_lens = dsa->kv_seq_lens;
-    metadata.max_query_len = dsa->q_seq_lens.max().item<int64_t>();
+    metadata.set_query_lengths(std::move(q_seq));
     metadata.max_seq_len = dsa->kv_seq_lens.max().item<int64_t>();
     metadata.total_kv_len = dsa->kv_seq_lens.sum().item<int64_t>();
     metadata.compute_dtype = "float";
@@ -402,7 +400,7 @@ class DeepseekV4DecoderLayerTest : public ::testing::Test {
           -metadata.dsa_metadata->sin_table;
     }
     KVCache kv_cache = make_kv_cache(args, /*batch_size=*/1);
-    ModelParamsView input_params = ModelInputSnapshot(LlmModelParams()).view();
+    ModelParams input_params;
     std::optional<torch::Tensor> residual = std::nullopt;
     torch::Tensor positions = torch::arange(
         seq_len, torch::TensorOptions().dtype(torch::kInt64).device(device_));

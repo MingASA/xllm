@@ -41,26 +41,11 @@ constexpr int64_t kCausalConv1dActivationSilu = 1;
 constexpr int64_t kCausalConv1dRunModeForward = 0;
 constexpr int64_t kCausalConv1dRunModeUpdate = 1;
 
-enum class CausalConv1dGraphBranch {
-  kDecode,
-  kSpecVerify,
-};
-
-enum class FusedInferAttentionGraphBranch {
-  kDecode,
-  kSpecVerify,
-};
-
 struct CausalConv1dGraphTask {
   torch::Tensor output;
   torch::Tensor x;
   torch::Tensor weight;
   torch::Tensor conv_state;
-  std::optional<torch::Tensor> bias;
-  int64_t activation_mode = kCausalConv1dActivationSilu;
-  int64_t pad_slot_id = kCausalConv1dGraphPadSlotId;
-  int64_t run_mode = kCausalConv1dRunModeUpdate;
-  CausalConv1dGraphBranch branch = CausalConv1dGraphBranch::kDecode;
   uint64_t capture_order = 0;
   c10_npu::NPUTaskGroupHandle handle{};
   std::shared_ptr<c10_npu::NPUEvent> event;
@@ -79,9 +64,6 @@ class FusedInferAttentionWorkspaceSignature {
   std::vector<int64_t> block_table_shape;
   std::vector<int64_t> actual_seq_lengths;
   std::vector<int64_t> actual_seq_lengths_kv;
-  int64_t num_heads;
-  int64_t num_key_value_heads;
-  int64_t block_size;
   double scale;
   bool softmax_lse_flag = false;
 
@@ -95,16 +77,8 @@ struct FusedInferAttentionGraphTask {
   torch::Tensor key;
   torch::Tensor value;
   torch::Tensor block_table;
-  torch::Tensor workspace;
-  std::vector<int64_t> actual_seq_lengths;
-  int64_t num_heads = 0;
-  int64_t num_key_value_heads = 0;
-  double scale = 0.0;
-  int64_t block_size = 0;
   int32_t dcp_size = 1;
   int32_t dcp_rank = 0;
-  FusedInferAttentionGraphBranch branch =
-      FusedInferAttentionGraphBranch::kDecode;
   uint64_t capture_order = 0;
   c10_npu::NPUTaskGroupHandle handle{};
   std::shared_ptr<c10_npu::NPUEvent> event;

@@ -89,8 +89,8 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) override {
-    auto local_params = input_params.clone().view();
+                      const ModelParams& input_params) override {
+    auto local_params = input_params.clone();
     if (tokens.numel() == 0) {
       tokens = torch::tensor({1}).to(torch::kInt32).to(tokens.device());
       positions = torch::tensor({1}).to(torch::kInt32).to(tokens.device());
@@ -113,7 +113,7 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
 
     auto& attn_metadata = *(local_params.attn_metadata);
     bool only_prefill =
-        (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill);
+        (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill());
     if (positions.dim() == 2 && only_prefill && !mrope_section_.empty()) {
       std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
           apply_mrope(positions);
@@ -121,7 +121,7 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
 
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {
-      if (!local_params.synchronize_layer(static_cast<uint32_t>(i))) {
+      if (!local_params.parallel.synchronize_layer(static_cast<uint32_t>(i))) {
         return ModelOutput();
       }
 #if defined(USE_CUDA)
@@ -134,7 +134,7 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
       }
 
       if (local_params.has_multimodal()) {
-        const auto& deep_stacks = local_params.multimodal().deep_stacks;
+        const auto& deep_stacks = local_params.multimodal->deep_stacks;
         if (i < deep_stacks.size()) {
           h = h + deep_stacks[i];
         }
@@ -212,15 +212,11 @@ REGISTER_MODEL_ARGS(qwen3, [&] {
   // For qwen3/2.5 model < 7B,  tie_word_embeddings = true
   LOAD_ARG_OR(tie_word_embeddings, "tie_word_embeddings", false);
 
-  LOAD_ARG_OR(sliding_window, "sliding_window", -1);
-  LOAD_ARG_OR(sliding_window_non_causal, "sliding_window_non_causal", false);
+  LOAD_SLIDING_WINDOW();
   LOAD_ARG_OR(max_window_layers, "max_window_layers", 28);
 
   LOAD_ARG_OR(markov_rank, "markov_rank", 0);
   LOAD_ARG_OR(draft_vocab_size, "draft_vocab_size", 0);
-  LOAD_ARG_OR(enable_confidence_head, "enable_confidence_head", false);
-  LOAD_ARG_OR(
-      confidence_head_with_markov, "confidence_head_with_markov", false);
   LOAD_ARG_OR_FUNC(
       dflash2_conv_group_size, "dflash_config.conv_group_size", [&] {
         return json.value_or<int32_t>(
@@ -243,17 +239,6 @@ REGISTER_MODEL_ARGS(qwen3, [&] {
     return json.value_or<int32_t>(
         std::vector<std::string>{"selector_top_k", "dflash2_selector_top_k"},
         0);
-  });
-
-  LOAD_ARG_OR_FUNC(use_sliding_window, /*json_name=*/"use_sliding_window", [&] {
-    return args->sliding_window() > 0 &&
-           (args->markov_rank() > 0 || args->dflash2_conv_group_size() > 0 ||
-            json.value_or<int64_t>(
-                std::vector<std::string>{"dflash_config.block_size",
-                                         "block_size",
-                                         "dflash2_block_size",
-                                         "dspark_block_size"},
-                /*default_value=*/0) > 0);
   });
 
   LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {

@@ -18,19 +18,15 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "core/kv_cache/layout/kv_cache_capacity.h"
-#include "core/kv_cache/layout/kv_cache_estimation.h"
-#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
-#include "core/kv_cache/storage/kv_cache_create_options.h"
-#include "core/util/tensor_helper.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 
 namespace xllm {
 
-VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity,
-                         const ModelArgs& model_args,
-                         int64_t world_size,
-                         torch::ScalarType dtype) {
-  const KVCacheShape shape(capacity, model_args, world_size);
+VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
+  const ModelCacheLayout& model_layout = *capacity.model_layout();
+  const torch::ScalarType dtype = model_layout.dtype();
+  const KVCacheShape shape(capacity, model_layout);
   CHECK(shape.has_value_cache_shape());
   CHECK_EQ(capacity.scale_slot_size(), 0)
       << "Virtual memory does not support quantized KV cache";
@@ -39,31 +35,22 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity,
   CHECK(!capacity.enable_indexer_cache_quant() &&
         !shape.has_index_cache_scale_shape())
       << "Virtual memory does not support quantized indexer cache";
-  CHECK(!model_args.index_kpool_compress())
+  CHECK(!model_layout.enable_kpool_cache())
       << "Virtual memory does not support KPool cache";
 #if defined(USE_NPU)
-  CHECK(!use_npu_nz_kv_cache_layout(model_args.model_type()))
+  CHECK(!model_layout.use_npu_nz_layout())
       << "Virtual memory does not support the NPU NZ KV cache layout.";
 #endif
-  const KVCacheCreateOptions create_options =
-      get_kv_cache_create_options(model_args);
-  size_t full_attention_layers = 0;
-  for (int64_t layer_id = 0; layer_id < capacity.n_layers(); ++layer_id) {
-    if (!create_options.enable_linear_attention() ||
-        !is_linear_attention_layer(layer_id,
-                                   create_options.full_attention_interval(),
-                                   create_options.layer_types())) {
-      ++full_attention_layers;
-    }
-  }
+  const size_t full_attention_layers = model_layout.full_layers().size();
+  const size_t indexer_count = model_layout.indexer_layers().size();
   CHECK_GT(full_attention_layers, 0)
       << "Virtual memory requires at least one full-attention layer";
   const size_t element_size = torch::elementSize(dtype);
   tensor_block_bytes_.reserve(3);
   tensor_counts_.reserve(3);
-  tensor_block_bytes_.emplace_back(VirtualKVPageLayout::tensor_block_bytes(
+  tensor_block_bytes_.emplace_back(VmmKVPageLayout::tensor_block_bytes(
       shape.key_cache_shape(), element_size));
-  tensor_block_bytes_.emplace_back(VirtualKVPageLayout::tensor_block_bytes(
+  tensor_block_bytes_.emplace_back(VmmKVPageLayout::tensor_block_bytes(
       shape.value_cache_shape(), element_size));
   tensor_counts_.assign(2, full_attention_layers);
   if (shape.has_index_cache_shape()) {
@@ -71,21 +58,8 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity,
         << "Virtual memory indexer cache requires BF16";
     CHECK_EQ(shape.index_cache_shape().front(),
              shape.key_cache_shape().front());
-    const auto indexer_layers =
-        resolve_indexer_cache_enabled_layers(model_args);
-    size_t indexer_count = 0;
-    for (int64_t layer_id = 0; layer_id < capacity.n_layers(); ++layer_id) {
-      const size_t layer_index = static_cast<size_t>(layer_id);
-      if ((!create_options.enable_linear_attention() ||
-           !is_linear_attention_layer(layer_id,
-                                      create_options.full_attention_interval(),
-                                      create_options.layer_types())) &&
-          (indexer_layers.empty() || indexer_layers[layer_index])) {
-        ++indexer_count;
-      }
-    }
     if (indexer_count > 0) {
-      tensor_block_bytes_.emplace_back(VirtualKVPageLayout::tensor_block_bytes(
+      tensor_block_bytes_.emplace_back(VmmKVPageLayout::tensor_block_bytes(
           shape.index_cache_shape(), element_size));
       tensor_counts_.emplace_back(indexer_count);
     }
@@ -104,8 +78,8 @@ void VmmKVLayout::append(VmmKVLayout layout) {
                         layout.tensor_counts_.end());
 }
 
-VirtualKVPageLayout VmmKVLayout::page_layout(size_t page_size) const {
-  return VirtualKVPageLayout(tensor_block_bytes_, page_size);
+VmmKVPageLayout VmmKVLayout::page_layout(size_t page_size) const {
+  return VmmKVPageLayout(tensor_block_bytes_, page_size);
 }
 
 size_t VmmKVLayout::physical_pages(size_t page_size) const {

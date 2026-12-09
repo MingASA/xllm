@@ -47,7 +47,8 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `enable_qwen3_reranker` | `bool` | `false` | Whether to enable the Qwen3 reranker. |
 | `flashinfer_workspace_buffer_size` | `int32` | `134217728` | Reserved FlashInfer workspace buffer for intermediate attention results in split-k attention. Default is 128 MiB. |
 | `enable_return_mm_full_embeddings` | `bool` | `false` | Whether VLM models return ViT embeddings and sequence embeddings. |
-| `mm_download_headers` | `string` | `""` | Service-level default HTTP headers for multimodal downloads, as a JSON object. Per-request headers take precedence. Example: `{"Authorization":"Bearer xxx"}`. |
+| `mm_allowed_media_origins` | `string` | `"{}"` | Allowed HTTP origins for online media and the request headers for each origin, e.g. `{"http://media.example.org":{}}`. Inline media works with the default. Local files are available in offline inference. Online requests can override headers configured for their origin. Other request headers are rejected. |
+| `mm_download_headers` | `string` | `""` | Default download headers for offline media. Configure online headers per origin with `mm_allowed_media_origins`. |
 | `use_audio_in_video` | `bool` | `false` | Whether to decode both audio and video when the input is a video. |
 | `audio_max_upload_file_mb` | `int32` | `25` | Maximum speech-to-text audio upload size in MiB. Must be positive. |
 | `audio_max_decode_duration_s` | `int32` | `600` | Maximum decoded speech-to-text audio duration in seconds. `0` disables the limit. |
@@ -115,7 +116,10 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `prefetch_batch_size` | `uint32` | `2` | Copy batch size for prefetching from KV Cache Store. |
 | `layers_wise_copy_batchs` | `uint32` | `4` | Number of batches for layer-wise H2D copy. |
 | `host_blocks_factor` | `double` | `0.0` | Host block factor, for example `host block num = host_blocks_factor * hbm block num`. |
+| `enable_fabric_host_kv` | `bool` | `false` | Use Ascend Fabric H2D/D2H for Host KV. Requires an Ascend910_9382, Ascend910_9392 or Ascend910B2, the matching `xllm-kernel` package, reserved 2 MiB HugeTLB pages for payloads and controls, ND device storage with contiguous block rows and 32-byte-aligned copy units (one history row for Conv checkpoints), and `host_blocks_factor > 1`. With Store disabled, Workers on one host in the same IPC namespace share one Host block allocator and one payload per distinct KV shard. Control slots and device mappings remain per Worker. |
+| `enable_fabric_prefill_offload` | `bool` | `true` | Write Fabric Host KV during prefill as model layers finish. Disable to copy completed blocks in bulk. |
 | `enable_kvcache_store` | `bool` | `false` | Whether to enable KV Cache Store. |
+| `store_backend` | `string` | `"mooncake"` | Global KV storage backend. Currently supports `mooncake`. |
 | `store_protocol` | `string` | `"tcp"` | KV Cache Store protocol, for example `tcp` or `rdma`. |
 | `store_rdma_devices` | `string` | `""` | Comma-separated RDMA HCAs for the embedded xLLM Store client. Empty means Mooncake auto-discovery. |
 | `store_master_server_address` | `string` | `""` | Store master address. Use `IP:Port` in standalone mode or `etcd://IP:Port;IP:Port;...` in etcd-backed HA mode. |
@@ -201,7 +205,7 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `draft_model` | `string` | `""` | Draft model path. See [MTP](/en/features/mtp/) for MTP usage. |
-| `num_speculative_tokens` | `int32` | `0` | Number of speculative tokens generated per speculative decoding step. |
+| `num_speculative_tokens` | `int32` | `-1` (unset) | Draft tokens per step. If CLI and JSON both leave it unset and a draft model path is provided, DFlash and DFlash2 infer `block_size - 1`, while DSpark uses its checkpoint block size directly. Explicit `0` disables speculative decoding. |
 | `speculative_algorithm` | `string` | `"MTP"` | Speculative decoding algorithm. Supported values: `MTP`, `Eagle3`, `Suffix`, `DFlash`, `DFlash2` (NPU only), `DSpark`. |
 | `speculative_suffix_cache_max_depth` | `int32` | `64` | Maximum suffix-tree depth for suffix speculative decoding. |
 | `speculative_suffix_max_cached_requests` | `int32` | `-1` | Maximum number of globally cached requests for suffix speculation. `-1` means unlimited; `0` disables it. |
@@ -239,7 +243,6 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `acl_graph_decode_batch_size_limit` | `int32` | `16` | Decode batch size threshold for ACL graph on NPU. When the actual decode batch size exceeds this value, ACL graph decode falls back to eager mode to avoid OOM. |
 | `enable_graph_mm_encoder` | `bool` | `false` | Whether to capture the Python Qwen3-VL multimodal encoder (its ViT) as ACL graphs. Requires `enable_graph`. `enable_graph` captures decode steps only, so a request carrying an image still dispatches the encoder from the Host one operator at a time — about 29 ms on one 910B2, independent of the image size. With this flag that dispatch is removed and replay reproduces the eager output bit for bit. `mm_encoder_graph_capture_shapes` bounds how many shapes are captured. The flag applies to the serving command line only: offline inference (the Python `LLM`/`VLM` API) does not carry it to its workers, so the encoder stays eager there. |
 | `mm_encoder_graph_capture_shapes` | `int32` | `8` | How many encode shapes the Python Qwen3-VL multimodal encoder may capture as ACL graphs when `enable_graph_mm_encoder` is set. A shape is the grid (`t`/`h`/`w`, in order) of every image in one encode call; it is captured on its first occurrence and replayed for every later encode of the same shape, while shapes beyond this count stay eager, chosen before the encoder runs rather than after a failure. `0` also disables capture. A captured shape costs device memory in proportion to its patch count — on one 910B2, about 30 MB to 40 MB at 256 to 784 patches and about 120 MB at 3136 — but the graph pool is shared across shapes, so later captures cost less than the first ones and a shape captured after a larger one can even return memory. Over an MMBench run that captured 64 shapes, free HBM fell by about 1.1 GB in total, about 17 MB per shape. Capture happens after the KV cache is allocated, so it draws on the memory `max_memory_utilization` leaves over rather than on the cache, whose size is unchanged. Size it to the deployment's shape count: a fixed resolution at low concurrency has few shapes, high concurrency groups several images into one encode, and free-form image sizes saturate any practical value, leaving the rest eager. |
-| `block_draft_graph_warmup_max_kv_len` | `int32` | `0` | Pre-capture power-of-two KV capacity buckets for independent Python block-draft ACL graphs (DSpark/DFlash2, including GLM MLA drafts). `0` covers the full model context; a positive value selects the bucket covering that length; `-1` retains lazy capacity capture. Required existing warmup shapes are always retained, even above a positive limit. Requests beyond the warmup limit can still grow graphs lazily. More buckets increase startup time and draft graph memory. Does not change target, MTP, context-write or optional whole-round unified graph warmup. |
 | `enable_shm` | `bool` | `false` | Whether to enable shared memory for model execution. |
 | `use_contiguous_input_buffer` | `bool` | `true` | Whether to use a contiguous device input buffer for model execution. |
 | `input_shm_size` | `uint64` | `1024` | Input shared-memory size. Default is 1GB. |
@@ -254,29 +257,24 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 |:----------|:-----|:--------|:------------|
 | `npu_kernel_backend` | `string` | `"AUTO"` | NPU kernel backend. Supported values: `AUTO`, `TORCH`. |
 | `enable_fused_mc2` | `int32` | `-1` | Fused MC2 mode for NPU. `-1` uses the auto default, `0` disables fused MC2, positive values enable dense matmul-allreduce, `1` uses DispatchFFNCombine for MoE, `2` uses DispatchGmmCombineDecode for MoE. |
-| `enable_dspark_native_sas` | `bool` | `false` | Enable native NPU DSpark SparseAttnSharedkv semantics. Older operators that reject non-empty `ori_sparse_indices` may terminate during tiling; keep this disabled to use q_len=1 compatibility mode. |
 
 ## DiTConfig
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `max_requests_per_batch` | `int32` | `1` | Maximum number of requests per batch. |
-| `dit_cache_policy` | `string` | `"TaylorSeer"` | DiT cache policy, for example `None`, `FBCache`, `TaylorSeer`, `FBCacheTaylorSeer`, or `ResidualCache`. |
-| `dit_cache_warmup_steps` | `int64` | `0` | Number of warmup steps. |
-| `dit_cache_n_derivatives` | `int64` | `3` | Number of derivatives to use in TaylorSeer. |
-| `dit_cache_skip_interval_steps` | `int64` | `3` | Refresh interval for `TaylorSeer` and `ResidualCache`; must be greater than `0`. For `TaylorSeer`, `1` computes every step. Ignored by other policies. |
-| `dit_cache_residual_diff_threshold` | `double` | `0.09` | Residual difference threshold for cache reuse. |
-| `dit_cache_start_steps` | `int64` | `5` | Number of steps to skip at the start. |
-| `dit_cache_end_steps` | `int64` | `5` | Number of steps to skip at the end. |
-| `dit_cache_start_blocks` | `int64` | `5` | Number of blocks to skip at the start. |
-| `dit_cache_end_blocks` | `int64` | `5` | Number of blocks to skip at the end. |
+| `enable_cache_dit` | `bool` | `false` | Enable optional Cache-DiT for Python eager MiniMax-H3 T2VA, MiniMax-H3 Ref2VA on 4, 8, or 16 Ascend A3 NPUs, and Wan2.1 I2V. Requires resident weights. |
+| `cache_dit_config` | `string` | `""` | JSON file containing Cache-DiT parameter overrides. Request fields override these values. |
 | `dit_sp_communication_overlap` | `bool` | `true` | Whether to overlap communication and computation for sequence parallelism. |
 | `dit_debug_print` | `bool` | `false` | Whether to print debug information for DiT models. |
 | `dit_generation_image_area_max` | `int64` | `0` | Maximum allowed image area (`width * height`) for image generation requests. `0` means no limit. |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 task type: `fl2va` or `ref2va`. |
+| `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | Enable MiniMax-H3 RainFusion on the PyTorch Ref2VA path. Requires A3, Python TileLang kernels prepared by an isolated compiler subprocess, and Ref2VA TP2/SP8/VAE16; an unmet topology fails model creation. Applies the fixed `sparse-middle-steps` policy to zero-based steps `[8, 36)` of an eligible 50-step request; unsupported geometries or step counts use dense attention. The compiled kernel pair is cached on startup and reused by the enabled runtime. |
+| `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | Partition the MiniMax-H3 video VAE decoder blocks between TP2 peers on the PyTorch Ref2VA path. Requires A3, TP2/SP8/VAE16, and adjacent VAE ranks within each TP2 pair. |
 | `dit_enable_vae_tiling` | `bool` | `false` | Whether to enable VAE tiling. Currently only supported for `qwen-image-edit-plus`. |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE image size used to calculate dimensions. |
 | `dit_sparse_attention_enabled` | `bool` | `false` | Whether to enable block-wise sparse attention / RainFusion for WAN. |
+| `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | Use FP16 autocast for the Python MiniMax-H3 video VAE on NPU. Requires `dit_minimax_h3_vae_decoder_partition=false`. Checkpoint weights and audio VAE precision stay FP32. |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | Sparse attention sparsity ratio in `[0.0, 1.0)`. `0.0` means dense attention, `0.5` drops 50 percent of blocks. |
 | `dit_sparse_attention_pool_size` | `int64` | `128` | Sparse attention pooling window size for block-wise mask generation. |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | Sparse attention step index to start sparse attention. Steps before this use dense attention. |

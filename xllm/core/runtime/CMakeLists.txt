@@ -8,16 +8,9 @@ cc_library(
     acl_graph_bucket_policy.h
     decode_graph_bucket.h
   SRCS
+    acl_graph_bucket_policy.cpp
     decode_graph_bucket.cpp
 )
-
-if(USE_NPU OR BUILD_TESTING)
-  target_sources(decode_graph_bucket PRIVATE acl_graph_bucket_policy.cpp)
-  target_link_libraries(decode_graph_bucket PRIVATE
-    Boost::boost
-    nlohmann_json::nlohmann_json
-  )
-endif()
 
 cc_library(
   NAME
@@ -48,6 +41,7 @@ cc_library(
     py_attention_metadata.h
     $<$<BOOL:${USE_DCU}>:dcu_graph_executor_impl.h>
     worker.h
+    worker_cache_layout_creator.h
     worker_impl.h
     worker_residency_state.h
     llm_worker_impl.h
@@ -67,13 +61,16 @@ cc_library(
     dspark_worker_impl.h
     worker_rendezvous.h
   SRCS
+    options.cpp
     executor.cpp
+    forward_params.cpp
     json_object_decode_adapter.cpp
     schedule_overlap.cpp
     schedule_overlap_state.cpp
     executor_impl_factory.cpp
     base_executor_impl.cpp
     vlm_executor_impl.cpp
+    graph_execution_input.cpp
     dit_executor.cpp
     $<$<BOOL:${USE_NPU}>:acl_graph_executor_impl.cpp>
     $<$<BOOL:${USE_NPU}>:acl_graph_persistent_param.cpp>
@@ -85,6 +82,7 @@ cc_library(
     py_attention_metadata.cpp
     $<$<BOOL:${USE_DCU}>:dcu_graph_executor_impl.cpp>
     worker.cpp
+    worker_cache_layout_creator.cpp
     worker_impl.cpp
     worker_rendezvous.cpp
     llm_worker_impl.cpp
@@ -114,10 +112,10 @@ cc_library(
     :model_context
     :request
     :speculative
+    :common_layers
     :decode_input_builder
     :encoder_cache
     :state_dict
-    :dit_cache
     :model
     :multimodal
     :parallel_state
@@ -127,8 +125,8 @@ cc_library(
     :kv_cache_store_config_validation
     :kv_cache_estimation
     :static_kv_tensor_allocator
-    :virtual_memory_kv_cache_storage
-    :virtual_kv_transfer_memory_factory
+    :vmm_kv_cache_storage
+    :vmm_kv_transfer_factory
     :kv_transfer
     :mooncake_weight_transfer
     :linear_state_restore
@@ -172,7 +170,7 @@ cc_library(
     :platform
     :global_virtual_memory_region
     :virtual_memory
-    :virtual_memory_kv_cache_storage
+    :vmm_kv_cache_storage
     :model_weight_store
     glog::glog
     torch

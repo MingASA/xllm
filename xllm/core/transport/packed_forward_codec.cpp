@@ -36,7 +36,7 @@ limitations under the License.
 #include "layers/common/attention_metadata.h"
 #endif
 #include "platform/stream.h"
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 #if defined(USE_MUSA)
 #include <musa_runtime.h>
 #endif
@@ -84,81 +84,82 @@ inline uint64_t get_aligned_tensor_arena_bytes(uint64_t data_bytes) {
   return align_up(data_bytes, kRawInputTensorArenaAlignment);
 }
 
-inline bool is_aligned_for_cuda_zero_copy(const void* ptr) {
-  return reinterpret_cast<std::uintptr_t>(ptr) % kCudaZeroCopyAlignment == 0;
-}
-
 // Domain values are stable across the forward-input migrations.
 enum class PackedInputDomain : uint8_t { LLM = 1, VLM = 2, DIT = 4 };
 
-template <typename Input>
-constexpr PackedInputDomain packed_input_domain() {
-  if constexpr (std::is_same_v<Input, VlmForwardInput>) {
-    return PackedInputDomain::VLM;
-  }
-  return PackedInputDomain::LLM;
+PackedInputDomain packed_input_domain(const ForwardInput& input) {
+  return input.has_multimodal() ? PackedInputDomain::VLM
+                                : PackedInputDomain::LLM;
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
-constexpr uint16_t kPackedInputSchemaVersion = 13;
+constexpr uint16_t kPackedInputSchemaVersion = 16;
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
 struct RawInputLayoutHeader final {
   uint64_t descriptor_bytes = 0;
   uint64_t tensor_arena_offset = 0;
   uint64_t tensor_arena_bytes = 0;
-  uint32_t header_bytes = kPackedInputHeaderBytes;
+  PackedInputDomain domain = PackedInputDomain::LLM;
 };
+
+inline uint64_t get_input_layout_size(const RawInputLayoutHeader& layout) {
+  return layout.tensor_arena_offset + layout.tensor_arena_bytes;
+}
 
 // Each domain has its own descriptor. Reject incompatible peers before
 // allocating pinned or device buffers.
 bool read_input_layout(const char* payload,
                        uint64_t payload_size,
-                       PackedInputDomain expected_domain,
                        RawInputLayoutHeader& layout) {
   if (payload_size < kPackedInputHeaderBytes ||
       payload_size >
           static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
     return false;
   }
-  uint64_t magic = 0;
-  std::memcpy(&magic, payload, sizeof(magic));
   uint64_t offset = 0;
   auto read = [&]<typename Value>(Value& value) {
     std::memcpy(&value, payload + offset, sizeof(value));
     offset += sizeof(value);
   };
-  if (magic == kPackedInputMagic) {
-    if (payload_size < kPackedInputHeaderBytes) {
-      return false;
-    }
-    uint16_t version = 0;
-    uint8_t domain = 0;
-    uint8_t flags = 0;
-    read(magic);
-    read(version);
-    read(domain);
-    read(flags);
-    read(layout.header_bytes);
-    if (version != kPackedInputSchemaVersion ||
-        domain != static_cast<uint8_t>(expected_domain) || flags != 0 ||
-        layout.header_bytes != kPackedInputHeaderBytes) {
-      return false;
-    }
-  } else {
+  uint64_t magic = 0;
+  read(magic);
+  if (magic != kPackedInputMagic) {
+    return false;
+  }
+  uint16_t version = 0;
+  uint8_t flags = 0;
+  uint32_t header_bytes = 0;
+  read(version);
+  read(layout.domain);
+  read(flags);
+  read(header_bytes);
+  if (version != kPackedInputSchemaVersion ||
+      (layout.domain != PackedInputDomain::LLM &&
+       layout.domain != PackedInputDomain::VLM &&
+       layout.domain != PackedInputDomain::DIT) ||
+      flags != 0 || header_bytes != kPackedInputHeaderBytes) {
     return false;
   }
   read(layout.descriptor_bytes);
   read(layout.tensor_arena_offset);
   read(layout.tensor_arena_bytes);
-  if (layout.tensor_arena_offset < layout.header_bytes ||
+  if (layout.tensor_arena_offset < kPackedInputHeaderBytes ||
       layout.tensor_arena_offset > payload_size ||
       layout.descriptor_bytes >
-          layout.tensor_arena_offset - layout.header_bytes ||
+          layout.tensor_arena_offset - kPackedInputHeaderBytes ||
       layout.tensor_arena_bytes != payload_size - layout.tensor_arena_offset ||
       layout.tensor_arena_offset % kRawInputTensorArenaAlignment != 0) {
     return false;
   }
   return true;
+}
+
+bool read_token_input_layout(const char* payload,
+                             uint64_t payload_size,
+                             RawInputLayoutHeader& layout) {
+  return read_input_layout(payload, payload_size, layout) &&
+         (layout.domain == PackedInputDomain::LLM ||
+          layout.domain == PackedInputDomain::VLM);
 }
 
 struct RawInputSectionCursor final {
@@ -853,6 +854,16 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
   write_data(context.descriptor, params.audio_steps);
   write_string(context.descriptor, params.audio_guidance_method);
   write_data(context.descriptor, params.audio_sampling_rate);
+  write_data(context.descriptor, params.enable_cache_dit);
+  write_data(context.descriptor, params.cache_dit_params.fn_compute_blocks);
+  write_data(context.descriptor, params.cache_dit_params.bn_compute_blocks);
+  write_data(context.descriptor, params.cache_dit_params.max_warmup_steps);
+  write_data(context.descriptor,
+             params.cache_dit_params.residual_diff_threshold);
+  write_data(context.descriptor,
+             params.cache_dit_params.max_continuous_cached_steps);
+  write_data(context.descriptor, params.cache_dit_params.enable_taylorseer);
+  write_data(context.descriptor, params.cache_dit_params.taylorseer_order);
 }
 
 inline void write_dit_forward_input(RawInputSerializeContext& context,
@@ -919,8 +930,6 @@ struct TensorMeta final {
 struct DeviceBufferSession final {
   torch::Tensor owner_buffer;
   const char* device_cursor = nullptr;
-  bool active = false;
-  bool need_finalize_sync = false;
 #if defined(USE_NPU)
   std::optional<std::unique_lock<std::mutex>> capture_lock_guard;
 #elif defined(USE_CUDA) || defined(USE_MUSA)
@@ -935,17 +944,14 @@ struct ReadContext final {
 };
 
 inline bool has_device_buffer(const ReadContext& context) {
-  return context.device_session != nullptr && context.device_session->active;
-}
-
-inline void advance_descriptor_cursor(ReadContext& context, size_t offset) {
-  context.descriptor_cursor += offset;
+  return context.device_session != nullptr &&
+         context.device_session->device_cursor != nullptr;
 }
 
 inline void advance_tensor_cursors(ReadContext& context, size_t offset) {
   context.tensor_cursor += offset;
   if (has_device_buffer(context)) {
-    safe_advance_buffer(context.device_session->device_cursor, offset);
+    context.device_session->device_cursor += offset;
   }
 }
 
@@ -958,7 +964,7 @@ inline void read_data(const char*& buffer, T& data) {
 template <typename T>
 inline void read_data(ReadContext& context, T& data) {
   std::memcpy(&data, context.descriptor_cursor, sizeof(data));
-  advance_descriptor_cursor(context, type_size<T>);
+  context.descriptor_cursor += type_size<T>;
 }
 
 template <typename T>
@@ -1000,7 +1006,7 @@ inline void read_string(ReadContext& context, std::string& str) {
   read_data(context, len);
   if (len > 0) {
     str.assign(context.descriptor_cursor, len);
-    advance_descriptor_cursor(context, len);
+    context.descriptor_cursor += len;
   } else {
     str.clear();
   }
@@ -1167,7 +1173,9 @@ inline torch::Tensor materialize_tensor_from_current_cursor(
   return get_tensor_from_blob(meta.shape, meta.dtype, device_buffer);
 #elif defined(USE_CUDA) || defined(USE_MUSA)
   if (session.owner_buffer.defined() &&
-      is_aligned_for_cuda_zero_copy(device_buffer)) {
+      reinterpret_cast<std::uintptr_t>(device_buffer) %
+              kCudaZeroCopyAlignment ==
+          0) {
     return get_tensor_from_blob(
         meta.shape, meta.dtype, device_buffer, session.owner_buffer);
   }
@@ -1302,7 +1310,6 @@ inline void read_tensor(const char*& buffer,
   if (device_buffer != nullptr) {
     DeviceBufferSession device_session;
     device_session.device_cursor = device_buffer;
-    device_session.active = true;
     tensor =
         materialize_tensor_from_current_cursor(meta, device_session, stream);
     safe_advance_buffer(device_buffer, meta.data_bytes);
@@ -1353,7 +1360,7 @@ inline void read_vector(ReadContext& context, std::vector<T>& vec) {
   if (size > 0) {
     const size_t bytes = size * type_size<T>;
     std::memcpy(vec.data(), context.descriptor_cursor, bytes);
-    advance_descriptor_cursor(context, bytes);
+    context.descriptor_cursor += bytes;
   }
 }
 
@@ -1449,11 +1456,10 @@ inline void read_instance_info(ReadContext& context, InstanceInfo& info) {
   read_data(context, prof_size);
   info.ttft_profiling_data.resize(prof_size);
   if (prof_size > 0) {
-    std::memcpy(info.ttft_profiling_data.data(),
-                context.descriptor_cursor,
-                prof_size * sizeof(std::pair<int32_t, int64_t>));
-    advance_descriptor_cursor(context,
-                              prof_size * sizeof(std::pair<int32_t, int64_t>));
+    const size_t bytes = prof_size * sizeof(std::pair<int32_t, int64_t>);
+    std::memcpy(
+        info.ttft_profiling_data.data(), context.descriptor_cursor, bytes);
+    context.descriptor_cursor += bytes;
   }
 }
 
@@ -1652,7 +1658,7 @@ inline void read_mm_item(ReadContext& context, MMDataItem& item) {
   std::memcpy(state.mutable_schedule_data().key.data,
               context.descriptor_cursor,
               XXH3_128BITS_HASH_VALUE_LEN);
-  advance_descriptor_cursor(context, XXH3_128BITS_HASH_VALUE_LEN);
+  context.descriptor_cursor += XXH3_128BITS_HASH_VALUE_LEN;
   read_data(context, state.mutable_schedule_data().start_pos);
   read_data(context, state.mutable_schedule_data().end_pos);
 }
@@ -1785,6 +1791,14 @@ inline void read_dit_generation_params(ReadContext& context,
   read_data(context, params.audio_steps);
   read_string(context, params.audio_guidance_method);
   read_data(context, params.audio_sampling_rate);
+  read_data(context, params.enable_cache_dit);
+  read_data(context, params.cache_dit_params.fn_compute_blocks);
+  read_data(context, params.cache_dit_params.bn_compute_blocks);
+  read_data(context, params.cache_dit_params.max_warmup_steps);
+  read_data(context, params.cache_dit_params.residual_diff_threshold);
+  read_data(context, params.cache_dit_params.max_continuous_cached_steps);
+  read_data(context, params.cache_dit_params.enable_taylorseer);
+  read_data(context, params.cache_dit_params.taylorseer_order);
 }
 
 inline void clone_tensor_if_defined(torch::Tensor& tensor) {
@@ -1948,7 +1962,10 @@ class DiTDescriptorValidator final {
                                               sizeof(uint32_t) + sizeof(double);
     return skip(before_cfg_renorm_bytes) && skip_bool() &&
            skip(before_seed_is_set_bytes) && skip_bool() &&
-           skip(2 * sizeof(int32_t)) && skip_string() && skip(sizeof(int32_t));
+           skip(2 * sizeof(int32_t)) && skip_string() &&
+           skip(sizeof(int32_t)) && skip_bool() &&
+           skip(3 * sizeof(int32_t) + sizeof(double) + sizeof(int32_t)) &&
+           skip_bool() && skip(sizeof(int32_t));
   }
 
   bool skip_named_tensors(bool has_modality) {
@@ -2070,17 +2087,17 @@ bool deserialize_dit_input_payload(const char* payload,
                                    uint64_t payload_size,
                                    DiTForwardInput& input) {
   RawInputLayoutHeader layout;
-  if (!read_input_layout(
-          payload, payload_size, PackedInputDomain::DIT, layout)) {
+  if (!read_input_layout(payload, payload_size, layout) ||
+      layout.domain != PackedInputDomain::DIT) {
     return false;
   }
-  DiTDescriptorValidator validator(payload + layout.header_bytes,
+  DiTDescriptorValidator validator(payload + kPackedInputHeaderBytes,
                                    layout.descriptor_bytes,
                                    layout.tensor_arena_bytes);
   if (!validator.validate()) {
     return false;
   }
-  ReadContext context{payload + layout.header_bytes,
+  ReadContext context{payload + kPackedInputHeaderBytes,
                       payload + layout.tensor_arena_offset};
   DiTForwardInput decoded;
   // Source storage is independent of RPC protobuf and SHM segment lifetimes.
@@ -2089,43 +2106,16 @@ bool deserialize_dit_input_payload(const char* payload,
   return true;
 }
 
-template <typename Input>
-inline void initialize_device_buffer_session(ReadContext& context,
-                                             Input& forward_input,
-                                             const torch::Device& device,
-                                             const char* payload_base,
-                                             const uint64_t payload_size,
-                                             const uint64_t tensor_arena_offset,
-                                             Stream* stream,
-                                             bool materialize_device_buffer) {
-  if (context.device_session == nullptr) {
-    return;
-  }
-
+const char* prepare_device_buffer_session(DeviceBufferSession& session,
+                                          ForwardRuntimeState& runtime,
+                                          const torch::Device& device,
+                                          const char* payload_base,
+                                          const RawInputLayoutHeader& layout,
+                                          Stream* stream) {
 #if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MUSA) || \
     defined(USE_MLU)
-  if (!materialize_device_buffer ||
-      !::xllm::ExecutionConfig::get_instance().use_contiguous_input_buffer()) {
-    return;
-  }
-
-#if defined(USE_CUDA)
-  if (device.type() != torch::kCUDA) {
-    return;
-  }
-#elif defined(USE_MUSA)
-  if (device.type() != torch::kPrivateUse1) {
-    return;
-  }
-#elif defined(USE_MLU)
-  if (device.type() != torch::kPrivateUse1) {
-    return;
-  }
-#endif
-
-  auto& session = *context.device_session;
-  const uint64_t descriptor_offset = context.descriptor_cursor - payload_base;
-  auto& host_input_buffer = forward_input.runtime.input_host_buffer;
+  const uint64_t payload_size = get_input_layout_size(layout);
+  auto& host_input_buffer = runtime.input_host_buffer;
   const bool reuse_pinned_owner =
       host_input_buffer.defined() && host_input_buffer.device().is_cpu() &&
       host_input_buffer.scalar_type() == torch::kUInt8 &&
@@ -2145,11 +2135,6 @@ inline void initialize_device_buffer_session(ReadContext& context,
     std::memcpy(staging_buffer.data_ptr(), payload_base, payload_size);
     host_input_buffer = std::move(staging_buffer);
   }
-  const char* host_payload =
-      static_cast<const char*>(host_input_buffer.data_ptr());
-  context.descriptor_cursor = host_payload + descriptor_offset;
-  context.tensor_cursor = host_payload + tensor_arena_offset;
-
   auto device_options =
       torch::TensorOptions().dtype(torch::kUInt8).device(device);
 
@@ -2167,82 +2152,58 @@ inline void initialize_device_buffer_session(ReadContext& context,
     }
 #endif
     c10::StreamGuard stream_guard = stream->set_stream_guard();
-    forward_input.runtime.device_input_buffer =
+    runtime.device_input_buffer =
         safe_to(host_input_buffer, device_options, /*non_blocking=*/true);
   } else {
-    forward_input.runtime.device_input_buffer =
-        safe_to(host_input_buffer, device_options);
+    runtime.device_input_buffer = safe_to(host_input_buffer, device_options);
   }
 
-  session.owner_buffer = forward_input.runtime.device_input_buffer;
+  session.owner_buffer = runtime.device_input_buffer;
   session.device_cursor =
-      static_cast<const char*>(
-          forward_input.runtime.device_input_buffer.data_ptr()) +
-      tensor_arena_offset;
-  session.active = session.device_cursor != nullptr;
-  session.need_finalize_sync = session.active && stream != nullptr;
-#else
-  (void)context;
-  (void)forward_input;
-  (void)device;
-  (void)payload_base;
-  (void)payload_size;
-  (void)tensor_arena_offset;
-  (void)stream;
-  (void)materialize_device_buffer;
-#endif
-}
-
-inline void finalize_device_buffer_session(DeviceBufferSession& session,
-                                           Stream* stream) {
-#if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MUSA) || \
-    defined(USE_MLU)
-  if (session.need_finalize_sync && stream != nullptr) {
-    stream->synchronize();
-  }
+      static_cast<const char*>(runtime.device_input_buffer.data_ptr()) +
+      layout.tensor_arena_offset;
+  return static_cast<const char*>(host_input_buffer.data_ptr());
 #else
   (void)session;
+  (void)runtime;
+  (void)device;
+  (void)layout;
   (void)stream;
+  return payload_base;
 #endif
 }
 
-template <typename Input>
 inline void deserialize_forward_input_payload(
-    const char*& buffer,
-    const uint64_t buffer_size,
-    Input& forward_input,
+    const char* payload_base,
+    const RawInputLayoutHeader& layout,
+    ForwardInput& forward_input,
     const torch::Device& device,
     Stream* stream,
-    bool materialize_device_buffer = true) {
-  const char* payload_base = buffer;
-  RawInputLayoutHeader layout;
-  CHECK(read_input_layout(
-      payload_base, buffer_size, packed_input_domain<Input>(), layout))
-      << "Invalid token input domain, schema, or layout";
-  buffer = payload_base + layout.header_bytes;
-
+    bool materialize_device_buffer) {
   DeviceBufferSession device_session;
-  const char* descriptor_base = buffer;
-  const char* tensor_arena_base = payload_base + layout.tensor_arena_offset;
-  ReadContext context{descriptor_base, tensor_arena_base, &device_session};
-  initialize_device_buffer_session(context,
-                                   forward_input,
-                                   device,
-                                   payload_base,
-                                   buffer_size,
-                                   layout.tensor_arena_offset,
-                                   stream,
-                                   materialize_device_buffer);
-  descriptor_base = context.descriptor_cursor;
-  const char* tensor_arena_read_base = context.tensor_cursor;
+  auto& runtime = forward_input.runtime;
+  const char* host_payload =
+      materialize_device_buffer
+          ? prepare_device_buffer_session(
+                device_session, runtime, device, payload_base, layout, stream)
+          : payload_base;
+  const char* descriptor_base = host_payload + kPackedInputHeaderBytes;
+  const char* tensor_arena_read_base =
+      host_payload + layout.tensor_arena_offset;
+  ReadContext context{descriptor_base, tensor_arena_read_base, &device_session};
 
   read_tensor_and_host(
       context, forward_input.token_ids, forward_input.token_ids_host, stream);
   read_tensor_and_host(
       context, forward_input.positions, forward_input.positions_host, stream);
 
-  // input_params
+  // Presence identifies VLM even when this decode step has no visual payload.
   auto& input_params = forward_input.input_params;
+  if (layout.domain == PackedInputDomain::VLM) {
+    input_params.multimodal.emplace();
+  } else {
+    input_params.multimodal.reset();
+  }
   int32_t batch_forward_type;
   read_data(context, batch_forward_type);
   input_params.meta.batch_forward_type = BatchForwardType(batch_forward_type);
@@ -2251,6 +2212,14 @@ inline void deserialize_forward_input_payload(
   read_data(context, input_params.meta.q_max_seq_len);
   read_data(context, input_params.meta.batch_id);
   read_data(context, input_params.meta.requires_host_restore);
+  uint64_t writeback_count;
+  read_data(context, writeback_count);
+  input_params.meta.host_writeback.resize(writeback_count);
+  for (auto& block : input_params.meta.host_writeback) {
+    read_data(context, block.device_block);
+    read_data(context, block.host_block);
+    read_data(context, block.type);
+  }
   read_data(context, input_params.meta.is_graph_warmup);
   read_data(context, input_params.meta.execution_batch.num_reqs);
   read_data(context, input_params.meta.execution_batch.num_tokens);
@@ -2301,17 +2270,11 @@ inline void deserialize_forward_input_payload(
   read_tensor(
       context, input_params.attention.device.paged_kv_last_page_len, stream);
 #endif
-  read_tensor(
-      context, input_params.attention.device.new_cache_slot_offsets, stream);
-  read_tensor(
-      context, input_params.attention.device.kv_cache_start_offsets, stream);
   read_tensor(context, input_params.embedding.input_embedding, stream);
   read_vector(context, input_params.parallel.dp_global_token_nums);
   read_vector(context, input_params.parallel.dp_global_sequence_nums);
   read_vector(context, input_params.parallel.raw_dp_global_token_nums);
-  read_vector(context, input_params.parallel.dp_global_batch_generations);
   read_vector(context, input_params.parallel.dp_global_kv_max_seq_lens);
-  read_vector(context, input_params.parallel.dp_global_json_object_active);
   read_vector(context, input_params.parallel.dp_is_decode);
   read_vector(context, input_params.embedding.embedding_ids);
   read_vector(context, input_params.embedding.linear_state_ids);
@@ -2334,9 +2297,9 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.embedding.extra_token_ids);
   read_vector(context, input_params.embedding.mtp_bootstrap_row_idxes);
   read_tensor(context, input_params.embedding.mtp_bootstrap_embeddings, stream);
-  if constexpr (std::is_same_v<Input, VlmForwardInput>) {
-    read_mm_batch_data(context, input_params.multimodal.mm_data);
-    read_vector_tensor(context, input_params.multimodal.deep_stacks, stream);
+  if (input_params.multimodal.has_value()) {
+    read_mm_batch_data(context, input_params.multimodal->mm_data);
+    read_vector_tensor(context, input_params.multimodal->deep_stacks, stream);
   }
   read_tensor_and_vector(context,
                          input_params.attention.device.kv_cache_tokens_nums,
@@ -2435,17 +2398,13 @@ inline void deserialize_forward_input_payload(
            tensor_arena_read_base + layout.tensor_arena_bytes)
       << "forward input tensor arena was not consumed exactly";
 
-  finalize_device_buffer_session(device_session, stream);
-  forward_input.runtime.input_host_buffer_has_layout = true;
-  if (materialize_device_buffer &&
-      forward_input.runtime.device_input_buffer.defined()) {
-    forward_input.runtime.device_tensors_ready = true;
+  const bool device_tensors_ready = has_device_buffer(context);
+  if (device_tensors_ready && stream != nullptr) {
+    CHECK_EQ(stream->synchronize(), 0)
+        << "failed to synchronize the packed input device copy";
   }
-  buffer = payload_base + buffer_size;
-}
-
-inline uint64_t get_input_layout_size(const RawInputLayoutHeader& layout) {
-  return layout.tensor_arena_offset + layout.tensor_arena_bytes;
+  runtime.input_host_buffer_has_layout = true;
+  runtime.device_tensors_ready = device_tensors_ready;
 }
 
 bool input_layout_fits(const RawInputLayoutHeader& layout,
@@ -2457,10 +2416,9 @@ bool input_layout_fits(const RawInputLayoutHeader& layout,
              segment_size - kOverhead - layout.tensor_arena_offset;
 }
 
-template <typename Input>
 bool packed_proto_to_forward_input_impl(
     const proto::PackedForwardInput& packed_forward_input,
-    Input& forward_input,
+    ForwardInput& forward_input,
     const butil::IOBuf* attachment = nullptr) {
   const std::string& payload = packed_forward_input.payload();
   if (attachment != nullptr && !payload.empty()) {
@@ -2479,8 +2437,7 @@ bool packed_proto_to_forward_input_impl(
     header_data = header;
   }
   RawInputLayoutHeader layout;
-  if (!read_input_layout(
-          header_data, payload_size, packed_input_domain<Input>(), layout)) {
+  if (!read_token_input_layout(header_data, payload_size, layout)) {
     return false;
   }
   if (packed_forward_input.has_sample_count() &&
@@ -2490,6 +2447,11 @@ bool packed_proto_to_forward_input_impl(
     return false;
   }
 
+  if (layout.domain == PackedInputDomain::VLM) {
+    forward_input.input_params.multimodal.emplace();
+  } else {
+    forward_input.input_params.multimodal.reset();
+  }
   bool use_pinned_memory = false;
 #if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MUSA) || \
     defined(USE_MLU)
@@ -2519,16 +2481,6 @@ bool packed_proto_to_forward_input_impl(
           ? packed_forward_input.sample_count()
           : kUnknownPackedSampleCount;
   return true;
-}
-
-size_t calculate_json_object_errors_size(
-    const std::vector<JsonObjectOutputError>& errors) {
-  size_t size = type_size<uint64_t>;
-  for (const JsonObjectOutputError& error : errors) {
-    size += get_string_size(error.sample_sequence_id);
-    size += get_string_size(error.message);
-  }
-  return size;
 }
 
 template <typename Value>
@@ -2587,9 +2539,8 @@ void write_host_vector_or_tensor(RawInputSerializeContext& context,
   write_tensor(context, tensor);
 }
 
-template <typename Input>
 inline void serialize_forward_input_sections(
-    const Input& input,
+    const ForwardInput& input,
     RawInputSerializeContext& context) {
   write_tensor(context, input.host_token_ids());
   write_tensor(context, input.host_positions());
@@ -2601,6 +2552,13 @@ inline void serialize_forward_input_sections(
   write_data(context.descriptor, input_params.meta.q_max_seq_len);
   write_data(context.descriptor, input_params.meta.batch_id);
   write_data(context.descriptor, input_params.meta.requires_host_restore);
+  write_data(context.descriptor,
+             static_cast<uint64_t>(input_params.meta.host_writeback.size()));
+  for (const auto& block : input_params.meta.host_writeback) {
+    write_data(context.descriptor, block.device_block);
+    write_data(context.descriptor, block.host_block);
+    write_data(context.descriptor, block.type);
+  }
   write_data(context.descriptor, input_params.meta.is_graph_warmup);
   write_data(context.descriptor, input_params.meta.execution_batch.num_reqs);
   write_data(context.descriptor, input_params.meta.execution_batch.num_tokens);
@@ -2653,8 +2611,6 @@ inline void serialize_forward_input_sections(
   write_tensor(context, input_params.attention.device.paged_kv_indices);
   write_tensor(context, input_params.attention.device.paged_kv_last_page_len);
 #endif
-  write_tensor(context, input_params.attention.device.new_cache_slot_offsets);
-  write_tensor(context, input_params.attention.device.kv_cache_start_offsets);
   write_tensor(context, input_params.embedding.input_embedding);
   write_vector(context.descriptor, input_params.parallel.dp_global_token_nums);
   write_vector(context.descriptor,
@@ -2662,11 +2618,7 @@ inline void serialize_forward_input_sections(
   write_vector(context.descriptor,
                input_params.parallel.raw_dp_global_token_nums);
   write_vector(context.descriptor,
-               input_params.parallel.dp_global_batch_generations);
-  write_vector(context.descriptor,
                input_params.parallel.dp_global_kv_max_seq_lens);
-  write_vector(context.descriptor,
-               input_params.parallel.dp_global_json_object_active);
   write_vector(context.descriptor, input_params.parallel.dp_is_decode);
   write_vector(context.descriptor, input_params.embedding.embedding_ids);
   write_vector(context.descriptor, input_params.embedding.linear_state_ids);
@@ -2682,9 +2634,9 @@ inline void serialize_forward_input_sections(
   write_vector(context.descriptor,
                input_params.embedding.mtp_bootstrap_row_idxes);
   write_tensor(context, input_params.embedding.mtp_bootstrap_embeddings);
-  if constexpr (std::is_same_v<Input, VlmForwardInput>) {
-    write_mm_batch_data(context, input_params.multimodal.mm_data);
-    write_vector_tensor(context, input_params.multimodal.deep_stacks);
+  if (input_params.multimodal.has_value()) {
+    write_mm_batch_data(context, input_params.multimodal->mm_data);
+    write_vector_tensor(context, input_params.multimodal->deep_stacks);
   }
   write_host_vector_or_tensor(
       context,
@@ -2775,8 +2727,8 @@ inline void write_input_layout(char*& buffer,
   write_data(buffer, layout.tensor_arena_bytes);
 }
 
-template <typename Input>
-inline RawInputLayoutHeader calculate_forward_input_layout(const Input& input) {
+inline RawInputLayoutHeader calculate_forward_input_layout(
+    const ForwardInput& input) {
   RawInputSerializeContext context;
   serialize_forward_input_sections(input, context);
   const uint64_t tensor_arena_offset =
@@ -2786,12 +2738,11 @@ inline RawInputLayoutHeader calculate_forward_input_layout(const Input& input) {
       context.descriptor.size, tensor_arena_offset, context.tensor_arena.size};
 }
 
-template <typename Input>
-inline void serialize_forward_input(const Input& input,
+inline void serialize_forward_input(const ForwardInput& input,
                                     const RawInputLayoutHeader& layout,
                                     char*& buffer) {
   char* payload_base = buffer;
-  write_input_layout(buffer, layout, packed_input_domain<Input>());
+  write_input_layout(buffer, layout, packed_input_domain(input));
 
   RawInputSerializeContext context{
       {buffer, 0}, {payload_base + layout.tensor_arena_offset, 0}};
@@ -3039,7 +2990,8 @@ bool read_raw_sample_output(PackedOutputReader& reader,
   return reader.read_tensors(sample.mm_embeddings) &&
          read_embedding_output_metadata(reader,
                                         sample.mm_embeddings_metadata) &&
-         reader.read(sample.speculative_token_stats.accepted_tokens) &&
+         reader.read(
+             sample.speculative_token_stats.num_accepted_draft_tokens_) &&
          reader.read(sample.speculative_token_stats.proposed_tokens) &&
          reader.read(sample.speculative_token_stats.verified_rounds);
 }
@@ -3079,33 +3031,30 @@ bool read_json_object_errors(PackedOutputReader& reader,
 
 namespace detail {
 
-template <typename Input>
-bool unpack_native_input_host_buffer(const Input& input,
-                                     const torch::Device& device,
-                                     torch::ScalarType dtype,
-                                     Input& output,
-                                     bool materialize_device_buffer) {
+bool unpack_from_input_host_buffer(const ForwardInput& input,
+                                   ForwardInput& output,
+                                   const torch::Device& device,
+                                   torch::ScalarType dtype) {
   if (!input.runtime.input_host_buffer.defined() ||
       !input.runtime.input_host_buffer.device().is_cpu() ||
       input.runtime.input_host_buffer.numel() == 0) {
     return false;
   }
 
+  const auto& host_buffer = input.runtime.input_host_buffer;
   RawInputLayoutHeader layout;
-  if (!read_input_layout(
-          static_cast<const char*>(input.runtime.input_host_buffer.data_ptr()),
-          input.runtime.input_host_buffer.numel(),
-          packed_input_domain<Input>(),
-          layout)) {
+  if (!read_token_input_layout(static_cast<const char*>(host_buffer.data_ptr()),
+                               host_buffer.numel(),
+                               layout)) {
     return false;
   }
+  const bool materialize_device_buffer =
+      supports_contiguous_input_buffer(device.type()) &&
+      ExecutionConfig::get_instance().use_contiguous_input_buffer();
   output = input.clone();
-  output.runtime.device_tensors_ready = false;
-  const char* payload_ptr =
-      static_cast<const char*>(output.runtime.input_host_buffer.data_ptr());
   deserialize_forward_input_payload(
-      payload_ptr,
-      static_cast<uint64_t>(output.runtime.input_host_buffer.numel()),
+      static_cast<const char*>(output.runtime.input_host_buffer.data_ptr()),
+      layout,
       output,
       device,
       /*stream=*/nullptr,
@@ -3131,54 +3080,17 @@ bool unpack_native_input_host_buffer(const Input& input,
   }
 
   // For devices without contiguous-input-buffer support, unpack to CPU tensors
-  // first and fall back to the regular H2D path in LlmForwardInput::to().
+  // first and fall back to the regular H2D path in ForwardInput::to().
   output.runtime.input_host_buffer_has_layout = false;
-  output.runtime.device_tensors_ready = false;
   return true;
-}
-
-bool unpack_from_input_host_buffer(const LlmForwardInput& input,
-                                   const torch::Device& device,
-                                   torch::ScalarType dtype,
-                                   LlmForwardInput& output,
-                                   bool materialize_device_buffer) {
-  return unpack_native_input_host_buffer(
-      input, device, dtype, output, materialize_device_buffer);
-}
-
-bool unpack_from_input_host_buffer(const VlmForwardInput& input,
-                                   const torch::Device& device,
-                                   torch::ScalarType dtype,
-                                   VlmForwardInput& output,
-                                   bool materialize_device_buffer) {
-  return unpack_native_input_host_buffer(
-      input, device, dtype, output, materialize_device_buffer);
-}
-
-bool unpack_from_input_host_buffer(const VlmForwardInput& input,
-                                   const torch::Device& device,
-                                   VlmForwardInput& output) {
-  return unpack_native_input_host_buffer(
-      input, device, torch::kFloat32, output, false);
-}
-
-bool unpack_from_input_host_buffer(const LlmForwardInput& input,
-                                   const torch::Device& device,
-                                   LlmForwardInput& output) {
-  return unpack_from_input_host_buffer(input,
-                                       device,
-                                       torch::kFloat32,
-                                       output,
-                                       /*materialize_device_buffer=*/false);
 }
 
 }  // namespace detail
 
 namespace {
 
-template <typename Input>
 bool token_input_to_packed_proto(
-    const Input& input,
+    const ForwardInput& input,
     proto::PackedForwardInput* packed_forward_input,
     butil::IOBuf* attachment = nullptr) {
   CHECK(packed_forward_input != nullptr);
@@ -3225,7 +3137,7 @@ bool token_input_to_packed_proto(
       auto descriptor = std::make_unique<char[]>(
           static_cast<size_t>(layout.tensor_arena_offset));
       char* cursor = descriptor.get();
-      write_input_layout(cursor, layout, packed_input_domain<Input>());
+      write_input_layout(cursor, layout, packed_input_domain(input));
       butil::IOBuf encoded;
       if (encoded.append_user_data(
               descriptor.get(), layout.tensor_arena_offset, [](void* data) {
@@ -3271,43 +3183,22 @@ int64_t num_accepted_tokens(const TokenIdAt& token_id_at,
 
 }  // namespace
 
-bool LlmForwardInput::to_packed_proto(
+bool ForwardInput::to_packed_proto(
     proto::PackedForwardInput* packed_forward_input) const {
   return token_input_to_packed_proto(*this, packed_forward_input);
 }
 
-bool VlmForwardInput::to_packed_proto(
-    proto::PackedForwardInput* packed_forward_input) const {
-  return token_input_to_packed_proto(*this, packed_forward_input);
-}
-
-bool VlmForwardInput::from_packed_proto(
+bool ForwardInput::from_packed_proto(
     const proto::PackedForwardInput& packed_forward_input) {
   return packed_proto_to_forward_input_impl(packed_forward_input, *this);
 }
 
-bool LlmForwardInput::from_packed_proto(
-    const proto::PackedForwardInput& packed_forward_input) {
-  return packed_proto_to_forward_input_impl(packed_forward_input, *this);
-}
-
-bool LlmForwardInput::to_packed_attachment(proto::PackedForwardInput* metadata,
-                                           butil::IOBuf& attachment) const {
+bool ForwardInput::to_packed_attachment(proto::PackedForwardInput* metadata,
+                                        butil::IOBuf& attachment) const {
   return token_input_to_packed_proto(*this, metadata, &attachment);
 }
 
-bool LlmForwardInput::from_packed_attachment(
-    const proto::PackedForwardInput& metadata,
-    const butil::IOBuf& attachment) {
-  return packed_proto_to_forward_input_impl(metadata, *this, &attachment);
-}
-
-bool VlmForwardInput::to_packed_attachment(proto::PackedForwardInput* metadata,
-                                           butil::IOBuf& attachment) const {
-  return token_input_to_packed_proto(*this, metadata, &attachment);
-}
-
-bool VlmForwardInput::from_packed_attachment(
+bool ForwardInput::from_packed_attachment(
     const proto::PackedForwardInput& metadata,
     const butil::IOBuf& attachment) {
   return packed_proto_to_forward_input_impl(metadata, *this, &attachment);
@@ -3336,12 +3227,7 @@ bool PackedForwardCodec::can_write_input(const DiTForwardInput& input,
   return input_layout_fits(calculate_dit_input_layout(input), segment_size);
 }
 
-bool PackedForwardCodec::can_write_input(const LlmForwardInput& input,
-                                         size_t segment_size) {
-  return input_layout_fits(calculate_forward_input_layout(input), segment_size);
-}
-
-bool PackedForwardCodec::can_write_input(const VlmForwardInput& input,
+bool PackedForwardCodec::can_write_input(const ForwardInput& input,
                                          size_t segment_size) {
   return input_layout_fits(calculate_forward_input_layout(input), segment_size);
 }
@@ -3373,8 +3259,7 @@ bool PackedForwardCodec::input_read(DiTForwardInput& input) {
   return deserialize_dit_input_payload(cursor, payload_size, input);
 }
 
-template <typename Input>
-bool PackedForwardCodec::write_token_input(const Input& input) {
+bool PackedForwardCodec::write_token_input(const ForwardInput& input) {
   const RawInputLayoutHeader layout = calculate_forward_input_layout(input);
   const uint64_t payload_size = get_input_layout_size(layout);
   const uint64_t total_size = type_size<uint64_t> + payload_size;
@@ -3394,9 +3279,8 @@ bool PackedForwardCodec::write_token_input(const Input& input) {
   return true;
 }
 
-template <typename Input>
 bool PackedForwardCodec::read_token_input(
-    Input& input,
+    ForwardInput& input,
     const torch::Device& device,
     InputDeviceMaterializationPolicy policy) {
   constexpr int64_t kPrefixSize = sizeof(uint64_t);
@@ -3410,26 +3294,14 @@ bool PackedForwardCodec::read_token_input(
     return false;
   }
   RawInputLayoutHeader layout;
-  if (!read_input_layout(
-          data_ptr, total_size, packed_input_domain<Input>(), layout)) {
+  if (!read_token_input_layout(data_ptr, total_size, layout)) {
     return false;
   }
-  bool materialize_device_buffer = false;
-#if defined(USE_NPU)
-  materialize_device_buffer =
-      policy == InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ;
-#elif defined(USE_CUDA)
-  materialize_device_buffer = device.type() == torch::kCUDA;
-#elif defined(USE_MUSA)
-  materialize_device_buffer = device.type() == torch::kPrivateUse1;
-#elif defined(USE_MLU)
-  materialize_device_buffer = device.type() == torch::kPrivateUse1;
-#endif
-  if (policy == InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE) {
-    materialize_device_buffer = false;
-  }
-  if (!materialize_device_buffer ||
-      !ExecutionConfig::get_instance().use_contiguous_input_buffer()) {
+  const bool materialize_device_buffer =
+      policy == InputDeviceMaterializationPolicy::MATERIALIZE_ON_READ &&
+      detail::supports_contiguous_input_buffer(device.type()) &&
+      ExecutionConfig::get_instance().use_contiguous_input_buffer();
+  if (!materialize_device_buffer) {
     // Without a device-buffer session, tensor views need owned host storage
     // to outlive SHM reuse and unmapping.
     input.runtime.input_host_buffer =
@@ -3444,26 +3316,16 @@ bool PackedForwardCodec::read_token_input(
         static_cast<const char*>(input.runtime.input_host_buffer.data_ptr());
   }
   deserialize_forward_input_payload(
-      data_ptr, total_size, input, device, stream_, materialize_device_buffer);
+      data_ptr, layout, input, device, stream_, materialize_device_buffer);
 
   return true;
 }
 
-bool PackedForwardCodec::input_write(const LlmForwardInput& input) {
+bool PackedForwardCodec::input_write(const ForwardInput& input) {
   return write_token_input(input);
 }
 
-bool PackedForwardCodec::input_write(const VlmForwardInput& input) {
-  return write_token_input(input);
-}
-
-bool PackedForwardCodec::input_read(LlmForwardInput& input,
-                                    const torch::Device& device,
-                                    InputDeviceMaterializationPolicy policy) {
-  return read_token_input(input, device, policy);
-}
-
-bool PackedForwardCodec::input_read(VlmForwardInput& input,
+bool PackedForwardCodec::input_read(ForwardInput& input,
                                     const torch::Device& device,
                                     InputDeviceMaterializationPolicy policy) {
   return read_token_input(input, device, policy);
@@ -3584,8 +3446,11 @@ bool PackedForwardCodec::write_token_output(
             : sizeof(int32_t);
     payload_bytes += sizeof(uint64_t) + 3 * sizeof(int64_t);
   }
-  payload_bytes += calculate_json_object_errors_size(output.json_object_errors);
-  payload_bytes += get_string_vector_size(output.failed_request_ids);
+  payload_bytes += type_size<uint64_t>;
+  for (const JsonObjectOutputError& error : output.json_object_errors) {
+    payload_bytes += get_string_size(error.sample_sequence_id);
+    payload_bytes += get_string_size(error.message);
+  }
   payload_bytes += sizeof(uint64_t) + expert_count * sizeof(int64_t);
   payload_bytes += sizeof(int64_t) + sizeof(bool);
   if (size() < 0 || payload_bytes > static_cast<uint64_t>(size())) {
@@ -3642,12 +3507,11 @@ bool PackedForwardCodec::write_token_output(
     const SpeculativeTokenStats stats =
         speculative_token_stats.empty() ? SpeculativeTokenStats()
                                         : speculative_token_stats[row_index];
-    write_data(cursor, stats.accepted_tokens);
+    write_data(cursor, stats.num_accepted_draft_tokens_);
     write_data(cursor, stats.proposed_tokens);
     write_data(cursor, stats.verified_rounds);
   }
   write_json_object_errors(cursor, output.json_object_errors);
-  write_string_vector(cursor, output.failed_request_ids);
   write_output_values(cursor,
                       expert_count > 0
                           ? output.expert_load_data.const_data_ptr<int64_t>()
@@ -3682,7 +3546,6 @@ bool PackedForwardCodec::read_token_output(RawForwardOutput& output,
   bool has_dit_output = false;
   bool valid_fields =
       read_json_object_errors(reader, decoded.json_object_errors) &&
-      read_string_vector(reader, decoded.failed_request_ids) &&
       reader.read_vector(decoded.expert_load_data) &&
       reader.read(decoded.prepared_token) && reader.read_bool(has_dit_output) &&
       !has_dit_output;

@@ -20,7 +20,6 @@ limitations under the License.
 #include <functional>
 
 #include "forward_params.h"
-#include "framework/eplb/eplb_executor.h"
 #include "framework/model/causal_lm.h"
 #include "options.h"
 #include "runtime/worker_impl.h"
@@ -44,36 +43,35 @@ class LLMWorkerImpl : public WorkerImpl {
   // initialize model, cache manager. blocking call
   bool init_model(ModelContext& context) override;
 
-  std::optional<ForwardOutput> step(const LlmForwardInput& input) override;
+  std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
   std::optional<ForwardOutput> execute_no_sync_on_stream(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       Stream& compute_stream,
       ForwardCompletion completion,
       const std::function<void()>& prepare_sampling = {}) override;
 
   std::optional<ForwardOutput> step_internal(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       ForwardSyncPolicy sync_policy = ForwardSyncPolicy::LEGACY,
       ForwardCompletion completion = ForwardCompletion::CALLER_MANAGED,
       const std::function<void()>& prepare_sampling = {});
 
- protected:
-  void prepare_expert_input(ExpertInput& input) const override;
+  bool write_context_kv(const torch::Tensor& target_hidden,
+                        const torch::Tensor& positions,
+                        const torch::Tensor& slots,
+                        const ModelParams& params);
 
+ protected:
   std::optional<ForwardOutput> step_for_schedule_overlap(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       const std::function<void()>& prepare_sampling = {}) override;
 
  public:
 #if defined(USE_NPU)
-  bool prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
+  void prepare_static_mtp_graph_tasks(const SpecVerifyGraphTaskSignal& signal,
                                       const Stream& signal_stream);
 #endif
-
- protected:
-  torch::Tensor expert_load_data_;
-  std::unique_ptr<EplbExecutor> eplb_executor_;
 };
 
 }  // namespace xllm

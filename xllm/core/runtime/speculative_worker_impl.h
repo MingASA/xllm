@@ -17,17 +17,14 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "common/macros.h"
-#include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_input_types.h"
-#include "core/framework/parallel_state/process_group.h"
-#include "core/framework/speculative/spec_verify.h"
 #include "framework/sampling/sampling_params.h"
 #include "runtime/options.h"
 #include "runtime/worker_impl.h"
@@ -36,22 +33,17 @@ namespace xllm {
 
 class JsonObjectGrammarState;
 
-template <typename Input>
-void prepare_dummy_input(Input& input, const WorkerImpl& worker);
+void prepare_dummy_input(ForwardInput& input, const WorkerImpl& worker);
 
 template <typename Params>
-void scale_speculative_parallel_token_counts(Params& params,
-                                             int32_t num_speculative_tokens);
+void scale_decode_parallel_token_counts(Params& params, int32_t query_width);
 
-// Shared tail of run_validate: marks the output as a speculative decode
-// verify result, attaches the row metadata, clears embeddings, and installs
-// the validation sample output.
 ForwardOutput finalize_verify_output(
     ForwardOutput target_output,
     SampleOutput val_output,
     const std::vector<JsonObjectGrammarState>& json_object_states);
 
-template <typename BaseWorker, typename Input, typename PrepareInput>
+template <typename BaseWorker, typename PrepareInput>
 class SpeculativeModelWorkerImpl final : public BaseWorker {
  public:
   template <typename... Args>
@@ -63,7 +55,9 @@ class SpeculativeModelWorkerImpl final : public BaseWorker {
  protected:
   using BaseWorker::prepare_model_input;
 
-  void prepare_model_input(Input& input) override { prepare_input_(input); }
+  void prepare_model_input(ForwardInput& input) override {
+    prepare_input_(input);
+  }
 
   bool owns_npu_parallel_input_prepare() const override { return false; }
   bool can_prepare_without_compute_stream_wait() const override {
@@ -78,12 +72,8 @@ class SpeculativeModelWorkerImpl final : public BaseWorker {
 // Provides common logic: target model management, step dispatch, and
 // sampling parameter updates. Subclasses implement algorithm-specific
 // draft generation and validation (MTP, Eagle3, Suffix, DFlash, etc.).
-template <typename TargetInput>
 class SpeculativeWorkerImpl : public WorkerImpl {
  public:
-  using TargetModelParams = std::remove_reference_t<
-      decltype(std::declval<TargetInput&>().input_params)>;
-
   ~SpeculativeWorkerImpl() override;
 
   void drain_pending_execution() override;
@@ -93,7 +83,7 @@ class SpeculativeWorkerImpl : public WorkerImpl {
                         const torch::Device& device,
                         const runtime::Options& options,
                         runtime::Options target_options,
-                        WorkerType worker_type = WorkerType::LLM);
+                        WorkerType worker_type);
 
  public:
   // initialize model, cache manager. blocking call
@@ -137,12 +127,10 @@ class SpeculativeWorkerImpl : public WorkerImpl {
   };
 
   std::shared_ptr<const JsonObjectGrammar> ensure_json_object_grammar(
-      bool reasoning_enabled) override {
-    return impl_->ensure_json_object_grammar(reasoning_enabled);
-  }
+      bool reasoning_enabled) override;
 
   // Common step dispatch: prefill / decode / empty
-  std::optional<ForwardOutput> step(const TargetInput& input) override;
+  std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
   folly::SemiFuture<bool> pull_kv_blocks_async(
       const uint64_t src_cluster_id,
@@ -152,67 +140,31 @@ class SpeculativeWorkerImpl : public WorkerImpl {
   };
 
  protected:
-#if defined(USE_NPU)
-  template <typename Params>
-  void prepare_target_padding(Params& params);
-#endif
-
   bool can_prepare_without_compute_stream_wait() const override {
     return false;
   }
 
-  bool prepare_model_decode_continuation(
-      TargetInput& inputs,
-      const ForwardOutput& prior_output) override;
-
-  virtual void apply_target_model_overrides(ModelArgs&) const;
+  virtual void prepare_target_input(ForwardInput& input);
 
   // Algorithm-specific virtual methods for subclasses to implement
   virtual std::optional<ForwardOutput> step_prefill(
-      const TargetInput& input) = 0;
+      const ForwardInput& input) = 0;
   virtual std::optional<ForwardOutput> step_decode(
-      const TargetInput& inputs) = 0;
+      const ForwardInput& inputs) = 0;
   virtual std::optional<ForwardOutput> step_empty(
-      const TargetInput& inputs) = 0;
+      const ForwardInput& inputs) = 0;
 
-  void prepare_validate_inputs(const TargetInput& inputs,
-                               TargetInput& validate_inputs,
-                               bool expand_decode_metadata_per_token);
+  std::optional<ForwardOutput> finalize_step_output(
+      ForwardOutput output,
+      std::optional<SampleOutput> verify_output = std::nullopt,
+      const std::vector<JsonObjectGrammarState>& json_object_states = {}) const;
 
-  bool use_orthogonal_cp_consensus() const {
-    return parallel_args_.cp_size() > 1 &&
-           parallel_args_.tp_group_ != nullptr &&
-           parallel_args_.cp_group_ != nullptr &&
-           parallel_args_.cp_group_ != parallel_args_.tp_group_;
-  }
+  ForwardOutput run_target_forward(const ForwardInput& input);
 
-  // Speculative state is replicated across every model rank within one DP
-  // replica. With orthogonal CP x TP, tp_group_ covers only one CP shard,
-  // while cp_group_ connects the same TP rank across CP shards. Broadcast
-  // along both axes so every replica caches and consumes the same sampled
-  // token, without crossing into another DP replica through the world group.
-  void broadcast_spec_tokens(torch::Tensor& tokens) const {
-    ProcessGroup* tp_group = parallel_args_.tp_group_ != nullptr
-                                 ? parallel_args_.tp_group_
-                                 : parallel_args_.process_group_;
-    if (!use_orthogonal_cp_consensus()) {
-      sync_sampling_tensor(tokens, tp_group);
-      return;
-    }
-
-    sync_sampling_tensor(tokens, parallel_args_.tp_group_);
-    sync_sampling_tensor(tokens, parallel_args_.cp_group_);
-  }
-
-  void maybe_broadcast_spec_tokens(torch::Tensor& tokens,
-                                   SamplingMode sampling_mode) const {
-    if (use_orthogonal_cp_consensus() ||
-        (get_optimization_config().enable_spec_token_broadcast &&
-         sampling_mode != SamplingMode::GREEDY)) {
-      c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
-      broadcast_spec_tokens(tokens);
-    }
-  }
+  void prepare_validate_inputs(const ForwardInput& inputs,
+                               ForwardInput& validate_inputs,
+                               bool expand_decode_metadata_per_token,
+                               std::span<const int32_t> host_draft_tokens = {});
 
  protected:
   // Target model worker

@@ -20,6 +20,7 @@ limitations under the License.
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/macros.h"
@@ -27,13 +28,24 @@ limitations under the License.
 #include "core/framework/eplb/eplb_options.h"
 
 namespace xllm {
+
+struct ParallelArgs;
+
 namespace runtime {
 
-struct Options {
+class Options {
+ public:
+  void validate_startup() const;
+  void validate(std::string_view model_type,
+                const ParallelArgs& parallel_args) const;
+
   PROPERTY(std::string, model_path);
 
   PROPERTY(std::string, model_id);
 
+  PROPERTY(int32_t, random_seed) = -1;
+
+  // Supplied by the master or spawn boundary; empty selects the native model.
   PROPERTY(std::string, model_impl);
 
   PROPERTY(std::string, extension_impl);
@@ -78,9 +90,6 @@ struct Options {
 
   PROPERTY(int32_t, speculative_suffix_max_cached_requests) = -1;
 
-  // enable speculative decode
-  PROPERTY(bool, enable_speculative_decode) = false;
-
   PROPERTY(bool, enable_mtp_draft_body_tp1) = false;
 
   PROPERTY(bool, is_draft_engine) = false;
@@ -120,6 +129,13 @@ struct Options {
   // Context parallelism size
   PROPERTY(int32_t, cp_size) = 1;
 
+  // Zero inherits CP width through ParallelArgs::kv_split_size_effective().
+  PROPERTY(int32_t, kv_split_size) = 1;
+
+  PROPERTY(int32_t, layerwise_split_size) = 1;
+
+  PROPERTY(bool, enable_mm_encoder_dp) = false;
+
   // tensor parallelism size
   // Default set as 1
   PROPERTY(int32_t, tp_size) = 1;
@@ -146,6 +162,8 @@ struct Options {
   // enable chunked prefill.
   PROPERTY(bool, enable_chunked_prefill) = true;
 
+  PROPERTY(bool, enable_json_object_output) = true;
+
   // Flash Communication 1 (FC1) sequence-parallel optimization.
   PROPERTY(bool, enable_flashcomm1) = false;
 
@@ -160,6 +178,8 @@ struct Options {
 
   // the max sequences limit of a batch.
   PROPERTY(int32_t, max_seqs_per_batch) = 256;
+
+  PROPERTY(int32_t, max_concurrent_requests) = 200;
 
   // the max tokens per chunk for request in prefill stage.
   PROPERTY(int32_t, max_tokens_per_chunk_for_prefill) = -1;
@@ -178,9 +198,7 @@ struct Options {
   PROPERTY(std::string, kv_cache_transfer_mode) = "PUSH";
 
   bool kv_push_enabled() const {
-    return enable_disagg_pd() &&
-           (instance_role() == InstanceRole::PREFILL ||
-            instance_role() == InstanceRole::MIX) &&
+    return enable_disagg_pd() && instance_role().can_serve_prefill() &&
            kv_cache_transfer_mode() == "PUSH";
   }
 
@@ -194,11 +212,14 @@ struct Options {
 
   // host block factor, e.g. host block num = host_blocks_factor * hbm block num
   PROPERTY(double, host_blocks_factor) = 0.0;
+  PROPERTY(bool, enable_fabric_host_kv) = false;
+  PROPERTY(bool, enable_fabric_prefill_offload) = true;
 
   // enable kvcache store.
   PROPERTY(bool, enable_kvcache_store) = false;
 
   // store transfer protocol.
+  PROPERTY(std::string, store_backend) = "mooncake";
   PROPERTY(std::string, store_protocol) = "tcp";
 
   PROPERTY(std::string, store_rdma_devices) = "";
@@ -254,14 +275,33 @@ struct Options {
   // if the model supports multiple version or there are multiple models.
   PROPERTY(int64_t, server_idx) = 0;
 
+  // Online timeline profiling backend and trace output directory.
+  PROPERTY(std::string, profile_backend) = "torch";
+
+  PROPERTY(std::string, profile_dir) = "";
+
   // enable CUDA graph/ACL graph for performance optimization
   PROPERTY(bool, enable_graph) = false;
+
+  PROPERTY(bool, enable_torch_compile) = false;
+  PROPERTY(bool, enable_dsa_multi_stream) = false;
+  PROPERTY(bool, enable_fia_decode) = false;
+  // use VMM-backed memory pools for graph captures across shapes
+  PROPERTY(bool, enable_graph_vmm_pool) = true;
+  // Python vision encoder graph policy; offline executors retain eager
+  // encoding.
+  PROPERTY(bool, enable_graph_mm_encoder) = false;
+  PROPERTY(int32_t, mm_encoder_graph_capture_shapes) = 8;
+  // alternate NPU graph slots so input preparation can overlap replay
+  PROPERTY(bool, enable_graph_double_buffer) = true;
   // enable graph-mode decode without padding
   PROPERTY(bool, enable_graph_mode_decode_no_padding) = false;
   // enable piecewise graph for prefill
   PROPERTY(bool, enable_prefill_piecewise_graph) = false;
   // maximum number of tokens for graph execution
   PROPERTY(int32_t, max_tokens_for_graph_mode) = 2048;
+  // maximum per-DP-rank decode batch size for NPU graphs
+  PROPERTY(int32_t, acl_graph_decode_batch_size_limit) = 16;
 
   // max tokens per batch
   PROPERTY(int32_t, max_tokens_per_batch) = 4096;
@@ -270,6 +310,9 @@ struct Options {
   // "auto" (default): KV cache dtype aligns with model dtype (no quantization).
   // "int8": Enables INT8 quantization. Only supported on MLU backend.
   PROPERTY(std::string, kv_cache_dtype) = "auto";
+
+  // Indexer keys use the model dtype ("auto") or int8 with per-token scales.
+  PROPERTY(std::string, indexer_cache_dtype) = "auto";
 };
 
 }  // namespace runtime

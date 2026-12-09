@@ -32,9 +32,7 @@ BaseAttentionImpl::BaseAttentionImpl(int64_t num_heads,
       head_size_(head_size),
       scale_(scale),
       num_kv_heads_(num_kv_heads),
-      sliding_window_(sliding_window) {
-  decode_use_tensor_core_ = false;
-}
+      sliding_window_(sliding_window) {}
 
 AttentionImpl::AttentionImpl(int64_t num_heads,
                              int64_t head_size,
@@ -53,7 +51,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
     KVCache& kv_cache) {
   torch::Tensor output;
   const bool decode_path =
-      !attn_metadata.is_prefill && !attn_metadata.is_chunked_prefill;
+      !attn_metadata.is_prefill() && !attn_metadata.is_chunked_prefill();
   if (decode_path && query.dim() >= 1 && query.numel() > 0 &&
       query.stride(-1) == 1) {
     const auto target_sizes = query.sizes();

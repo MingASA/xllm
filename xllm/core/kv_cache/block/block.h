@@ -32,6 +32,7 @@ limitations under the License.
 namespace xllm {
 
 class BlockManager;
+class PrefixCacheProducer;
 
 // Identity of a KV block's cache role inside a sequence's KVCacheState. Used as
 // the key of the per-sequence block map: the legacy flat attention KV lives
@@ -202,15 +203,30 @@ class Block final {
   uint8_t hash_value_[XXH3_128BITS_HASH_VALUE_LEN];
 };
 
-// Pin transfer aliases beyond their sequence owner's lifetime. Managers must
-// outlive the lease, as they do for ordinary Block aliases.
+// Pin cache aliases through transfer or forward completion. A forward lease
+// can share transfer leases whose callbacks may finish independently.
+// Managers must outlive the lease, as they do for ordinary Block aliases.
 class KVCacheBlockLease final {
  public:
-  explicit KVCacheBlockLease(std::vector<Block> blocks);
+  explicit KVCacheBlockLease(
+      std::vector<Block> blocks,
+      std::vector<std::shared_ptr<KVCacheBlockLease>> retained_leases = {},
+      std::shared_ptr<PrefixCacheProducer> producer = {});
   ~KVCacheBlockLease();
 
+  const std::shared_ptr<PrefixCacheProducer>& prefix_producer() const {
+    return producer_;
+  }
+  void submit_forward();
+  void complete_forward();
+
+  KVCacheBlockLease(const KVCacheBlockLease&) = delete;
+  KVCacheBlockLease& operator=(const KVCacheBlockLease&) = delete;
+
  private:
+  std::shared_ptr<PrefixCacheProducer> producer_;
   std::vector<Block> blocks_;
+  std::vector<std::shared_ptr<KVCacheBlockLease>> retained_leases_;
 };
 
 // equal operator, mainly used for testing

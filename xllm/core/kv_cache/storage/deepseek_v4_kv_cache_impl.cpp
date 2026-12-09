@@ -32,24 +32,13 @@ limitations under the License.
 #include <sstream>
 #include <utility>
 
-#include "core/util/tensor_helper.h"
-
-#if defined(USE_NPU)
-#ifdef TORCH_HIGHER_THAN_PTA6
-#include <torch_npu/csrc/core/npu/NPUFormat.h>
-#include <torch_npu/csrc/framework/OpCommand.h>
-#else
-#include <torch_npu/csrc/aten/NPUNativeFunctions.h>
-#include <torch_npu/csrc/framework/utils/OpPreparation.h>
-#endif
-#endif
-
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/storage/kv_cache_tensor_factory.h"
 #include "core/kv_cache/storage/kv_cache_tensors.h"
+#include "core/util/tensor_helper.h"
 #include "platform/platform.h"
 
 namespace xllm {
@@ -138,24 +127,22 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
       index_cache_(tensors.index_cache),
       indexer_cache_scale_(tensors.indexer_cache_scale),
       swa_cache_(tensors.swa_cache),
-#if defined(USE_MLU)
-      compress_state_(
-          DeepSeekV4StateCache::from_packed(tensors.compress_state,
-                                            tensors.compress_kv_state,
-                                            tensors.compress_score_state)),
-      index_state_(DeepSeekV4StateCache::from_packed(
-          tensors.compress_index_state,
-          tensors.compress_index_kv_state,
-          tensors.compress_index_score_state)),
-#else
-      compress_state_(
-          DeepSeekV4StateCache::from_split(tensors.compress_kv_state,
-                                           tensors.compress_score_state)),
-      index_state_(
-          DeepSeekV4StateCache::from_split(tensors.compress_index_kv_state,
-                                           tensors.compress_index_score_state)),
-#endif
       compressed_block_type_(tensors.compressed_block_type) {
+#if defined(USE_MLU)
+  compress_state_ =
+      DeepSeekV4StateCache::from_packed(tensors.compress_state,
+                                        tensors.compress_kv_state,
+                                        tensors.compress_score_state);
+  index_state_ =
+      DeepSeekV4StateCache::from_packed(tensors.compress_index_state,
+                                        tensors.compress_index_kv_state,
+                                        tensors.compress_index_score_state);
+#else
+  compress_state_ = DeepSeekV4StateCache::from_split(
+      tensors.compress_kv_state, tensors.compress_score_state);
+  index_state_ = DeepSeekV4StateCache::from_split(
+      tensors.compress_index_kv_state, tensors.compress_index_score_state);
+#endif
 }
 
 DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
@@ -208,7 +195,9 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
       const int64_t host_swa_count =
           scale_host_block_count(swa_source_count, factor);
       host_page_aligned_regions_.reserve(1);
-      create_host_tensor(host_group_shape(host_swa_count, n_heads, head_dim),
+      create_host_tensor(create_options,
+                         KVCacheTensorRole::SWA,
+                         host_group_shape(host_swa_count, n_heads, head_dim),
                          create_options.dtype(),
                          &swa_cache_,
                          nullptr);
@@ -218,11 +207,15 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
       const int64_t host_c4_count =
           scale_host_block_count(pool_counts[1], factor);
       host_page_aligned_regions_.reserve(3);
-      create_host_tensor(host_group_shape(host_c4_count, n_heads, head_dim),
+      create_host_tensor(create_options,
+                         KVCacheTensorRole::KEY,
+                         host_group_shape(host_c4_count, n_heads, head_dim),
                          create_options.dtype(),
                          &key_cache_,
                          nullptr);
       create_host_tensor(
+          create_options,
+          KVCacheTensorRole::INDEX,
           host_group_shape(host_c4_count, index_n_heads, index_head_dim),
           cache_policy.index_dtype,
           &index_cache_,
@@ -232,7 +225,9 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
       if (cache_policy.has_indexer_cache_scale) {
         std::vector<int64_t> scale_shape = {host_c4_count, block_size, 1};
         scale_shape.insert(scale_shape.begin() + 1, layer_count);
-        create_host_tensor(scale_shape,
+        create_host_tensor(create_options,
+                           KVCacheTensorRole::INDEX_SCALE,
+                           scale_shape,
                            cache_policy.scale_dtype,
                            &indexer_cache_scale_,
                            nullptr);
@@ -243,7 +238,9 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
       const int64_t host_c128_count =
           scale_host_block_count(pool_counts[2], factor);
       host_page_aligned_regions_.reserve(1);
-      create_host_tensor(host_group_shape(host_c128_count, n_heads, head_dim),
+      create_host_tensor(create_options,
+                         KVCacheTensorRole::KEY,
+                         host_group_shape(host_c128_count, n_heads, head_dim),
                          create_options.dtype(),
                          &key_cache_,
                          nullptr);
@@ -399,8 +396,6 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
       << "DeepSeek V4 block_size must be positive.";
   CHECK_GT(create_options.head_dim(), 0)
       << "DeepSeek V4 head_dim must be positive.";
-  CHECK_GT(create_options.window_size(), 0)
-      << "DeepSeek V4 window_size must be positive.";
 
   const int64_t swa_count = pool_counts[0];
   const int64_t c4_count = pool_counts[1];
@@ -443,7 +438,7 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
         dims, torch::dtype(dtype).device(create_options.device())));
   };
 
-  if (create_options.model_type() == "deepseek_v41") {
+  if (create_options.grouped_kv_reuse()) {
     const int64_t c1_count = pool_counts[1];
     const int64_t c2_count = pool_counts[2];
     const std::vector<int32_t>& kv_source_layer_ids =

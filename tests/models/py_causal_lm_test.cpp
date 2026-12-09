@@ -29,17 +29,15 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/eplb_config.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
-#include "core/framework/model/llm_model_params.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_params_view.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/quantization/quant_args.h"
-#include "core/kv_cache/storage/kv_cache.h"
 #include "core/util/scope_guard.h"
 
 namespace py = pybind11;
@@ -55,22 +53,17 @@ void register_bridge_test_model() {
   py::object module = module_type.attr("ModuleType")(kBridgeTestModule);
   py::dict module_dict =
       py::reinterpret_borrow<py::dict>(module.attr("__dict__"));
-  py::exec(R"(
+  const char* script = R"PY(
 class BridgeTestModel:
-    def __init__(self, config):
-        self.last_caches = None
+    def __init__(self, config, parallel_config, device):
+        self.config = config
+        self.parallel_config = parallel_config
 
     def eval(self):
         return self
 
-    def write_context_kv(self, target_hidden, positions, cache_slots, kv_caches, layer_synchronizer):
-        from xllm.python.attention.backend import normalize_layer_caches
-
-        self.last_caches = kv_caches
-        self.last_swa = normalize_layer_caches(kv_caches)[0].swa
-        return target_hidden
-)",
-           module_dict);
+)PY";
+  py::exec(script, module_dict);
 
   py::module_::import("sys").attr("modules")[kBridgeTestModule] = module;
   py::module_ registry = py::module_::import("xllm.python.registry");
@@ -85,51 +78,6 @@ class BridgeTestModel:
       .attr("MODEL_PLATFORM_SUPPORT")[kBridgeTestModule] = support;
 }
 
-TEST(PyCausalLMMegaMoeCapacityTest, DecodeCoversGraphAndEagerFallbackLayouts) {
-  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
-                /*max_seqs_per_batch=*/16,
-                /*num_speculative_tokens=*/0,
-                /*dp_size=*/1),
-            16);
-  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
-                /*max_seqs_per_batch=*/16,
-                /*num_speculative_tokens=*/0,
-                /*dp_size=*/16),
-            31);
-  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
-                /*max_seqs_per_batch=*/17,
-                /*num_speculative_tokens=*/0,
-                /*dp_size=*/16),
-            32);
-}
-
-TEST(PyCausalLMMegaMoeCapacityTest, SpeculativeDecodeScalesRowsBySpecWidth) {
-  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
-                /*max_seqs_per_batch=*/16,
-                /*num_speculative_tokens=*/3,
-                /*dp_size=*/16),
-            79);
-  EXPECT_EQ(python_mega_moe_max_num_tokens_per_rank(
-                /*max_seqs_per_batch=*/17,
-                /*num_speculative_tokens=*/3,
-                /*dp_size=*/16),
-            128);
-}
-
-TEST(PyCausalLMMegaMoeCapacityTest,
-     Qwen35CoversPrefillAndSpeculativeDecodeWithoutDpGather) {
-  EXPECT_EQ(python_qwen3_5_mega_moe_max_num_tokens_per_rank(
-                /*max_tokens_per_batch=*/4096,
-                /*max_seqs_per_batch=*/256,
-                /*num_speculative_tokens=*/3),
-            4096);
-  EXPECT_EQ(python_qwen3_5_mega_moe_max_num_tokens_per_rank(
-                /*max_tokens_per_batch=*/1024,
-                /*max_seqs_per_batch=*/512,
-                /*num_speculative_tokens=*/4),
-            2560);
-}
-
 // Shared scaffolding for tests that construct a PyCausalLM: registers the
 // dependency-free BridgeTestModel and returns a CPU ModelContext carrying the
 // given model_type (the Python side instantiates BridgeTestModel regardless —
@@ -137,7 +85,9 @@ TEST(PyCausalLMMegaMoeCapacityTest,
 ModelContext make_bridge_model_context(const char* model_type,
                                        ModelArgs model_args = {},
                                        EplbWorkerConfig eplb_config = {},
-                                       int32_t num_speculative_tokens = 0) {
+                                       int32_t num_speculative_tokens = 0,
+                                       std::string speculative_algorithm = {},
+                                       bool is_draft_engine = false) {
   {
     py::gil_scoped_acquire gil;
     // Idempotent, but run the py::exec/registry writes only once across the
@@ -171,68 +121,83 @@ ModelContext make_bridge_model_context(const char* model_type,
       model_args,
       QuantArgs(),
       torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32),
-      num_speculative_tokens);
+      num_speculative_tokens,
+      /*enable_chunked_prefill=*/true,
+      ModelBatchLimits{},
+      /*enable_fia_decode=*/false,
+      is_draft_engine,
+      std::move(speculative_algorithm));
 }
 
 TEST(PyCausalLMConfigBridgeTest,
      PreservesIndependentEplbSnapshotsAcrossContextCopies) {
   EPLBConfig& global_config = EPLBConfig::get_instance();
   const bool previous_enabled = global_config.enable_eplb();
-  const int32_t previous_redundancy = global_config.redundant_experts_num();
-  const bool previous_decode_only = global_config.eplb_use_decode_only_load();
-  ScopeGuard restore_config([&] {
-    global_config.enable_eplb(previous_enabled)
-        .redundant_experts_num(previous_redundancy)
-        .eplb_use_decode_only_load(previous_decode_only);
-  });
-  global_config.enable_eplb(false)
-      .redundant_experts_num(99)
-      .eplb_use_decode_only_load(false);
+  ScopeGuard restore_config(
+      [&] { global_config.enable_eplb(previous_enabled); });
+  global_config.enable_eplb(/*value=*/false);
 
   EplbWorkerConfig enabled_config;
   enabled_config.enabled = true;
-  enabled_config.redundant_experts_num = 3;
-  enabled_config.use_decode_only_load = true;
-  ModelContext context = make_bridge_model_context(
+  const ModelContext context = make_bridge_model_context(
       kBridgeTestModelType, ModelArgs{}, enabled_config);
   const ModelContext copied_context = context;
-  ModelContext quantized_context = copied_context.with_quant_args(QuantArgs{});
-  enabled_config.enabled = false;
-  enabled_config.redundant_experts_num = 0;
-  enabled_config.use_decode_only_load = false;
+  PyCausalLM enabled_model(copied_context.with_quant_args(QuantArgs{}),
+                           kBridgeTestModelType);
 
+  enabled_config.enabled = false;
   ParallelArgs disabled_parallel_args = context.get_parallel_args();
   disabled_parallel_args.eplb_worker_config(enabled_config);
   disabled_parallel_args.eplb_group_ = nullptr;
-  ModelContext disabled_context =
-      context.with_parallel_args(disabled_parallel_args);
-  PyCausalLM enabled_model(quantized_context, kBridgeTestModelType);
-
-  global_config.enable_eplb(true)
-      .redundant_experts_num(77)
-      .eplb_use_decode_only_load(true);
-  PyCausalLM disabled_model(disabled_context, kBridgeTestModelType);
-  global_config.enable_eplb(false)
-      .redundant_experts_num(5)
-      .eplb_use_decode_only_load(false);
-  PyCausalLM copied_model(copied_context, kBridgeTestModelType);
+  global_config.enable_eplb(/*value=*/true);
+  PyCausalLM disabled_model(context.with_parallel_args(disabled_parallel_args),
+                            kBridgeTestModelType);
 
   py::gil_scoped_acquire gil;
-  EXPECT_TRUE(enabled_model.config_dict()["enable_eplb"].cast<bool>());
-  EXPECT_EQ(
-      enabled_model.config_dict()["redundant_experts_num"].cast<int32_t>(), 3);
-  EXPECT_TRUE(
-      enabled_model.config_dict()["eplb_use_decode_only_load"].cast<bool>());
-  EXPECT_FALSE(disabled_model.config_dict()["enable_eplb"].cast<bool>());
-  EXPECT_EQ(
-      disabled_model.config_dict()["redundant_experts_num"].cast<int32_t>(), 0);
-  EXPECT_FALSE(
-      disabled_model.config_dict()["eplb_use_decode_only_load"].cast<bool>());
-  EXPECT_TRUE(copied_model.config_dict()["enable_eplb"].cast<bool>());
-  EXPECT_EQ(copied_model.config_dict()["redundant_experts_num"].cast<int32_t>(),
-            3);
-  EXPECT_TRUE(
-      copied_model.config_dict()["eplb_use_decode_only_load"].cast<bool>());
+  EXPECT_TRUE(enabled_model.python_model()
+                  .attr(/*key=*/"config")[/*key=*/"enable_eplb"]
+                  .cast<bool>());
+  EXPECT_FALSE(disabled_model.python_model()
+                   .attr(/*key=*/"config")[/*key=*/"enable_eplb"]
+                   .cast<bool>());
+}
+
+TEST(PyCausalLMConfigBridgeTest, PreservesDsaMultiStreamAcrossContextCopies) {
+  ExecutionConfig& global_config = ExecutionConfig::get_instance();
+  const bool previous_enabled = global_config.enable_dsa_multi_stream();
+  ScopeGuard restore_config(
+      [&] { global_config.enable_dsa_multi_stream(previous_enabled); });
+
+  for (const bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    global_config.enable_dsa_multi_stream(!enabled);
+    ModelContext context = make_bridge_model_context(kBridgeTestModelType);
+    context.set_enable_dsa_multi_stream(enabled);
+    const ModelContext copied_context = context;
+    const ModelContext parallel_context =
+        copied_context.with_parallel_args(context.get_parallel_args());
+    const ModelContext quantized_context =
+        parallel_context.with_quant_args(QuantArgs{});
+    context.set_enable_dsa_multi_stream(!enabled);
+
+    PyCausalLM model(quantized_context, kBridgeTestModelType);
+    global_config.enable_dsa_multi_stream(enabled);
+    py::gil_scoped_acquire gil;
+    EXPECT_EQ(model.python_model()
+                  .attr(/*key=*/"config")[/*key=*/"enable_dsa_multi_stream"]
+                  .cast<bool>(),
+              enabled);
+  }
+
+  global_config.enable_dsa_multi_stream(/*value=*/true);
+  const ModelContext default_context =
+      make_bridge_model_context(kBridgeTestModelType);
+  PyCausalLM default_model(default_context, kBridgeTestModelType);
+  global_config.enable_dsa_multi_stream(/*value=*/false);
+  py::gil_scoped_acquire gil;
+  EXPECT_FALSE(default_model.python_model()
+                   .attr(/*key=*/"config")[/*key=*/"enable_dsa_multi_stream"]
+                   .cast<bool>());
 }
 
 TEST(PyCausalLMPoolingTest,
@@ -289,12 +254,10 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
   };
   const WindowCase cases[] = {
       {"dflash2", std::nullopt, 8, false},
-      {"dflash2", true, 8, false},
       {"dflash2", false, 8, false},
       {"dflash2", std::nullopt, 8, true},
       {"dflash2", false, 8, true},
       {"dspark", std::nullopt, 8, true},
-      {"dspark", true, 8, true},
       {"dspark", false, 8, true},
       {"dspark", std::nullopt, std::nullopt, true},
       {"dspark", std::nullopt, 0, true},
@@ -338,9 +301,11 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
     }
     ModelArgs args;
     ASSERT_TRUE(load_hf_model_args(model_path, /*backend=*/"llm", &args));
-    const bool expected_enabled = test.enabled.value_or(
-        !draft_type.empty() && test.window.value_or(0) > 0);
-    EXPECT_EQ(args.use_sliding_window(), expected_enabled);
+    const int32_t expected_window =
+        test.enabled.value_or(/*default_value=*/true)
+            ? test.window.value_or(/*default_value=*/0)
+            : 0;
+    EXPECT_EQ(args.sliding_window(), expected_window);
     if (draft_type.empty()) {
       continue;
     }
@@ -351,59 +316,24 @@ TEST(PyCausalLMConfigBridgeTest, PreservesBlockDraftWindowEnablement) {
         make_bridge_model_context(model_type,
                                   std::move(args),
                                   {},
-                                  /*num_speculative_tokens=*/3);
+                                  /*num_speculative_tokens=*/3,
+                                  draft_type,
+                                  /*is_draft_engine=*/true);
     PyCausalLM model(context, kBridgeTestModelType);
     py::gil_scoped_acquire gil;
     const char* module = is_dflash2 ? "xllm.python.models.qwen3_dflash2"
                                     : "xllm.python.models.qwen3_dspark";
     const char* config_class =
         is_dflash2 ? "DFlash2Qwen3Config" : "Qwen3DSparkConfig";
-    py::object python_config = py::module_::import(module)
-                                   .attr(config_class)
-                                   .attr("from_dict")(model.config_dict());
-    const int32_t expected_window =
-        expected_enabled ? test.window.value_or(0) : 0;
+    py::object python_config =
+        py::module_::import(module)
+            .attr(config_class)
+            .attr(/*key=*/"from_dict")(
+                model.python_model().attr(/*key=*/"config"),
+                model.python_model().attr(/*key=*/"parallel_config"));
     EXPECT_EQ(python_config.attr("sliding_window").cast<int32_t>(),
               expected_window);
-    if (is_dflash2 && expected_window == 0) {
-      EXPECT_THROW(python_config.attr("validate")(), py::error_already_set);
-    } else {
-      python_config.attr("validate")();
-    }
   }
-}
-
-TEST(PyCausalLMContextKVBridgeTest, PassesSwaCacheAsSixthPythonSlot) {
-  ModelContext context = make_bridge_model_context(kBridgeTestModelType);
-  PyCausalLM model(context);
-
-  DeepSeekV4KVCacheTensors cache_tensors;
-  cache_tensors.swa_cache =
-      torch::arange(8, torch::kFloat32).reshape({1, 2, 1, 4});
-  std::vector<KVCache> kv_caches;
-  kv_caches.emplace_back(cache_tensors);
-
-  torch::Tensor target_hidden = torch::ones({2, 4}, torch::kFloat32);
-  torch::Tensor positions = torch::tensor({0, 1}, torch::kLong);
-  torch::Tensor cache_slots = torch::tensor({0, 1}, torch::kLong);
-  LlmModelParams params_owner;
-  ModelParamsView input_params(params_owner);
-  ModelOutput output = model.write_context_kv(
-      target_hidden, positions, cache_slots, kv_caches, input_params);
-
-  ASSERT_TRUE(output.hidden_states.defined());
-  EXPECT_TRUE(torch::equal(output.hidden_states, target_hidden));
-
-  py::gil_scoped_acquire gil;
-  py::list python_caches = model.python_model().attr("last_caches");
-  ASSERT_EQ(py::len(python_caches), 1);
-  py::tuple layer_cache = python_caches[0].cast<py::tuple>();
-  ASSERT_EQ(py::len(layer_cache), 20);
-  py::object bridged_swa = model.python_model().attr("last_swa");
-  EXPECT_TRUE(bridged_swa.is(layer_cache[5]));
-  EXPECT_EQ(
-      bridged_swa.attr("data_ptr")().cast<std::uintptr_t>(),
-      reinterpret_cast<std::uintptr_t>(cache_tensors.swa_cache.data_ptr()));
 }
 
 }  // namespace

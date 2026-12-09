@@ -19,20 +19,17 @@ from __future__ import annotations
 import itertools
 import math
 from collections import OrderedDict
-from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from xllm.python.layers import ColumnParallelLinear
-from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, load_causal_lm_weights
-from xllm.python.models.base import PyModelBase
+from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike, load_causal_lm_weights
+from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
 from xllm.python.models.qwen2 import Qwen2Config, Qwen2Model
-
-if TYPE_CHECKING:
-    from xllm_weight_loader import StateDict
 
 
 class Conv2dSubsampling(nn.Module):
@@ -322,7 +319,7 @@ class JoyaiASRForConditionalGeneration(PyModelBase):
     model: Qwen2Model
     lm_head: ColumnParallelLinear
 
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
 
         encoder_cfg = {
@@ -334,10 +331,9 @@ class JoyaiASRForConditionalGeneration(PyModelBase):
             "pe_maxlen": int(config.get("mm_audio_pe_maxlen", 5000)),
             "downsample_rate": int(config.get("mm_audio_downsample_rate", 2)),
         }
-        self.text_cfg = Qwen2Config.from_dict(config)
+        self.text_cfg = Qwen2Config.from_dict(config, parallel_config)
 
-        dtype = self.resolve_dtype(config.get("dtype") or config.get("torch_dtype"))
-        device = torch.device(config.get("device", "cuda"))
+        dtype = self.text_cfg.dtype
         self.dtype = dtype
         self.device = device
 
@@ -362,7 +358,7 @@ class JoyaiASRForConditionalGeneration(PyModelBase):
         tp = self.text_cfg.tp_size
         if tp <= 0 or self.text_cfg.vocab_size % tp != 0:
             raise ValueError("Audio LLM vocab_size must be divisible by a positive tp_size")
-        self.model = Qwen2Model(self.text_cfg, dtype, device)
+        self.model = Qwen2Model(self.text_cfg, device)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.lm_head = ColumnParallelLinear(
             self.text_cfg.hidden_size,
             self.text_cfg.vocab_size // tp,
@@ -496,35 +492,31 @@ class JoyaiASRForConditionalGeneration(PyModelBase):
         video_embeds: torch.Tensor | None = None,
         audio_embeds: torch.Tensor | None = None,
         audio_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> MultimodalEmbeddings:
         """Use the chunk mask; audio pad IDs can also occur as ordinary text."""
         inputs_embeds: torch.Tensor = self.model.embed_tokens(input_ids)
 
         if audio_embeds is None:
-            return inputs_embeds
+            return MultimodalEmbeddings(inputs_embeds)
 
         if audio_mask is None:
             raise ValueError("audio_embeds requires the executor's chunk scatter mask")
         num_mask_rows = int(audio_mask.sum().item())
         if num_mask_rows == 0:
             # A chunk may contain only the text gap before CTC pads.
-            return inputs_embeds
+            return MultimodalEmbeddings(inputs_embeds)
         if num_mask_rows != audio_embeds.size(0):
             raise ValueError(f"audio scatter mask rows ({num_mask_rows}) != audio embeds rows ({audio_embeds.size(0)})")
         inputs_embeds[audio_mask] = audio_embeds.to(inputs_embeds.dtype)
-        return inputs_embeds
+        return MultimodalEmbeddings(inputs_embeds)
 
-    def load_weights(
-        self,
-        state_dicts: list[StateDict],
-        tp_rank: int,
-        tp_size: int,
-    ) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         encoder_weights = ScopedWeightLoader(state_dicts)
-        self._load_encoder_weights(encoder_weights)
+        for prefix, module in (("encoder.", self.encoder), ("encoder_projector.", self.encoder_projector)):
+            module.load_state_dict({name: encoder_weights.get_tensor(prefix + name) for name in module.state_dict()})
         if self.ctc_enable:
             self._load_ctc_weights(encoder_weights)
-        ctx = ParallelLoadContext(tp_rank, tp_size)
+        ctx = ParallelLoadContext(self.text_cfg.tp_rank, self.text_cfg.tp_size)
         llm_weights = ScopedWeightLoader(state_dicts, src_prefixes=("llm.model.", "llm.", "model.", ""))
         load_causal_lm_weights(
             self.model,
@@ -532,14 +524,6 @@ class JoyaiASRForConditionalGeneration(PyModelBase):
             llm_weights,
             ctx,
             tie_word_embeddings=self.text_cfg.tie_word_embeddings,
-        )
-
-    def _load_encoder_weights(self, weights: ScopedWeightLoader) -> None:
-        self.encoder.load_state_dict(
-            {name: weights.get_tensor("encoder." + name) for name in self.encoder.state_dict()}
-        )
-        self.encoder_projector.load_state_dict(
-            {name: weights.get_tensor("encoder_projector." + name) for name in self.encoder_projector.state_dict()}
         )
 
     def _load_ctc_weights(self, weights: ScopedWeightLoader) -> None:

@@ -21,7 +21,7 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/framework/config/scheduler_config.h"
-#include "framework/block/block_manager_pool.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "framework/request/incremental_decoder.h"
 #include "request.h"
 #include "request_state.h"
@@ -58,7 +58,6 @@ Sequence MakeSequence(size_t index, const std::vector<int32_t>& prompt_tokens) {
   params.skip_special_tokens = true;
   params.streaming = false;
   params.enable_schedule_overlap = false;
-  params.bos_token_id = 0;
   params.request_id = "cached_tokens_test";
   params.sampling_param = &sampling_param;
   params.stopping_checker = &stopping_checker;
@@ -102,21 +101,15 @@ std::shared_ptr<Request> MakeRequest(
       "cached-tokens-test", "", "", std::move(state));
 }
 
-void EvictPrefixCache(BlockManagerPool& pool,
-                      const BlockManagerPool::Options& options) {
-  int32_t dp_rank = 0;
-  pool.allocate((options.num_blocks() - 1) * options.block_size(), dp_rank);
-}
-
 TEST(RequestCachedTokensTest, RecordsCachedTokensFromPrefixCache) {
   ScopedValue<int32_t> max_seqs_guard(
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
   options.max_seqs_per_batch(1024);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   {
     // Populate prefix cache via a standalone sequence.
@@ -136,19 +129,17 @@ TEST(RequestCachedTokensTest, RecordsCachedTokensFromPrefixCache) {
     request->record_num_prefix_cache_tokens();
     EXPECT_EQ(request->num_prefix_cache_tokens(), 8u);
   }
-
-  EvictPrefixCache(pool, options);
 }
 
 TEST(RequestCachedTokensTest, CachedTokensSurvivesKVBlockRelease) {
   ScopedValue<int32_t> max_seqs_guard(
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
   options.max_seqs_per_batch(1024);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   std::shared_ptr<Request> request;
   {
@@ -172,18 +163,16 @@ TEST(RequestCachedTokensTest, CachedTokensSurvivesKVBlockRelease) {
     // The recorded value on Request must survive the release.
     EXPECT_EQ(request->num_prefix_cache_tokens(), 8u);
   }
-
-  EvictPrefixCache(pool, options);
 }
 
 TEST(RequestCachedTokensTest, ZeroWhenPrefixCacheDisabled) {
   ScopedValue<int32_t> max_seqs_guard(
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       false);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   auto request = MakeRequest({1, 2, 3, 4, 5, 6, 7, 8, 9});
   auto* seq = request->sequences()[0].get();
@@ -197,11 +186,11 @@ TEST(RequestCachedTokensTest, RecordIsIdempotentWithMaxSemantics) {
   ScopedValue<int32_t> max_seqs_guard(
       &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
 
-  BlockManagerPool::Options options;
+  KVCacheManager::Options options;
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
   options.max_seqs_per_batch(1024);
-  BlockManagerPool pool(options, /*dp_size=*/1);
+  KVCacheManager pool(options, /*dp_size=*/1);
 
   std::shared_ptr<Request> request;
   {
@@ -223,8 +212,6 @@ TEST(RequestCachedTokensTest, RecordIsIdempotentWithMaxSemantics) {
     request->record_num_prefix_cache_tokens();
     EXPECT_EQ(request->num_prefix_cache_tokens(), 8u);
   }
-
-  EvictPrefixCache(pool, options);
 }
 
 TEST(RequestCachedTokensTest, AdmissionRecordsFinalMaximumOnlyOnce) {

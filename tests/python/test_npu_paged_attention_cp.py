@@ -20,7 +20,9 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from xllm.python import kernels
 from xllm.python.attention import npu_paged_attention
+from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import (  # noqa: E402
     NpuPagedAttentionBackend,
     _build_stable_sfa_page_layout,
@@ -63,13 +65,7 @@ def test_mla_index_context_accepts_decode_graph_static_metadata() -> None:
     backend._block_table_i32 = torch.arange(2, dtype=torch.int32).view(2, 1)
     backend._mla_actual_seq_q = torch.arange(1, 3, dtype=torch.int32)
     backend._mla_actual_seq_kv = torch.arange(1, 3, dtype=torch.int32)
-    backend._kv_caches = [
-        SimpleNamespace(
-            index=torch.zeros(2, 1, 1),
-            index_scale=None,
-            kpool_tail=None,
-        )
-    ]
+    backend._kv_caches = [LayerCache(key=None, value=None, index=torch.zeros(2, 1, 1))]
     backend._kpool_cache_triton_compatible = (False,)
 
     with patch(
@@ -229,17 +225,15 @@ def test_stable_sfa_layout_handles_multiple_sequences_and_invalid_tail() -> None
         ([0], [-1], 2, 0, "KV length must be at least the query length"),
     ],
 )
-def test_cp_context_rejects_invalid_metadata_before_native_op(
+def test_cp_context_rejects_invalid_metadata(
     query_lengths: list[int],
     kv_lengths: list[int],
     cp_size: int,
     cp_rank: int,
     message: str,
 ) -> None:
-    with patch.object(torch.ops.xllm_ops, "build_cp_context", create=True) as native_op:
-        with pytest.raises(ValueError, match=message):
-            build_cp_context(query_lengths, kv_lengths, cp_size, cp_rank, torch.device("cpu"))
-        native_op.assert_not_called()
+    with pytest.raises(ValueError, match=message):
+        build_cp_context(query_lengths, kv_lengths, cp_size, cp_rank, torch.device("cpu"))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -274,10 +268,9 @@ def test_build_cp_context_materializes_mla_segment_lengths_on_device() -> None:
     device = torch.device("cpu")
 
     with patch.object(
-        torch.ops.xllm_ops,
+        torch.ops.xllm_kernel,
         "build_cp_context",
         return_value=op_result,
-        create=True,
     ):
         context = build_cp_context([2, 3], [4, 5], 2, 0, device)
 
@@ -322,6 +315,7 @@ def test_materialization_rejects_incomplete_owner_distribution() -> None:
 
 def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
     backend = object.__new__(NpuPagedAttentionBackend)
+    backend.scale = 1.0
     backend._metadata = SimpleNamespace(
         has_kv_shard=False,
         kv_split_size=1,
@@ -338,7 +332,7 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
     q_latent = torch.zeros(4, 1, 2)
     k_latent = torch.ones(4, 1, 2)
     topk = torch.arange(4, dtype=torch.int32).view(4, 1)
-    layer = SimpleNamespace(layer_id=0, qk_rope_head_dim=0, supports_cp_nope_prefill=True)
+    layer = SimpleNamespace(layer_id=0, supports_cp_nope_prefill=True)
 
     with (
         patch(
@@ -346,7 +340,7 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
             return_value=SimpleNamespace(cp_context=cp_context),
         ),
         patch.object(npu_paged_attention, "reshape_paged_cache") as reshape,
-        patch.object(backend, "_mla_sparse", return_value=torch.ones_like(q_latent)) as sparse,
+        patch.object(kernels, "sparse_flash_attention_out", return_value=torch.ones_like(q_latent)) as sparse,
     ):
         output = backend.execute_mla(q_latent, None, k_latent, None, layer, topk)
 
@@ -358,11 +352,11 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
         nope_cache,
     )
     sparse_args = sparse.call_args.args
-    assert sparse_args[1] is None
-    assert sparse_args[3] is None
-    assert sparse_args[5] is backend._block_table_i32
-    assert sparse_args[6] is actual_seq_q
-    assert sparse_args[7] is actual_seq_kv
+    assert sparse_args[7] is None
+    assert sparse_args[8] is None
+    assert sparse_args[4] is backend._block_table_i32
+    assert sparse_args[5] is actual_seq_q
+    assert sparse_args[6] is actual_seq_kv
     torch.testing.assert_close(output, torch.ones_like(q_latent))
 
 
@@ -371,6 +365,8 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
     has_kv_shard: bool,
 ) -> None:
     backend = object.__new__(NpuPagedAttentionBackend)
+    backend._mla_cp_block_tables = {}
+    backend.scale = 1.0
     backend._metadata = SimpleNamespace(
         has_kv_shard=has_kv_shard,
         kv_split_size=1,
@@ -414,8 +410,8 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
         ),
         patch.object(npu_paged_attention, "reshape_paged_cache"),
         patch.object(
-            backend,
-            "_mla_sparse",
+            kernels,
+            "sparse_flash_attention_out",
             side_effect=lambda query, *_args: torch.ones_like(query),
         ) as sparse,
     ):
@@ -441,14 +437,74 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
     assert sparse.call_count == 2
     sparse_args = sparse.call_args_list[0].args
     torch.testing.assert_close(
-        sparse_args[5],
+        sparse_args[4],
         torch.tensor([[0, 1], [0, 1], [2, 3]], dtype=torch.int32),
     )
     for call in sparse.call_args_list:
-        assert call.args[6] is q_cu_seqlens_tensor
-        assert call.args[7] is segment_kv_seq_lens_tensor
-        assert call.args[6].data_ptr() == q_cu_seqlens_tensor.data_ptr()
-        assert call.args[7].data_ptr() == segment_kv_seq_lens_tensor.data_ptr()
+        assert call.args[5] is q_cu_seqlens_tensor
+        assert call.args[6] is segment_kv_seq_lens_tensor
     for output in outputs:
         torch.testing.assert_close(output[cp_context.query_index], torch.ones(5, 1, 2))
         torch.testing.assert_close(output[2], torch.zeros(1, 2))
+
+
+@pytest.mark.parametrize("width", [1, 3, 8])
+@pytest.mark.parametrize("prepared", [False, True], ids=["eager", "graph"])
+def test_mla_uses_each_steps_query_layout_without_prefill_flags(width: int, prepared: bool) -> None:
+    backend = NpuPagedAttentionBackend(2, 1, 8, 0.125, 0, True, torch.device("cpu"), torch.float32)
+    cache = torch.zeros(4, 128, 1, 8)
+    backend.bind_kv_caches([LayerCache(cache, cache)])
+    for query_width in (width, 1, width):
+        metadata = StaticGraphAttentionMetadata(
+            slot_mapping=torch.full((2 * query_width,), -1, dtype=torch.int32),
+            paged_kv_indptr=torch.tensor([0, 1, 2], dtype=torch.int32),
+            paged_kv_indices=torch.tensor([1, 2], dtype=torch.int32),
+            paged_kv_last_page_len=torch.tensor([32, 64], dtype=torch.int32),
+            q_seq_lens=torch.full((2,), query_width, dtype=torch.int32),
+            q_cu_seq_lens=torch.tensor([0, query_width, 2 * query_width], dtype=torch.int32),
+            q_cu_seq_lens_host_values=[query_width, 2 * query_width],
+            kv_seq_lens=torch.tensor([32, 64], dtype=torch.int32),
+            kv_seq_lens_host_values=[32, 64],
+            block_table=torch.tensor([[1], [2]], dtype=torch.int32),
+            max_query_len=query_width,
+        )
+        if prepared:
+            metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
+        backend.prepare(metadata, graph_mode=prepared)
+        assert backend._mla_actual_seq_q.tolist() == [query_width, 2 * query_width]
+        assert backend._mla_actual_seq_q_host == [query_width, 2 * query_width]
+        assert backend._mla_max_seqlen_q == query_width
+    if prepared:
+        metadata.is_chunked_prefill = True
+        metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
+        with pytest.raises(ValueError, match="requires decode"):
+            backend.prepare(metadata, graph_mode=True)
+
+
+@pytest.mark.parametrize("separate_rope", [False, True])
+def test_mla_request_attention_checks_kernel_capability(separate_rope: bool) -> None:
+    backend = NpuPagedAttentionBackend(2, 1, 8, 0.125, 0, True, torch.device("cpu"), torch.float32)
+    backend._mla_actual_seq_q_host = [3, 6]
+    backend._mla_actual_seq_kv = torch.tensor([4, 7], dtype=torch.int32)
+    query = torch.zeros(6, 2, 8)
+    query_rope = torch.zeros(6, 2, 4)
+    cache = torch.zeros(4, 8, 1, 8)
+    rope_cache = torch.zeros(4, 8, 1, 4)
+    block_table = torch.tensor([[1], [2]], dtype=torch.int32)
+    layer = Attention(num_heads=2, num_kv_heads=1, head_dim=8, scale=0.125, sliding_window=0, layer_id=0)
+    with patch.object(backend, "_fia_with_rope", return_value=(query, None)) as kernel:
+        if not separate_rope:
+            backend._fia_with_rope = None
+            with pytest.raises(RuntimeError, match="separate RoPE support"):
+                backend._mla_block_fia_v2(query, query_rope, cache, rope_cache, block_table, layer)
+            kernel.assert_not_called()
+            return
+        assert backend._mla_block_fia_v2(query, query_rope, cache, rope_cache, block_table, layer) is query
+    mask = kernel.call_args.kwargs["atten_mask"]
+    assert mask.shape == (2, 1, 3, 8)
+    assert not mask[0, :, :, :4].any()
+    assert mask[0, :, :, 4:].all()
+    assert not mask[1, :, :, :7].any()
+    assert mask[1, :, :, 7:].all()
+    assert kernel.call_args.kwargs["actual_seq_lengths"] == [3, 6]
+    assert kernel.call_args.kwargs["actual_seq_lengths_kv"] == [8, 8]

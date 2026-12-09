@@ -85,7 +85,8 @@ class DeepseekV4ModelImpl final
   explicit DeepseekV4ModelImpl(const ModelContext& context)
       : LlmModelImplBase<layer::DeepseekV4DecoderLayer>(
             context.get_model_args()),
-        is_aux_hidden_capture_enabled_(context.num_speculative_tokens() > 0) {
+        is_aux_hidden_capture_enabled_(!context.is_draft_engine() &&
+                                       context.num_speculative_tokens() > 0) {
     const ModelArgs& model_args = context.get_model_args();
     const torch::TensorOptions options = context.get_tensor_options();
     const ParallelArgs& parallel_args = context.get_parallel_args();
@@ -99,7 +100,7 @@ class DeepseekV4ModelImpl final
         register_module("embed_tokens", layer::WordEmbedding(context));
 
     hc_mult_ = model_args.hc_mult();
-    window_size_ = model_args.window_size();
+    sliding_window_ = model_args.sliding_window();
 
     num_heads_ = model_args.n_heads();
     dp_local_tp_size_ = std::max<int64_t>(parallel_args.tp_size(), 1);
@@ -145,7 +146,7 @@ class DeepseekV4ModelImpl final
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) override {
+                      const ModelParams& input_params) override {
     torch::NoGradGuard no_grad;
     const bool is_empty_dp_rank = input_params.meta.q_max_seq_len == 0 ||
                                   input_params.meta.num_sequences == 0 ||
@@ -172,10 +173,10 @@ class DeepseekV4ModelImpl final
 
     const bool mlu_graph_forward = deepseek_v4_uses_mlu_graph(input_params);
 
-    ModelParamsView modified_input_params = input_params.clone().view();
+    ModelParams modified_input_params = input_params.clone();
     if (is_empty_dp_rank && !mlu_graph_forward) {
       layer::fill_dsv4_empty_dp_params(
-          modified_input_params, group_infos_, window_size_);
+          modified_input_params, group_infos_, sliding_window_);
     }
     std::vector<int32_t>& dp_token_nums =
         modified_input_params.parallel.dp_global_token_nums;
@@ -191,7 +192,7 @@ class DeepseekV4ModelImpl final
                                                   positions,
                                                   caches_info_,
                                                   group_infos_,
-                                                  window_size_));
+                                                  sliding_window_));
     }
     layer::AttentionMetadata& attn_metadata =
         *(modified_input_params.attn_metadata);
@@ -288,14 +289,14 @@ DeepseekV4Base::create_graph_forward_metadata_state() {
 void DeepseekV4Base::prepare_graph_forward_metadata(
     ModelGraphMetadataState* state,
     const torch::Tensor& positions,
-    ModelParamsView& input_params) {
+    ModelParams& input_params) {
   CHECK(state != nullptr)
       << "DeepSeek V4 MLU graph metadata state must be initialized";
   auto* dsv4_state = dynamic_cast<DeepseekV4GraphMetadataState*>(state);
   CHECK(dsv4_state != nullptr)
       << "DeepSeek V4 MLU received incompatible graph metadata state";
 
-  auto modified_input_params = input_params.clone().view();
+  auto modified_input_params = input_params.clone();
   auto& dp_token_nums = modified_input_params.parallel.dp_global_token_nums;
   std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
 
@@ -305,7 +306,7 @@ void DeepseekV4Base::prepare_graph_forward_metadata(
                                           positions,
                                           caches_info_,
                                           group_infos_,
-                                          window_size_));
+                                          sliding_window_));
   if (!attn_metadata->dsa_metadata) {
     input_params.attn_metadata = attn_metadata;
     return;
@@ -344,7 +345,7 @@ class DeepseekV4ForCausalLMImpl final
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
-                                      ModelParamsView& input_params) {
+                                      ModelParams& input_params) {
     this->model_->prepare_graph_forward_metadata(
         state, positions, input_params);
   }
@@ -407,7 +408,9 @@ inline void load_deepseek_v4_model_args(const JsonReader& json,
 
   LOAD_ARG(compress_ratios, "compress_ratios");
   LOAD_ARG_OR(compress_rope_theta, "compress_rope_theta", 160000.0f);
-  LOAD_ARG_OR(window_size, "window_size", 128);
+  LOAD_SLIDING_WINDOW(/*enabled_default_window=*/std::nullopt,
+                      /*window_keys=*/{"window_size", "sliding_window"},
+                      /*default_window=*/128);
 
   LOAD_ARG_OR(n_routed_experts, "n_routed_experts", 256);
   LOAD_ARG_OR(n_activated_experts, "n_activated_experts", 6);
@@ -492,9 +495,9 @@ inline void validate_deepseek_v4_args(const ModelArgs& args,
         << "deepseek_v4 config effective compress_ratios[" << layer_id
         << "] must be one of 1/4/128, got " << effective_ratio;
   }
-  CHECK_GT(args.window_size(), 0)
+  CHECK_GT(args.sliding_window(), 0)
       << "deepseek_v4 config window_size must be > 0, got "
-      << args.window_size();
+      << args.sliding_window();
   CHECK_GT(args.n_routed_experts(), 0)
       << "deepseek_v4 config n_routed_experts must be > 0, got "
       << args.n_routed_experts();

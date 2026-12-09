@@ -22,27 +22,30 @@ limitations under the License.
 #include <memory>
 #include <string>
 
-#include "core/framework/block/block_manager_pool.h"
-#include "core/framework/block/composite_block_manager.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/events/kv_cache_event_publisher.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 
 namespace {
 
-class FixtureBlockManagerPool final : public xllm::BlockManagerPool {
+class FixtureKVCacheManager final : public xllm::KVCacheManager {
  public:
-  explicit FixtureBlockManagerPool(const Options& options)
-      : BlockManagerPool(options, /*dp_size=*/2) {}
+  explicit FixtureKVCacheManager(const Options& options)
+      : KVCacheManager(options, /*dp_size=*/2) {}
 
   xllm::BlockManager* device(int32_t rank) {
-    auto* composite =
-        static_cast<xllm::CompositeBlockManager*>(block_managers_[rank].get());
-    return composite->leaf_entries().at(xllm::BlockType::KV).leaf.get();
+    auto* composite = &device_blocks_->at(rank);
+    return composite->leaf_entries().at(xllm::BlockType::KV).leaf;
   }
 
   bool publisher_healthy() const {
     return event_publisher_ && event_publisher_->healthy();
+  }
+
+  const std::shared_ptr<xllm::KVCacheEventJournal>& event_journal() const {
+    return options_.event_journal();
   }
 
   void stop_publisher() { event_publisher_.reset(); }
@@ -56,16 +59,16 @@ int main(int argc, char** argv) {
       << "Expected publisher configuration JSON and optional --pool";
   auto journal = std::make_shared<xllm::KVCacheEventJournal>();
   std::unique_ptr<xllm::KVCacheEventPublisher> publisher;
-  std::unique_ptr<FixtureBlockManagerPool> target_pool;
-  std::unique_ptr<FixtureBlockManagerPool> draft_pool;
+  std::unique_ptr<FixtureKVCacheManager> target_pool;
+  std::unique_ptr<FixtureKVCacheManager> draft_pool;
   if (argc == 3) {
     // Keep global reporting enabled while the draft receives no event config.
     xllm::KVCacheConfig::get_instance().kv_events_config(argv[1]);
-    xllm::BlockManagerPool::Options options;
+    xllm::KVCacheManager::Options options;
     options.num_blocks(64).block_size(2).model_id("fixture").kv_events_config(
         argv[1]);
-    target_pool = std::make_unique<FixtureBlockManagerPool>(options);
-    journal = target_pool->options().event_journal();
+    target_pool = std::make_unique<FixtureKVCacheManager>(options);
+    journal = target_pool->event_journal();
   } else {
     publisher = std::make_unique<xllm::KVCacheEventPublisher>(
         journal, nlohmann::json::parse(argv[1]), "fixture", /*dp_size=*/2);
@@ -114,22 +117,21 @@ int main(int argc, char** argv) {
     }
     if (operation == "create_draft") {
       CHECK(target_pool != nullptr);
-      xllm::BlockManagerPool::Options options;
+      xllm::KVCacheManager::Options options;
       options.num_blocks(64)
           .block_size(2)
           .model_id("draft")
           .enable_prefix_cache(command.value("prefix_cache", true));
-      draft_pool = std::make_unique<FixtureBlockManagerPool>(options);
+      draft_pool = std::make_unique<FixtureKVCacheManager>(options);
       xllm::BlockManager* draft = draft_pool->device(0);
       std::vector<xllm::Block> blocks = draft->allocate(1);
       CHECK_EQ(blocks.size(), 1);
       draft->cache(std::vector<int32_t>{700, 701}, blocks);
       draft->deallocate(blocks);
-      std::cout << nlohmann::json(
-                       {{"draft_journal_attached",
-                         draft_pool->options().event_journal() != nullptr},
-                        {"draft_publisher_healthy",
-                         draft_pool->publisher_healthy()}})
+      std::cout << nlohmann::json({{"draft_journal_attached",
+                                    draft_pool->event_journal() != nullptr},
+                                   {"draft_publisher_healthy",
+                                    draft_pool->publisher_healthy()}})
                        .dump()
                 << std::endl;
       continue;

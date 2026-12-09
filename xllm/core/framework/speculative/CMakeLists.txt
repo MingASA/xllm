@@ -7,35 +7,24 @@ cc_library(
     draft_config.h
     draft_vocab_mapping.h
     rejection_sampler.h
-    mtp_async_input_builder.h
-    mtp_async_state.h
     mtp_json_object_state.h
-    draft_extend_input.h
     embedding_cache.h
     metrics.h
-    verify_layout.h
-    spec_verify.h
   SRCS
     draft_config.cpp
     draft_vocab_mapping.cpp
     rejection_sampler.cpp
-    mtp_async_input_builder.cpp
-    mtp_async_state.cpp
-    draft_extend_input.cpp
     embedding_cache.cpp
     metrics.cpp
-    verify_layout.cpp
-    spec_verify.cpp
   DEPS
     Threads::Threads
     torch
     $<$<BOOL:${USE_NPU}>:torch_npu>
     :common
+    :config
     :util
     :sampler
     :json_object_grammar
-    :common_layers
-    $<$<BOOL:${USE_NPU}>:xllm_ops>
     glog::glog
     nlohmann_json::nlohmann_json
     proto::xllm_proto

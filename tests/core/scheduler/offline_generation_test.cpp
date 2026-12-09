@@ -24,7 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/distributed_runtime/engine.h"
-#include "core/framework/config/kv_cache_config.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/scheduler/continuous_scheduler.h"
 
 namespace xllm {
@@ -40,17 +40,13 @@ class TestTokenizer final : public Tokenizer {
 class FiniteGenerationEngine final : public Engine {
  public:
   explicit FiniteGenerationEngine(bool overlap) : overlap_(overlap) {
-    BlockManagerPool::Options options;
+    KVCacheManager::Options options;
     options.num_blocks(64)
         .block_size(4)
         .max_seqs_per_batch(1)
         .enable_prefix_cache(false);
-    kv_cache_manager_ = std::make_unique<BlockManagerPool>(options);
+    kv_cache_manager_ = std::make_unique<KVCacheManager>(options);
     tokenizer_ = std::make_unique<TestTokenizer>();
-  }
-
-  BlockManagerPool* block_manager_pool() const override {
-    return static_cast<BlockManagerPool*>(kv_cache_manager_.get());
   }
 
   ForwardOutput step(BatchGroup& batches) {
@@ -63,7 +59,7 @@ class FiniteGenerationEngine final : public Engine {
     for (Batch& batch : batches) {
       for (Sequence* sequence : batch.get_sequences()) {
         sequence->kv_state().set_kv_cache_tokens_num(sequence->tokens().size());
-        sequence->append_token(overlap_ ? -1 : 7);
+        sequence->append_token(Token(overlap_ ? -1 : 7));
       }
     }
     return {};
@@ -130,6 +126,7 @@ SchedulerOptions generation_options(bool overlap) {
       .max_seqs_per_batch(1)
       .max_tokens_per_chunk_for_prefill(64)
       .dp_size(1)
+      .enable_prefix_cache(false)
       .enable_schedule_overlap(overlap)
       .disable_log_stats(true);
   return options;
@@ -162,27 +159,11 @@ std::shared_ptr<Request> make_request(int32_t max_tokens, bool overlap) {
                                    /*service_request_id=*/"1");
 }
 
-class OfflineGenerationTest : public ::testing::Test {
- protected:
-  void SetUp() override {
-    bool& prefix_cache = KVCacheConfig::get_instance().enable_prefix_cache();
-    prefix_cache_enabled_ = std::exchange(prefix_cache, false);
-  }
-
-  void TearDown() override {
-    KVCacheConfig::get_instance().enable_prefix_cache() = prefix_cache_enabled_;
-  }
-
- private:
-  bool prefix_cache_enabled_ = false;
-};
-
-TEST_F(OfflineGenerationTest, OverlapCommitsFinalTokensAndCanRunAgain) {
+TEST(OfflineGenerationTest, OverlapCommitsFinalTokensAndCanRunAgain) {
   SchedulerOptions options = generation_options(/*overlap=*/true);
   FiniteGenerationEngine engine(/*overlap=*/true);
   OfflineGenerationScheduler scheduler(&engine, options);
-  const auto initial_free_blocks =
-      engine.block_manager_pool()->num_free_blocks();
+  const auto initial_free_blocks = engine.kv_cache_manager()->num_free_blocks();
 
   scheduler.generate_with_schedule_overlap();
   EXPECT_EQ(engine.submitted(), 0u);
@@ -206,12 +187,12 @@ TEST_F(OfflineGenerationTest, OverlapCommitsFinalTokensAndCanRunAgain) {
     EXPECT_EQ(outputs.front().outputs.front().token_ids,
               std::vector<int32_t>(max_tokens, 7));
     EXPECT_EQ(engine.submitted(), engine.completed());
-    EXPECT_EQ(engine.block_manager_pool()->num_free_blocks(),
+    EXPECT_EQ(engine.kv_cache_manager()->num_free_blocks(),
               initial_free_blocks);
   }
 }
 
-TEST_F(OfflineGenerationTest, OverlapDrainsPreviouslySubmittedWork) {
+TEST(OfflineGenerationTest, OverlapDrainsPreviouslySubmittedWork) {
   SchedulerOptions options = generation_options(/*overlap=*/true);
   FiniteGenerationEngine engine(/*overlap=*/true);
   OfflineGenerationScheduler scheduler(&engine, options);
@@ -229,7 +210,7 @@ TEST_F(OfflineGenerationTest, OverlapDrainsPreviouslySubmittedWork) {
   EXPECT_EQ(engine.completed(), 1u);
 }
 
-TEST_F(OfflineGenerationTest, OverlapWaitsForAdmissionAndResponse) {
+TEST(OfflineGenerationTest, OverlapWaitsForAdmissionAndResponse) {
   SchedulerOptions options = generation_options(/*overlap=*/true);
   FiniteGenerationEngine engine(/*overlap=*/true);
   OfflineGenerationScheduler scheduler(&engine, options);
@@ -265,7 +246,7 @@ TEST_F(OfflineGenerationTest, OverlapWaitsForAdmissionAndResponse) {
   EXPECT_EQ(engine.submitted(), engine.completed());
 }
 
-TEST_F(OfflineGenerationTest, LegacyGenerationKeepsSynchronousOutput) {
+TEST(OfflineGenerationTest, LegacyGenerationKeepsSynchronousOutput) {
   SchedulerOptions options = generation_options(/*overlap=*/false);
   FiniteGenerationEngine engine(/*overlap=*/false);
   OfflineGenerationScheduler scheduler(&engine, options);

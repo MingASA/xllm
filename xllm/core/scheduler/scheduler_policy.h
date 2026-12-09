@@ -26,7 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/prefill_policy.h"
-#include "framework/block/kv_cache_manager.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "framework/request/request.h"
 #include "framework/request/sequence.h"
 #include "scheduler/continuous_scheduler.h"
@@ -168,7 +168,9 @@ class SchedulerPolicy {
       SchedulerState& state,
       ScheduleBudget& budget,
       std::vector<std::shared_ptr<Request>>& finished,
-      std::vector<size_t>& reserved_full_footprint);
+      std::vector<KVCacheManager::KVCacheReservation>&
+          reserved_full_prompt_reservations,
+      CacheCapacityCheck capacity_check);
   int32_t select_prefill_dp_rank(const Sequence* sequence,
                                  const SchedulerState& state) const;
   bool should_limit_prefill_requests(const SchedulerState& state) const;
@@ -181,7 +183,9 @@ class SchedulerPolicy {
                             SchedulerState& state,
                             bool skip_shared = false,
                             bool reserve_full_prompt = false);
-  void allocate_shared_blocks_for(Sequence* seq, SchedulerState& state);
+  void allocate_shared_blocks_for(Sequence* seq,
+                                  SchedulerState& state,
+                                  bool in_batch = true);
   void schedule_decode_restore(SchedulerState& state, ScheduleBudget& budget);
   bool has_pending_block_release(const SchedulerState& state) const;
 
@@ -210,8 +214,6 @@ class SchedulerPolicy {
       size_t allocated_seqs,
       double allocated_estimate_latency,
       bool budget_exhausted);
-  bool should_wait_for_decode_restore(const std::shared_ptr<Request>& request,
-                                      const SchedulerState& state) const;
   void enqueue_decode_restore(const std::shared_ptr<Request>& request,
                               SchedulerState& state);
 
@@ -219,7 +221,6 @@ class SchedulerPolicy {
   void cache_in_batch_prefix(const std::vector<Sequence*>& sequences,
                              const std::vector<size_t>& token_budgets,
                              SchedulerState& state);
-  void clear_mtp_bootstrap(Request* request, const SchedulerState& state);
 
   BatchMode batch_mode_;
   const SchedulerOptions& options_;
@@ -239,10 +240,12 @@ class SchedulerPolicy {
       SchedulerState& state,
       ScheduleBudget& budget,
       std::vector<std::shared_ptr<Request>>& finished,
-      std::vector<size_t>& reserved_full_footprint,
+      std::vector<KVCacheManager::KVCacheReservation>&
+          reserved_full_prompt_reservations,
+      CacheCapacityCheck capacity_check,
       std::vector<Sequence*>& prefill_sequences,
       std::vector<size_t>& prefill_sequences_budget,
-      std::vector<KVCacheManager::KVCacheReservation>& reservations);
+      std::vector<KVCacheManager::KVCacheReservation>& admission_reservations);
 
   bool collect_terminal(std::shared_ptr<Request>& request,
                         SchedulerState& state,
@@ -335,6 +338,7 @@ class UnifiedPolicy : public SchedulerPolicy {
   size_t get_needed_copy_block_num(
       const std::vector<std::shared_ptr<Request>>& requests,
       const std::vector<size_t>& per_request_copy_units,
+      const PrefillRestoreEstimate& estimate,
       double full_h2d_transfer_time,
       double full_restore_exec_time,
       size_t full_copy_units,
@@ -345,6 +349,8 @@ class UnifiedPolicy : public SchedulerPolicy {
                         int32_t latency_budget,
                         const SchedulerState& state);
 };
+
+void clear_mtp_bootstrap(Request& request, const SchedulerOptions& options);
 
 // Builds the BatchMode that selects the scheduler policy. Constraints
 // (chunked prefill, CP/KV split/MTP, PD PREFILL) override the raw options.

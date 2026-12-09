@@ -42,6 +42,7 @@ struct HostKVMapping {
   int32_t group_id = -1;
   int64_t host_block_id = -1;
   int64_t device_block_id = -1;
+  bool before_forward = false;
 };
 
 struct HostKVRequest {
@@ -63,10 +64,8 @@ class HostKVLayout final {
 
   int64_t num_layers() const { return num_layers_; }
   const std::vector<HostKVGroupLayout>& groups() const { return groups_; }
-  const HostKVGroupLayout* find_group(int32_t group_id) const;
+  bool contains_mapping(const HostKVMapping& mapping) const;
   const HostKVGroupLayout& group(int32_t group_id) const;
-  int64_t host_block_count(int32_t group_id) const;
-  int64_t device_block_count(int32_t group_id) const;
   const std::vector<KVCacheTensorRole::Value>& active_roles(
       int32_t group_id) const;
   size_t block_bytes(int32_t group_id, KVCacheTensorRole::Value role) const;

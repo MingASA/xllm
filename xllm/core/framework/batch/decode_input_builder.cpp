@@ -16,26 +16,24 @@ limitations under the License.
 #include "core/framework/batch/decode_input_builder.h"
 
 #include <glog/logging.h>
+#include <torch/torch.h>
 
 #include <limits>
-#include <numeric>
 
 #include "core/common/constants.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/model/model_input_types.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/runtime/forward_params.h"
-#include "core/runtime/vlm_forward_params.h"
 #include "core/util/tensor_helper.h"
 
 namespace xllm {
 
-template <typename Input>
-DecodeBatchContext make_decode_batch_context(const Input& input) {
+DecodeBatchContext make_decode_batch_context(const ForwardInput& input) {
   DecodeBatchContext ctx;
   ctx.num_requests = input.input_params.meta.num_sequences;
-  ctx.build_execution_batch = ModelConfig::is_python_model_impl(
-      ModelConfig::get_instance().model_impl());
+  // A built execution batch keeps {0} even when it contains no requests.
+  ctx.build_execution_batch =
+      !input.input_params.meta.execution_batch.query_start_loc.empty();
 
   if (input.token_ids_host.defined()) {
     ctx.token_ids = tensor_slice(input.token_ids_host);
@@ -50,7 +48,7 @@ DecodeBatchContext make_decode_batch_context(const Input& input) {
       << ctx.positions.size() << ", num_requests=" << ctx.num_requests;
 
   ctx.kv_seq_lens = input.input_params.attention.host.kv_seq_lens;
-  ctx.q_seq_lens = input.input_params.attention.host.q_seq_lens;
+  CHECK_GE(ctx.kv_seq_lens.size(), static_cast<size_t>(ctx.num_requests));
   if (!input.input_params.multi_block_tables.empty()) {
     ctx.multi_block_tables_owner.reserve(
         input.input_params.multi_block_tables.size());
@@ -62,6 +60,7 @@ DecodeBatchContext make_decode_batch_context(const Input& input) {
     for (size_t m = 0; m < ctx.multi_block_tables_owner.size(); ++m) {
       const torch::Tensor& manager_table = ctx.multi_block_tables_owner[m];
       CHECK_EQ(manager_table.dim(), 2);
+      CHECK_LE(ctx.num_requests, manager_table.size(/*dim=*/0));
       ctx.multi_block_tables[m].reserve(static_cast<size_t>(ctx.num_requests));
       const Slice<int32_t> flat_block_table = tensor_slice(manager_table);
       const size_t request_stride = static_cast<size_t>(manager_table.size(1));
@@ -95,35 +94,13 @@ DecodeBatchContext make_decode_batch_context(const Input& input) {
   return ctx;
 }
 
-std::vector<int32_t> build_grouped_prefill_swa_slots(
-    const DecodeBatchContext& ctx,
-    int32_t block_size) {
-  CHECK(!ctx.multi_block_tables.empty())
-      << "grouped prefill SWA slots require manager 0";
-
-  std::vector<int32_t> slots;
-  slots.reserve(ctx.positions.size());
-  for (int32_t req_id = 0; req_id < ctx.num_requests; ++req_id) {
-    const int32_t kv_len = ctx.kv_seq_lens[req_id];
-    const int32_t q_len = ctx.q_seq_lens[req_id];
-    CHECK_GE(kv_len, q_len) << "grouped prefill kv length must cover the query";
-    const int32_t query_start = kv_len - q_len;
-    const Slice<int32_t>& swa_block_table =
-        ctx.multi_block_tables.front()[static_cast<size_t>(req_id)];
-    for (int32_t query_idx = 0; query_idx < q_len; ++query_idx) {
-      slots.emplace_back(util::compute_slot_mapping</*Ring=*/true>(
-          swa_block_table, query_start + query_idx, block_size));
-    }
-  }
-  return slots;
-}
-
 void prepare_decode_buffers(DecodeBuildBuffers& buffers,
                             const DecodeBatchContext& ctx,
                             size_t num_tokens,
                             bool emit_kv_len,
                             bool emit_block_tables,
                             bool emit_token) {
+  buffers.emit_token_ = emit_token;
   buffers.emit_kv_len = emit_kv_len;
   buffers.emit_block_tables = emit_block_tables;
   buffers.build_execution_batch = ctx.build_execution_batch;
@@ -169,8 +146,6 @@ void append_decode_token(const DecodeBatchContext& ctx,
                          const DecodeTokenInput& token_input,
                          int32_t block_size,
                          DecodeBuildBuffers& buf) {
-  CHECK_GE(token_input.req_id, 0);
-  CHECK_LT(token_input.req_id, ctx.num_requests);
   const int32_t kv_len_base = ctx.kv_seq_lens[token_input.req_id];
   const int32_t model_position =
       ctx.positions[token_input.req_id] + token_input.position_offset;
@@ -178,35 +153,31 @@ void append_decode_token(const DecodeBatchContext& ctx,
   CHECK_GE(model_position, 0) << "invalid decode model position";
   CHECK_GE(cache_position, 0) << "invalid decode cache position";
 
-  Slice<int32_t> flat_block_table_slice;
-  int32_t cache_slot = 0;
-  if (!ctx.multi_block_tables.empty()) {
-    flat_block_table_slice =
-        ctx.multi_block_tables.front()[static_cast<size_t>(token_input.req_id)];
+  const size_t request_id = static_cast<size_t>(token_input.req_id);
+  const size_t request_stride = static_cast<size_t>(ctx.block_table_stride);
+  const size_t request_offset = request_id * request_stride;
+  const bool use_ring_table = !ctx.multi_block_tables.empty();
+  const Slice<int32_t> flat_block_table_slice =
+      use_ring_table ? ctx.multi_block_tables.front()[request_id]
+                     : ctx.block_tables.slice(request_offset,
+                                              request_offset + request_stride);
+  int32_t cache_slot;
+  if (token_input.cache_slot_override) {
+    cache_slot = *token_input.cache_slot_override;
+  } else if (use_ring_table) {
     cache_slot = util::compute_slot_mapping</*Ring=*/true>(
         flat_block_table_slice, cache_position, block_size);
   } else {
-    const size_t request_stride = static_cast<size_t>(ctx.block_table_stride);
-    const size_t request_offset =
-        static_cast<size_t>(token_input.req_id) * request_stride;
-    flat_block_table_slice =
-        ctx.block_tables.slice(request_offset, request_offset + request_stride);
     cache_slot = util::compute_slot_mapping</*Ring=*/false>(
         flat_block_table_slice, cache_position, block_size);
   }
-  if (token_input.cache_slot_override) {
-    cache_slot = *token_input.cache_slot_override;
-  }
 
-  if (token_input.append_token) {
+  if (buf.emit_token_) {
     buf.out_token_ids.emplace_back(token_input.token_id);
   }
   buf.out_positions.emplace_back(model_position);
   buf.out_new_cache_slots.emplace_back(cache_slot);
   if (!ctx.shared_full_block_tables.empty()) {
-    const size_t request_stride = static_cast<size_t>(ctx.block_table_stride);
-    const size_t request_offset =
-        static_cast<size_t>(token_input.req_id) * request_stride;
     const Slice<int32_t> final_pages = ctx.shared_full_block_tables.slice(
         request_offset, request_offset + request_stride);
     // Padding rows and explicit padding overrides must not write the finite
@@ -239,7 +210,7 @@ void append_decode_token(const DecodeBatchContext& ctx,
     buf.out_kv_seq_lens.emplace_back(kv_seq_len);
   }
   if (buf.emit_block_tables) {
-    if (!ctx.multi_block_tables.empty()) {
+    if (use_ring_table) {
       for (size_t m = 0; m < ctx.multi_block_tables.size(); ++m) {
         const Slice<int32_t>& block_table_slice =
             ctx.multi_block_tables[m][token_input.req_id];
@@ -289,86 +260,83 @@ std::pair<int32_t, int32_t> resolve_token_with_position_offset(
   return {token_id, position_offset};
 }
 
-template <typename Input>
-void set_token_position_tensors(Input& input,
-                                const std::vector<int32_t>& token_ids,
-                                const std::vector<int32_t>& positions) {
-  input.runtime.device_tensors_ready = false;
-  input.token_ids_host = make_pinned_cpu_tensor(token_ids);
-  input.positions_host = make_pinned_cpu_tensor(positions);
-  input.token_ids = safe_to(input.token_ids_host,
-                            input.token_ids.options(),
-                            /*non_blocking=*/true);
+void set_token_position_tensors(ForwardInput& input,
+                                const DecodeBuildBuffers& buf) {
+  const auto& mrope_positions = buf.out_mrope_positions_;
+  if (mrope_positions.empty()) {
+    input.positions_host = make_pinned_cpu_tensor(buf.out_positions);
+  } else {
+    input.positions_host =
+        make_pinned_cpu_tensor(mrope_positions)
+            .view({3, static_cast<int64_t>(buf.out_positions.size())});
+  }
+  if (buf.emit_token_) {
+    input.token_ids_host = make_pinned_cpu_tensor(buf.out_token_ids);
+    input.token_ids = safe_to(input.token_ids_host,
+                              input.token_ids.options(),
+                              /*non_blocking=*/true);
+  }
   input.positions = safe_to(input.positions_host,
                             input.positions.options(),
                             /*non_blocking=*/true);
-  input.runtime.device_tensors_ready = true;
+  input.runtime.device_tensors_ready = buf.emit_token_;
 }
 
-template void set_token_position_tensors(LlmForwardInput&,
-                                         const std::vector<int32_t>&,
-                                         const std::vector<int32_t>&);
-template void set_token_position_tensors(VlmForwardInput&,
-                                         const std::vector<int32_t>&,
-                                         const std::vector<int32_t>&);
-
-template DecodeBatchContext make_decode_batch_context(const LlmForwardInput&);
-template DecodeBatchContext make_decode_batch_context(const VlmForwardInput&);
-
-DecodeBuildBuffers expand_decode_inputs(
-    const DecodeBatchContext& ctx,
-    const DecodeExpansionOptions& decode_options) {
+DecodeBuildBuffers expand_decode_inputs(const ForwardInput& input,
+                                        int32_t num_decode_tokens_per_req,
+                                        int32_t block_size,
+                                        bool retain_query_blocks,
+                                        std::optional<int32_t> mask_token_id) {
+  CHECK_GT(num_decode_tokens_per_req, 0);
+  const DecodeBatchContext ctx = make_decode_batch_context(input);
   const int32_t num_reqs = ctx.num_requests;
-  const int32_t num_val_tokens = (decode_options.num_speculative_tokens + 1);
-  const int32_t total = num_reqs * num_val_tokens;
+  CHECK_GE(ctx.token_ids.size(), static_cast<size_t>(num_reqs));
   DecodeBuildBuffers buf;
-
-  prepare_decode_buffers(buf,
-                         ctx,
-                         static_cast<size_t>(total),
-                         /*emit_kv_len=*/!decode_options.per_request,
-                         /*emit_block_tables=*/!decode_options.per_request);
-  if (decode_options.per_request) {
-    const size_t num_requests = static_cast<size_t>(num_reqs);
-    buf.out_kv_seq_lens.reserve(num_requests);
-    buf.out_q_seq_lens.reserve(num_requests);
+  prepare_decode_buffers(
+      buf,
+      ctx,
+      static_cast<size_t>(num_reqs) * num_decode_tokens_per_req,
+      /*emit_kv_len=*/!retain_query_blocks,
+      /*emit_block_tables=*/!retain_query_blocks);
+  if (retain_query_blocks) {
+    buf.out_kv_seq_lens.reserve(num_reqs);
+    buf.out_q_seq_lens.reserve(num_reqs);
   }
 
-  auto append_token_input = [&](int32_t req_id, int32_t val_idx) {
-    DecodeTokenInput token_input;
-    token_input.req_id = req_id;
-    token_input.token_id =
-        val_idx == 0 ? ctx.token_ids[req_id]
-                     : decode_options.mask_token_id.value_or(-val_idx);
-    token_input.position_offset = val_idx;
-    token_input.kv_len_offset = decode_options.causal
-                                    ? std::nullopt
-                                    : std::make_optional(num_val_tokens - 1);
-    append_decode_token(ctx, token_input, decode_options.block_size, buf);
-  };
-
+  const auto kv_len_offset =
+      input.input_params.attention.host.is_causal
+          ? std::nullopt
+          : std::make_optional(num_decode_tokens_per_req - 1);
   for (int32_t req_id = 0; req_id < num_reqs; ++req_id) {
-    for (int32_t val_idx = 0; val_idx < num_val_tokens; ++val_idx) {
-      append_token_input(req_id, val_idx);
+    for (int32_t query_idx = 0; query_idx < num_decode_tokens_per_req;
+         ++query_idx) {
+      DecodeTokenInput token_input;
+      token_input.req_id = req_id;
+      token_input.token_id = query_idx == 0
+                                 ? ctx.token_ids[req_id]
+                                 : mask_token_id.value_or(-query_idx);
+      token_input.position_offset = query_idx;
+      token_input.kv_len_offset = kv_len_offset;
+      append_decode_token(ctx, token_input, block_size, buf);
     }
-  }
-  if (decode_options.per_request) {
-    for (int32_t req_id = 0; req_id < num_reqs; ++req_id) {
+    if (retain_query_blocks) {
       buf.out_kv_seq_lens.emplace_back(ctx.kv_seq_lens[req_id] +
-                                       num_val_tokens - 1);
-      buf.out_q_seq_lens.emplace_back(num_val_tokens);
+                                       num_decode_tokens_per_req - 1);
+      buf.out_q_seq_lens.emplace_back(num_decode_tokens_per_req);
     }
   }
-
   return buf;
 }
 
 template <typename Params>
-void build_decode_metadata(Params& input_params,
-                           DecodeBuildBuffers& buf,
-                           const DecodeInputOptions& decode_options) {
+void build_decode_metadata(Params& input_params, DecodeBuildBuffers& buf) {
+  auto& meta = input_params.meta;
+  meta.batch_forward_type = BatchForwardType::DECODE;
+  meta.num_sequences = static_cast<int32_t>(buf.out_q_seq_lens.size());
+  meta.q_max_seq_len =
+      buf.out_q_seq_lens.empty() ? 1 : buf.out_q_seq_lens.front();
   input_params.attention.host.q_cu_seq_lens =
-      decode_options.per_request || !decode_options.causal
+      meta.q_max_seq_len > 1 || !input_params.attention.host.is_causal
           ? util::query_start_loc(buf.out_q_seq_lens)
           : util::cu_num_tokens(buf.out_q_seq_lens);
   input_params.attention.host.q_seq_lens = std::move(buf.out_q_seq_lens);
@@ -402,10 +370,6 @@ void build_decode_metadata(Params& input_params,
       input_params.attention.device.paged_kv_last_page_len = torch::Tensor();
     }
   }
-  update_decode_batch_metadata(
-      input_params,
-      decode_options,
-      static_cast<int32_t>(input_params.attention.host.q_seq_lens.size()));
   if (buf.build_execution_batch) {
     auto& execution_batch = input_params.meta.execution_batch;
     execution_batch.num_tokens = static_cast<int64_t>(buf.out_positions.size());
@@ -420,60 +384,12 @@ void build_decode_metadata(Params& input_params,
   }
 }
 
-template void build_decode_metadata(LlmModelParams&,
-                                    DecodeBuildBuffers&,
-                                    const DecodeInputOptions&);
-template void build_decode_metadata(VlmModelParams&,
-                                    DecodeBuildBuffers&,
-                                    const DecodeInputOptions&);
+template void build_decode_metadata(ModelParams&, DecodeBuildBuffers&);
 
-void build_idle_decode_input(LlmForwardInput& input,
-                             const DecodeExpansionOptions& decode_options) {
-  const int32_t query_width = (decode_options.num_speculative_tokens + 1);
-  CHECK(decode_options.mask_token_id.has_value());
-  DecodeBuildBuffers buf;
-  buf.out_block_table_stride = 1;
-  buf.build_execution_batch = true;
-  buf.out_token_ids.assign(static_cast<size_t>(query_width),
-                           *decode_options.mask_token_id);
-  buf.out_positions.resize(static_cast<size_t>(query_width));
-  std::iota(buf.out_positions.begin(), buf.out_positions.end(), 0);
-  buf.out_new_cache_slots.assign(static_cast<size_t>(query_width), kPadSlotId);
-  buf.out_block_tables.emplace_back(kPaddingBlockId);
-  buf.out_kv_seq_lens.emplace_back(1);
-  buf.out_q_seq_lens.emplace_back(query_width);
-  util::append_paged_kv_entry(buf.out_block_tables,
-                              /*kv_seq_len=*/1,
-                              decode_options.block_size,
-                              buf.out_paged_kv_indptr,
-                              buf.out_paged_kv_indices,
-                              buf.out_paged_kv_last_page_len);
-
-  input.runtime.device_tensors_ready = false;
-  input.token_ids_host = make_cpu_tensor(buf.out_token_ids);
-  input.positions_host = make_cpu_tensor(buf.out_positions);
-  input.token_ids = input.token_ids_host;
-  input.positions = input.positions_host;
-  build_decode_metadata(input.input_params, buf, decode_options);
+void build_decode_input(ForwardInput& input, DecodeBuildBuffers& buf) {
+  set_token_position_tensors(input, buf);
+  build_decode_metadata(input.input_params, buf);
+  input.input_params.attention.rebuild_device_buffer(input.positions.device());
 }
-
-template <typename Input>
-void build_decode_input(Input& input,
-                        DecodeBuildBuffers& buf,
-                        const DecodeInputOptions& decode_options,
-                        const torch::Device& target_device) {
-  set_token_position_tensors(input, buf.out_token_ids, buf.out_positions);
-  build_decode_metadata(input.input_params, buf, decode_options);
-  input.input_params.attention.rebuild_device_buffer(target_device);
-}
-
-template void build_decode_input(LlmForwardInput&,
-                                 DecodeBuildBuffers&,
-                                 const DecodeInputOptions&,
-                                 const torch::Device&);
-template void build_decode_input(VlmForwardInput&,
-                                 DecodeBuildBuffers&,
-                                 const DecodeInputOptions&,
-                                 const torch::Device&);
 
 }  // namespace xllm

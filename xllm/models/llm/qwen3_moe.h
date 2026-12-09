@@ -19,7 +19,6 @@ limitations under the License.
 
 #include "core/framework/model/model_output.h"
 #if defined(USE_NPU)
-#include "core/common/global_flags.h"
 #include "core/layers/common/attention_mask.h"
 #endif
 #include "core/layers/qwen3_moe_decoder_layer.h"
@@ -30,8 +29,8 @@ namespace xllm {
 class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
  public:
   Qwen3MoeModelImpl(const ModelContext& context)
-      : LlmModelImplBase<layer::Qwen3MoeDecoderLayer>(
-            context.get_model_args()) {
+      : LlmModelImplBase<layer::Qwen3MoeDecoderLayer>(context.get_model_args()),
+        enable_chunked_prefill_(context.enable_chunked_prefill()) {
     auto model_args = context.get_model_args();
     auto options = context.get_tensor_options();
     layers_.reserve(model_args.n_layers());
@@ -48,9 +47,7 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
         register_module("embed_tokens", layer::WordEmbedding(context));
     norm_ = register_module("norm", layer::RMSNorm(context));
 #if defined(USE_NPU)
-    int32_t mask_value =
-        ::xllm::SchedulerConfig::get_instance().enable_chunked_prefill() ? -9984
-                                                                         : 1;
+    const int32_t mask_value = enable_chunked_prefill_ ? -9984 : 1;
     attn_mask_ = layer::AttentionMask(
         options.device(), options.dtype().toScalarType(), mask_value);
 #endif
@@ -101,8 +98,8 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) override {
-    auto local_params = input_params.clone().view();
+                      const ModelParams& input_params) override {
+    auto local_params = input_params.clone();
     return forward_impl(tokens, positions, kv_caches, local_params);
   }
 
@@ -133,7 +130,7 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
     }
     auto& attn_metadata = *(modified_input_params.attn_metadata);
     bool only_prefill =
-        (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill);
+        (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill());
     if (positions.dim() == 2 && only_prefill && !mrope_section_.empty()) {
       std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
           apply_mrope(positions);
@@ -141,7 +138,8 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
 
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {
-      if (!modified_input_params.synchronize_layer(static_cast<uint32_t>(i))) {
+      if (!modified_input_params.parallel.synchronize_layer(
+              static_cast<uint32_t>(i))) {
         return ModelOutput();
       }
 #if defined(USE_CUDA) || defined(USE_MUSA)
@@ -160,7 +158,7 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
       }
 
       if (input_params.has_multimodal()) {
-        const auto& deep_stacks = input_params.multimodal().deep_stacks;
+        const auto& deep_stacks = input_params.multimodal->deep_stacks;
         if (i < deep_stacks.size()) {
           h = h + deep_stacks[i];
         }
@@ -222,7 +220,7 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
 #if defined(USE_NPU)
     max_seq_len_ = std::max(params.meta.kv_max_seq_len, max_seq_len_);
     torch::Tensor attn_mask;
-    if (::xllm::SchedulerConfig::get_instance().enable_chunked_prefill()) {
+    if (enable_chunked_prefill_) {
       const int32_t max_kv_seq = params.meta.kv_max_seq_len;
       const int32_t num_sequences = params.meta.num_sequences;
       if (num_sequences > 0) {
@@ -257,6 +255,7 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
 #endif
   }
 
+  const bool enable_chunked_prefill_;
 #if defined(USE_NPU)
   layer::AttentionMask attn_mask_;
 #endif
@@ -303,7 +302,6 @@ REGISTER_MODEL_ARGS(qwen3_moe, [&] {
   LOAD_ARG_OR(rms_norm_eps, "rms_norm_eps", 1e-6);
   LOAD_ARG_OR(rope_theta, "rope_theta", 1000000.0f);
   LOAD_ARG_OR(router_aux_loss_coef, "router_aux_loss_coef", 0.001f);
-  LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
   LOAD_ARG_OR(tie_word_embeddings, "tie_word_embeddings", false);
   LOAD_ARG_OR(vocab_size, "vocab_size", 151936);
   LOAD_ARG_OR(mlp_only_layers, "mlp_only_layers", std::vector<int>());

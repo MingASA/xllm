@@ -28,15 +28,13 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #if defined(USE_CUDA) || defined(USE_ILU) || defined(USE_MUSA)
 #include "layers/cuda/flashinfer_workspace.h"
 #endif
 #include "core/framework/sampling/sampler.h"
-#include "core/framework/speculative/draft_extend_input.h"
 #include "models/model_registry.h"
 #include "runtime/executor.h"
 #include "util/env_var.h"
@@ -47,10 +45,9 @@ namespace xllm {
 
 namespace {
 
-void wait_input_ready_events(const LlmForwardInput& input,
-                             const Stream& stream) {
+void wait_input_ready_events(const ForwardInput& input, const Stream& stream) {
   CHECK(stream.wait_event(input.runtime.metadata_ready_event))
-      << "failed to wait LlmForwardInput metadata ready event";
+      << "failed to wait ForwardInput metadata ready event";
 }
 
 }  // namespace
@@ -62,8 +59,7 @@ LLMWorkerImpl::LLMWorkerImpl(const ParallelArgs& parallel_args,
     : WorkerImpl(parallel_args, device, options, is_input_release_deferred) {
   device_.set_device();
 #if defined(USE_CUDA) || defined(USE_MUSA)
-  const auto& model_config = ModelConfig::get_instance();
-  if (!ModelConfig::is_python_model_impl(model_config.model_impl())) {
+  if (!ModelConfig::is_python_model_impl(options_.model_impl())) {
     threadpool_.schedule([this]() mutable {
       // initialize flashinfer workspace
       ::xllm::layer::flashinfer::FlashinferWorkspace::get_instance().initialize(
@@ -75,7 +71,6 @@ LLMWorkerImpl::LLMWorkerImpl(const ParallelArgs& parallel_args,
 
 bool LLMWorkerImpl::init_model(ModelContext& context) {
   CHECK(model_ == nullptr) << "Model is already initialized.";
-  const auto& model_config = ModelConfig::get_instance();
 #if defined(USE_MUSA)
   static const bool use_pool_compute_stream = util::get_bool_env(
       "XLLM_MUSA_POOL_COMPUTE_STREAM", /*default_value=*/true);
@@ -101,7 +96,7 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
   // Skip when model_impl=python: Python executor uses flashinfer's Python API
   // directly; initializing the C++ workspace would conflict with Python-side
   // TVM-FFI type registration.
-  if (!ModelConfig::is_python_model_impl(model_config.model_impl())) {
+  if (!ModelConfig::is_python_model_impl(context.get_model_impl())) {
     auto& ws = ::xllm::layer::flashinfer::FlashinferWorkspace::get_instance();
     if (!ws.get_int_workspace_buffer().defined()) {
       ws.initialize(device_);
@@ -118,49 +113,36 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
 
-  if (options_.eplb_worker_config().enabled) {
-    const auto& args = context.get_model_args();
-    const auto& parallel_args = context.get_parallel_args();
-    const int32_t num_layers = args.n_layers() - args.first_k_dense_replace();
-    const int32_t eplb_device_num = eplb::effective_device_num(
-        parallel_args.world_size(), parallel_args.ep_size());
-    const int32_t num_device_experts = eplb::local_physical_experts_num(
-        args.n_routed_experts(),
-        eplb_device_num,
-        options_.eplb_worker_config().redundant_experts_num);
-    // TODO: support virtual memory.
-    expert_load_data_ = torch::zeros(
-        {num_layers, num_device_experts},
-        torch::TensorOptions().dtype(torch::kInt64).device(device_));
-    // MTP draft MoE layers still write to their own load buffer, but only
-    // the target reports loads and consumes EPLB prepare/update commands.
-    if (!options_.is_draft_engine()) {
-      eplb_executor_ = std::make_unique<EplbExecutor>(*model_, device_);
-    }
-  }
+  initialize_eplb(context);
   return true;
 }
 
-void LLMWorkerImpl::prepare_expert_input(ExpertInput& input) const {
-  if (expert_load_data_.defined()) {
-    // Python/TORCH models also record loads without NPU mapping metadata.
-    input.expert_load_data = expert_load_data_;
+bool LLMWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
+                                     const torch::Tensor& positions,
+                                     const torch::Tensor& slots,
+                                     const ModelParams& params) {
+  if (const auto written = model_executor_->write_context_kv(
+          target_hidden, positions, slots, kv_caches_, params);
+      written.has_value()) {
+    return *written;
   }
+  return model_
+      ->write_context_kv(target_hidden, positions, slots, kv_caches_, params)
+      .hidden_states.defined();
 }
 
 #if defined(USE_NPU)
-bool LLMWorkerImpl::prepare_static_mtp_graph_tasks(
+void LLMWorkerImpl::prepare_static_mtp_graph_tasks(
     const SpecVerifyGraphTaskSignal& signal,
     const Stream& signal_stream) {
-  if (model_executor_ == nullptr) {
-    return false;
+  if (model_executor_ != nullptr) {
+    model_executor_->prepare_static_mtp_graph_tasks(signal, signal_stream);
   }
-  return model_executor_->prepare_static_mtp_graph_tasks(signal, signal_stream);
 }
 #endif
 
 std::optional<ForwardOutput> LLMWorkerImpl::execute_no_sync_on_stream(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     Stream& compute_stream,
     ForwardCompletion completion,
     const std::function<void()>& prepare_sampling) {
@@ -170,14 +152,14 @@ std::optional<ForwardOutput> LLMWorkerImpl::execute_no_sync_on_stream(
   return step_internal(input, sync_policy, completion, prepare_sampling);
 }
 
-std::optional<ForwardOutput> LLMWorkerImpl::step(const LlmForwardInput& input) {
+std::optional<ForwardOutput> LLMWorkerImpl::step(const ForwardInput& input) {
   std::unique_ptr<Stream> stream = device_.current_stream();
   wait_input_ready_events(input, *stream);
   return step_internal(input, ForwardSyncPolicy::LEGACY);
 }
 
 std::optional<ForwardOutput> LLMWorkerImpl::step_for_schedule_overlap(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     const std::function<void()>& prepare_sampling) {
   prepare_schedule_overlap(input);
   return execute_no_sync_on_stream(input,
@@ -187,7 +169,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_for_schedule_overlap(
 }
 
 std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     ForwardSyncPolicy sync_policy,
     ForwardCompletion completion,
     const std::function<void()>& prepare_sampling) {
@@ -214,15 +196,12 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
 #endif
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
       input.input_params.parallel.layer_synchronizer = layer_synchronizer;
-      auto request_ids =
-          KVTransfer::unique_request_ids(input.transfer_kv_infos);
 
       return KVTransferCompletion(
           kv_transfer_->push_kv_blocks_async(input.transfer_kv_infos,
                                              context_.get_parallel_args(),
                                              layer_synchronizer,
-                                             options_.is_draft_engine()),
-          std::move(request_ids));
+                                             options_.is_draft_engine()));
 #endif
     }
     return KVTransferCompletion{};
@@ -235,52 +214,24 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
   }
 
   // call model executor forward to get hidden states
-  ModelParamsView execution_params(input.input_params);
-  auto model_output = model_executor_->forward(
-      input.token_ids, input.positions, kv_caches_, execution_params);
+  auto model_output =
+      forward_model(input.token_ids, input.positions, input.input_params);
   if (eplb_executor_ != nullptr) {
     eplb_executor_->finish_eplb_step();
   }
   if (!model_output.hidden_states.defined()) {
-    return make_transfer_failure_output(wait_kv_push());
+    wait_kv_push();
+    return std::nullopt;
   }
 
-  torch::Tensor logits;
   torch::Tensor lm_head_input_indices;
   torch::Tensor selected_hidden;
-  if (sampling_params.num_sample_seqs() > 0) {
-    torch::Tensor logits_indices =
-        remap_logits_indices(sampling_params.logits_indices(),
-                             execution_params.parallel,
-                             model_output.hidden_states);
-    if (logits_indices.device() != model_output.hidden_states.device()) {
-      logits_indices = logits_indices
-                           .to(model_output.hidden_states.device(),
-                               /*non_blocking=*/false)
-                           .contiguous();
-    }
-    lm_head_input_indices = logits_indices;
-    const bool need_selected_hidden =
-        input.return_selected_hidden ||
-        (options_.cp_size() > 1 && options_.enable_speculative_decode());
-    if (need_selected_hidden) {
-      // Emit both selected hidden and logits from a single lm_head pass so the
-      // ConfidenceHead and CP speculative paths can consume hidden without a
-      // second projection.
-      logits = model_->logits(
-          model_output.hidden_states, logits_indices, selected_hidden);
-      if (!selected_hidden.defined()) {
-        // Models with only the two-argument logits overload leave this unset.
-        // Gather in logits order: equal row counts do not imply an identity
-        // permutation of the selected indices.
-        selected_hidden = model_output.hidden_states.index_select(
-            /*dim=*/0, logits_indices.to(torch::kLong));
-      }
-    } else {
-      logits = model_->logits(model_output.hidden_states, logits_indices);
-    }
-  }
-
+  torch::Tensor logits = compute_logits(model_output,
+                                        sampling_params,
+                                        input.input_params.parallel,
+                                        input.return_selected_hidden,
+                                        lm_head_input_indices,
+                                        selected_hidden);
   ForwardOutput output;
   output.mtp_topk_state = std::move(model_output.mtp_topk_state);
   if (eplb_executor_ != nullptr) {
@@ -290,10 +241,9 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
 
   const bool return_model_output = enable_schedule_overlap() || driver_ ||
                                    dp_driver_ ||
-                                   options_.enable_speculative_decode();
+                                   options_.num_speculative_tokens() > 0;
   if (return_model_output) {
     if (sampling_params.num_sample_seqs() > 0) {
-      output.selected_hidden = selected_hidden;
       output.logprobs = sampling_params.logprobs();
       output.max_top_logprobs = sampling_params.max_top_logprobs();
       if (!input.skip_sampling_for_logits_only) {
@@ -316,14 +266,15 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
       output.logits = logits;
     }
 
-    if (options_.enable_speculative_decode()) {
-      output_spec_hidden_states(output.sample_output,
-                                model_output,
-                                lm_head_input_indices,
-                                selected_hidden,
-                                input.input_params.meta,
-                                options_.is_draft_engine(),
-                                /*cp_enabled=*/options_.cp_size() > 1);
+    if (options_.num_speculative_tokens() > 0) {
+      set_hidden_states_for_drafter(output.sample_output,
+                                    model_output,
+                                    lm_head_input_indices,
+                                    selected_hidden,
+                                    input.input_params.meta);
+    }
+    if (input.return_selected_hidden) {
+      output.selected_hidden = std::move(selected_hidden);
     }
   }
 
@@ -338,12 +289,12 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     int ret = device_.synchronize_default_stream();
     CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
   }
-  output.failed_request_ids = wait_kv_push();
+  wait_kv_push();
   if (!return_model_output) {
     if (sync_policy == ForwardSyncPolicy::LEGACY && eplb_executor_ != nullptr) {
       return output;
     }
-    return make_transfer_failure_output(std::move(output.failed_request_ids));
+    return std::nullopt;
   }
   if (sync_policy == ForwardSyncPolicy::NO_SYNC) {
     finalize_no_sync_output(output, input, completion);

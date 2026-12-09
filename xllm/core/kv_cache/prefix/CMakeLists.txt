@@ -11,9 +11,24 @@ cc_library(
   DEPS
     :config
     :multimodal
+    util
+    absl::inlined_vector
     glog::glog
     torch
     xxHash
+)
+
+cc_library(
+  NAME
+    prefix_cache_producer
+  HDRS
+    prefix_cache_producer.h
+    prefix_cache_publication.h
+  SRCS
+    prefix_cache_producer.cpp
+    prefix_cache_publication.cpp
+  DEPS
+    :kv_cache_events
 )
 
 cc_library(
@@ -28,6 +43,7 @@ cc_library(
     linear_state_prefix_cache.cpp
     prefix_cache_factory.cpp
   DEPS
+    :prefix_cache_producer
     :kv_cache_events
     :block_hasher
     :config
@@ -42,9 +58,6 @@ cc_library(
     torch
     xxHash
 )
-
-
-
 
 cc_binary(
   NAME

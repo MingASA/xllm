@@ -127,15 +127,12 @@ class DecodeCudaGraphRunner(BaseRunner):
             and graph_key in self._graphs
         )
 
-    def warmup(
-        self,
-        device: torch.device,
-        _dtype: torch.dtype,
-        _input_embedding: torch.Tensor | None = None,
-    ) -> None:
+    @torch.inference_mode()
+    def warmup(self) -> None:
         if self._warmed_up:
             return
 
+        device = self.device
         if self._stream is None:
             self._stream = torch.cuda.Stream(device=device)
         self._stream.wait_stream(torch.cuda.current_stream())
@@ -396,6 +393,7 @@ class DecodeCudaGraphRunner(BaseRunner):
                 # metadata. Using seq_len=1 dummy sequences would schedule the
                 # padding rows as real decode work and add unnecessary overhead.
                 entry.host_seq_lens[batch_size:padded_batch_size].zero_()
+            static_metadata.kv_seq_lens_host = entry.host_seq_lens
             torch.add(
                 entry.host_seq_lens,
                 page_size - 1,

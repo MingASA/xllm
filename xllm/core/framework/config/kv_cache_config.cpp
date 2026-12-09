@@ -18,12 +18,14 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <cmath>
+#include <limits>
 
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
+#include "core/framework/config/parallel_config.h"
 
 DEFINE_int32(block_size,
-             128,
+             xllm::KVCacheConfig::kDefaultBlockSize,
              "Number of slots per kv cache block. Default is 128.");
 
 DEFINE_int64(max_cache_size,
@@ -186,20 +188,23 @@ KVCacheConfig& KVCacheConfig::get_instance() {
   return config;
 }
 
-void KVCacheConfig::initialize() {
+void KVCacheConfig::initialize(const ParallelConfig& parallel) {
   from_flags();
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
   validate();
+  CHECK_LE(
+      static_cast<int64_t>(block_size_) * parallel.kv_split_size_effective(),
+      std::numeric_limits<int32_t>::max())
+      << "logical KV block size must fit in int32_t";
 }
 
 void KVCacheConfig::validate() const {
+  CHECK_GT(block_size_, 0) << "block_size must be positive";
   CHECK(!enable_shared_kv_cache_ || !enable_vmm_kvcache_)
       << "Static shared KV cache and VMM addressing are separate modes.";
-  CHECK(kv_cache_dtype_ == "auto" || kv_cache_dtype_ == "int8" ||
-        kv_cache_dtype_ == "fp8_e4m3")
-      << "Unsupported kv_cache_dtype=" << kv_cache_dtype_;
+#if defined(USE_CUDA)
   if (kv_cache_dtype_ == "fp8_e4m3") {
     CHECK(block_size_ == 16 || block_size_ == 32 || block_size_ == 64 ||
           block_size_ == 128)
@@ -210,6 +215,7 @@ void KVCacheConfig::validate() const {
   CHECK(!enable_vmm_kvcache_ || kv_cache_dtype_ != "fp8_e4m3")
       << "Native FP8 requires finite initialized pages; this VMM path is not "
          "qualified.";
+#endif
   CHECK_GE(vmm_memory_reserve_bytes_, 0);
   CHECK_GT(vmm_startup_timeout_ms_, 0)
       << "vmm_startup_timeout_ms must be positive";

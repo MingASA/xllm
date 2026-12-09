@@ -28,8 +28,6 @@ limitations under the License.
 #include "common/macros.h"
 #include "common/metrics.h"
 #include "core/common/types.h"
-#include "core/framework/config/model_config.h"
-#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/vocab_validation.h"
 #include "framework/request/request_state.h"
@@ -41,23 +39,6 @@ limitations under the License.
 
 namespace xllm {
 namespace {
-
-bool get_enable_thinking(const nlohmann::json& chat_template_kwargs) {
-  const bool default_value =
-      !ModelConfig::get_instance().reasoning_parser().empty();
-  if (!chat_template_kwargs.contains("enable_thinking") &&
-      !chat_template_kwargs.contains("thinking")) {
-    return default_value;
-  }
-  bool enabled = false;
-  for (const char* key : {"enable_thinking", "thinking"}) {
-    const auto it = chat_template_kwargs.find(key);
-    if (it != chat_template_kwargs.end() && it->is_boolean()) {
-      enabled = enabled || it->get<bool>();
-    }
-  }
-  return enabled;
-}
 
 void append_stop_sequence_variant(const Tokenizer& tokenizer,
                                   std::string_view stop,
@@ -220,7 +201,7 @@ RequestSamplingParam LLMRequestFactory::build_sampling_param(
   RequestSamplingParam sampling_param = sp.to_sampling_param(best_of);
   sampling_param.device_min_tokens = sp.min_tokens > 0;
   sampling_param.json_object =
-      ServiceConfig::get_instance().enable_json_object_output() &&
+      options_->enable_json_object_output() &&
       sp.response_format == ResponseFormatType::JSON_OBJECT;
   return sampling_param;
 }
@@ -310,7 +291,7 @@ bool LLMRequestFactory::apply_json_object_grammar(
     reasoning_enabled =
         generation_mode == ChatTemplateGenerationMode::REASONING;
   } else {
-    reasoning_enabled = get_enable_thinking(sp.chat_template_kwargs);
+    reasoning_enabled = sp.thinking_enabled(options_->reasoning_parser());
   }
   req_state.json_object_grammar =
       get_json_object_grammar(reasoning_enabled, &grammar_error);
@@ -400,16 +381,6 @@ std::shared_ptr<Request> LLMRequestFactory::create(
                         sp.source_xservice_addr);
     return nullptr;
   }
-  // Model-aware complement to verify_params' 2000 cap: an oversized top-k
-  // would throw inside the sampler and take the whole batch down with it.
-  if (const auto error =
-          sampling_param.top_logprobs_vocab_error(model_args_->vocab_size())) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                        *error,
-                        sp.service_request_id,
-                        sp.source_xservice_addr);
-    return nullptr;
-  }
   const bool json_object = sampling_param.json_object;
   SchedulerParam scheduler_param = sp.to_scheduler_param();
 
@@ -459,6 +430,7 @@ std::shared_ptr<Request> LLMRequestFactory::create(
                          sp.decode_address,
                          call);
   req_state.arrival_time = arrival_time;
+  req_state.retain_first_token = options_->enable_disagg_pd();
   if (!sp.source_xservice_addr.empty()) {
     req_state.response_type = sp.response_type;
     req_state.response_model = sp.response_model;

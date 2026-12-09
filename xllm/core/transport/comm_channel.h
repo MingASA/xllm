@@ -29,7 +29,7 @@ limitations under the License.
 #include "runtime/forward_params.h"
 
 namespace xllm {
-class VlmForwardInput;
+class ForwardInput;
 class ForwardInputEncoding;
 
 class CommChannel {
@@ -39,6 +39,8 @@ class CommChannel {
   virtual bool hello() = 0;
 
   virtual bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) = 0;
+
+  virtual void get_store_key_layout(proto::StoreKeyLayout* layout) = 0;
 
   virtual bool get_cache_info(uint64_t& cluster_id,
                               std::string& addr,
@@ -70,7 +72,7 @@ class CommChannel {
       const std::vector<KVTransferMapping>& mappings) = 0;
 
   virtual void execute_llm_model_async(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) = 0;
 
@@ -79,7 +81,7 @@ class CommChannel {
       folly::Promise<std::optional<RawForwardOutput>>& promise) = 0;
 
   virtual void execute_vlm_model_async(
-      const VlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) = 0;
 
@@ -96,7 +98,8 @@ class CommChannel {
       const uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info) = 0;
 
-  virtual bool wait_for_kv_blocks_transfer(uint64_t batch_id) = 0;
+  virtual bool wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                           bool writeback = false) = 0;
 
   virtual void prefetch_from_storage(const StoragePrefetchRequest& request,
                                      std::shared_ptr<PrefetchResult> result,

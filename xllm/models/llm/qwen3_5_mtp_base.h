@@ -113,7 +113,7 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) override {
+                      const ModelParams& input_params) override {
     torch::NoGradGuard no_grad;
 
     if (dp_size_ > 1 && tokens.sizes() == 0) {
@@ -157,7 +157,7 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
     }
 
     std::optional<torch::Tensor> residual = std::nullopt;
-    if (!input_params.synchronize_draft_layer()) {
+    if (!input_params.parallel.synchronize_layer(/*layer_idx=*/0)) {
       return ModelOutput();
     }
     for (size_t i = 0; i < layers_.size(); ++i) {

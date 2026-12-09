@@ -41,7 +41,6 @@ from scripts.build_support.env import (
     set_musa_envs,
     set_npu_envs,
 )
-from scripts.build_support.npu_ops import stage_npu_ops_vendor as _stage_npu_ops_vendor
 from scripts.build_support.utils import (
     check_and_install_pre_commit,
     configure_ccache,
@@ -61,6 +60,19 @@ from scripts.build_support.utils import (
 from scripts.logger import logger
 
 BUILD_EXPORT: bool = True
+
+
+def _stage_native_sdk(cmake_cmd: str, cmake_dir: str, extdir: str, env: dict[str, str]) -> None:
+    """Install the extension SDK into the wheel without runtime dependencies."""
+    # Remove headers from previous builds so renamed or deleted APIs do not ship.
+    for relative_path in ("include/xllm", "lib/cmake/XLLMNative"):
+        destination = os.path.join(extdir, relative_path)
+        if os.path.isdir(destination):
+            shutil.rmtree(destination)
+    subprocess.check_call(
+        [cmake_cmd, "--install", cmake_dir, "--prefix", extdir, "--component", "native_sdk"],
+        env=env,
+    )
 
 
 def _maybe_compile_tilelang_kernels(device: str, jobs: int | str | None = None) -> None:
@@ -133,13 +145,12 @@ def _stage_triton_npu_runtime_binaries(base_dir: str, extdir: str, device: str) 
         return
 
     env_path = os.environ.get("TRITON_BINARY_PATH")
-    if env_path and os.path.isdir(env_path):
+    if env_path:
         source_dir = env_path
     else:
         source_dir = os.path.join(
             get_cmake_dir(),
-            "third_party",
-            "torch_npu_ops",
+            "xllm-kernel",
             "triton_npu",
             "binary",
         )
@@ -358,8 +369,8 @@ class ExtBuild(build_ext):
         if match is None:
             raise RuntimeError(f"Failed to parse CMake version from: {out!r}")
         cmake_major, cmake_minor = int(match.group("major")), int(match.group("minor"))
-        if (cmake_major, cmake_minor) < (3, 18):
-            raise RuntimeError("CMake >= 3.18.0 is required")
+        if (cmake_major, cmake_minor) < (3, 27):
+            raise RuntimeError("CMake >= 3.27.0 is required")
 
         try:
             # build extensions
@@ -405,6 +416,8 @@ class ExtBuild(build_ext):
             f"-DCMAKE_MAKE_PROGRAM={ninja_dir}",
             f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={extdir}",
             f"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={extdir}",
+            "-DCMAKE_INSTALL_INCLUDEDIR=include",
+            "-DCMAKE_INSTALL_LIBDIR=lib",
             "-DUSE_CCACHE=ON",
             f"-DPython_EXECUTABLE:FILEPATH={sys.executable}",
             f"-DCMAKE_BUILD_TYPE={build_type}",
@@ -519,9 +532,6 @@ class ExtBuild(build_ext):
 
         env: dict[str, str] = os.environ.copy()
         env["VCPKG_MAX_CONCURRENCY"] = str(max_jobs)
-        # xllm_ops otherwise defaults to twice the host CPU count, ignoring
-        # Ninja's job budget during its configure-time build.
-        env.setdefault("OPS_CPU_NUMBER", max_jobs)
         configure_ccache(env)
         logger.info(f"CMake Args: {cmake_args}")
         logger.info(f"Env: {env}")
@@ -541,9 +551,7 @@ class ExtBuild(build_ext):
         cmake_dir = get_cmake_dir()
         if self.build_test_targets and self.device == "musa":
             raise ValueError("Unit-test targets are not supported for the musa backend.")
-        # torch_npu_ops sets properties on its tests unconditionally, so keep
-        # registration enabled and select product/test targets at build time.
-        testing_option = f"-DBUILD_TESTING={'OFF' if self.device == 'musa' else 'ON'}"
+        testing_option = f"-DBUILD_TESTING={'ON' if self.build_test_targets else 'OFF'}"
         subprocess.check_call([cmake_cmd, self.base_dir] + cmake_args + [testing_option], cwd=cmake_dir, env=env)
         with open(os.path.join(cmake_dir, "mooncake_ha_runtime_libraries.txt"), encoding="utf-8") as runtime_file:
             ha_libraries = runtime_file.read().splitlines()
@@ -572,6 +580,7 @@ class ExtBuild(build_ext):
             build_targets.append("export_module")
         build_cmd = [cmake_cmd, "--build", ".", "--verbose"] + build_args + ["--target"]
         subprocess.check_call(build_cmd + build_targets, cwd=cmake_dir, env=env)
+        _stage_native_sdk(cmake_cmd, cmake_dir, extdir, env)
 
         server_output_dir = os.path.join(os.path.dirname(cmake_dir), "xllm/core/server/")
         os.makedirs(server_output_dir, exist_ok=True)
@@ -610,7 +619,12 @@ class ExtBuild(build_ext):
 
         _stage_triton_npu_runtime_binaries(self.base_dir, extdir, self.device)
 
-        _stage_npu_ops_vendor(self.base_dir, extdir, self.device, env)
+        # Operators come from CANN and xllm-kernel; remove old vendor bundles.
+        legacy_opp = os.path.join(extdir, "opp")
+        if os.path.islink(legacy_opp) or os.path.isfile(legacy_opp):
+            os.remove(legacy_opp)
+        elif os.path.isdir(legacy_opp):
+            shutil.rmtree(legacy_opp)
 
         _stage_mooncake_runtime_binaries(cmake_dir, extdir)
 

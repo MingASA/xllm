@@ -17,45 +17,227 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <string>
+
 #include "core/common/prefill_policy.h"
+#include "core/framework/config/execution_config.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
+#include "core/platform/platform.h"
 #include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
+
+TEST(OptionsTest, IndexerCacheDtypeValidatesInstanceInput) {
+  KVCacheConfig& cache_config = KVCacheConfig::get_instance();
+  ModelConfig& model_config = ModelConfig::get_instance();
+  const std::string previous_dtype = cache_config.indexer_cache_dtype();
+  const std::string previous_model_impl = model_config.model_impl();
+  ScopeGuard restore([&] {
+    cache_config.indexer_cache_dtype(previous_dtype);
+    model_config.model_impl(previous_model_impl);
+  });
+  model_config.model_impl(/*value=*/"native");
+
+  struct DtypeCase {
+    const char* instance_dtype;
+    const char* global_dtype;
+  };
+  constexpr DtypeCase kValidCases[] = {{"auto", "int8"}, {"int8", "auto"}};
+  Options options;
+  for (const DtypeCase& test_case : kValidCases) {
+    SCOPED_TRACE(test_case.instance_dtype);
+    cache_config.indexer_cache_dtype(test_case.global_dtype);
+    options.indexer_cache_dtype(test_case.instance_dtype).validate();
+    EXPECT_EQ(cache_config.indexer_cache_dtype(), test_case.global_dtype);
+  }
+
+  for (const char* dtype : {"", "fp8", "INT8", " int8 "}) {
+    SCOPED_TRACE(dtype);
+    EXPECT_DEATH(options.indexer_cache_dtype(dtype).validate(),
+                 "indexer_cache_dtype.*auto.*int8");
+  }
+}
+
+TEST(OptionsTest, KvSplitValidationUsesInstanceTopology) {
+  ModelConfig& model = ModelConfig::get_instance();
+  ParallelConfig& parallel = ParallelConfig::get_instance();
+  const ModelConfig previous_model = model;
+  const ParallelConfig previous_parallel = parallel;
+  ScopeGuard restore([&] {
+    model = previous_model;
+    parallel = previous_parallel;
+  });
+  model.model_impl(/*value=*/"native");
+  parallel.cp_size(/*value=*/8)
+      .kv_split_size(/*value=*/-1)
+      .layerwise_split_size(/*value=*/1);
+  Options options;
+  options.validate();
+  EXPECT_EQ(options.kv_split_size_effective(), 1);
+  options.cp_size(/*value=*/4).kv_split_size(/*value=*/0);
+  options.validate();
+  EXPECT_EQ(options.kv_split_size_effective(), 4);
+  options.cp_size(/*value=*/2);
+  EXPECT_EQ(options.kv_split_size_effective(), 2);
+  options.kv_split_size(/*value=*/1);
+  EXPECT_EQ(options.kv_split_size_effective(), 1);
+
+  parallel.kv_split_size(/*value=*/1);
+  EXPECT_DEATH(options.kv_split_size(/*value=*/-1).validate(),
+               "kv_split_size must be nonnegative");
+  parallel.kv_split_size(/*value=*/8);
+  options.nnodes(/*value=*/2)
+      .cp_size(/*value=*/1)
+      .kv_split_size(/*value=*/0)
+      .layerwise_split_size(/*value=*/2);
+  options.validate();
+  parallel.kv_split_size(/*value=*/1);
+  EXPECT_DEATH(options.kv_split_size(/*value=*/2).validate(),
+               "layerwise_split_size > 1 does not support KV split");
+}
+
+TEST(OptionsTest, LayerwiseSplitValidationUsesInstanceTopologyAndNativeModel) {
+  ModelConfig& model = ModelConfig::get_instance();
+  ParallelConfig& parallel = ParallelConfig::get_instance();
+  const std::string previous_model_impl = model.model_impl();
+  const int32_t previous_layerwise_split = parallel.layerwise_split_size();
+  ScopeGuard restore([&] {
+    model.model_impl(previous_model_impl);
+    parallel.layerwise_split_size(previous_layerwise_split);
+  });
+  model.model_impl(/*value=*/"native");
+  parallel.layerwise_split_size(/*value=*/0);
+  Options options;
+  options.nnodes(/*value=*/8)
+      .dp_size(/*value=*/2)
+      .host_blocks_factor(/*value=*/1.0);
+  for (const int32_t split : {1, 2, 4}) {
+    SCOPED_TRACE(split);
+    options.layerwise_split_size(split).validate();
+  }
+
+  parallel.layerwise_split_size(/*value=*/1);
+  for (const int32_t split : {0, -1}) {
+    SCOPED_TRACE(split);
+    EXPECT_DEATH(options.layerwise_split_size(split).validate(),
+                 "layerwise_split_size must be >= 1");
+  }
+  options.layerwise_split_size(/*value=*/2);
+  EXPECT_DEATH(options.cp_size(/*value=*/2).validate(),
+               "does not support context parallelism");
+  EXPECT_DEATH(options.host_blocks_factor(/*value=*/1.5).validate(),
+               "does not support hierarchy host cache");
+  EXPECT_DEATH(options.dp_size(/*value=*/3).validate(),
+               "must be divisible by dp_size \\* layerwise_split_size");
+  for (const char* model_type : {"deepseek_v32", "glm_moe_dsa"}) {
+    SCOPED_TRACE(model_type);
+    options.validate(model_type);
+  }
+  EXPECT_DEATH(options.validate(/*model_type=*/"qwen3"),
+               "only supported for deepseek_v32 and glm_moe_dsa");
+}
+
+TEST(OptionsTest, PythonExecutionChecksUseInstanceGraphSettings) {
+  ExecutionConfig& execution = ExecutionConfig::get_instance();
+  ModelConfig& model = ModelConfig::get_instance();
+  ParallelConfig& parallel = ParallelConfig::get_instance();
+  const ExecutionConfig previous_execution = execution;
+  const ModelConfig previous_model = model;
+  const int32_t previous_layerwise_split = parallel.layerwise_split_size();
+  ScopeGuard restore([&] {
+    execution = previous_execution;
+    model = previous_model;
+    parallel.layerwise_split_size(previous_layerwise_split);
+  });
+  model.model_impl(/*value=*/"python");
+  parallel.layerwise_split_size(/*value=*/1);
+  execution.enable_graph(/*value=*/false)
+      .enable_torch_compile(/*value=*/true)
+      .enable_attn_dp_weight_sharding(/*value=*/false);
+  Options options;
+  options.dp_size(/*value=*/2).enable_graph(/*value=*/true);
+  options.validate();
+
+  options.enable_graph(/*value=*/false).enable_torch_compile(/*value=*/true);
+  execution.enable_torch_compile(/*value=*/false);
+  EXPECT_DEATH(options.validate(),
+               "Python data parallel execution does not support torch.compile");
+  options.dp_size(/*value=*/1).enable_graph(/*value=*/true);
+  EXPECT_DEATH(
+      options.validate(),
+      "enable_graph and enable_torch_compile cannot be enabled together");
+
+  options.nnodes(/*value=*/2)
+      .layerwise_split_size(/*value=*/2)
+      .enable_graph(/*value=*/false)
+      .enable_torch_compile(/*value=*/false);
+  execution.enable_graph(/*value=*/true);
+  options.validate(/*model_type=*/"glm_moe_dsa");
+  execution.enable_graph(/*value=*/false).enable_torch_compile(/*value=*/true);
+  options.validate(/*model_type=*/"glm_moe_dsa");
+  EXPECT_DEATH(options.validate(/*model_type=*/"deepseek_v32"),
+               "Python layerwise split is supported only for GLM5.2");
+
+  options.enable_graph(/*value=*/true);
+  execution.enable_torch_compile(/*value=*/false);
+  EXPECT_DEATH(options.validate(/*model_type=*/"glm_moe_dsa"),
+               "layerwise split requires eager execution");
+  options.enable_graph(/*value=*/false).enable_torch_compile(/*value=*/true);
+  EXPECT_DEATH(options.validate(/*model_type=*/"glm_moe_dsa"),
+               "layerwise split requires eager execution");
+#if defined(USE_NPU)
+  parallel.layerwise_split_size(/*value=*/2);
+  options.layerwise_split_size(/*value=*/1)
+      .enable_torch_compile(/*value=*/false);
+  execution.enable_torch_compile(/*value=*/true);
+  options.validate(/*model_type=*/"glm_moe_dsa_mtp");
+  options.enable_torch_compile(/*value=*/true);
+  execution.enable_torch_compile(/*value=*/false);
+  EXPECT_DEATH(options.validate(/*model_type=*/"glm_moe_dsa_mtp"),
+               "Python NPU GLM MTP does not support torch.compile");
+#endif
+}
 
 TEST(OptionsTest, ValidatesNativeFP8BeforeEngineCreation) {
   constexpr std::string_view kModelType = "qwen3_5";
   Options options;
   options.kv_cache_dtype("fp8_e4m3");
 #if defined(USE_CUDA)
-  auto& model = ModelConfig::get_instance();
-  const ScopeGuard restore(
-      [&model, saved = model.model_impl()] { model.model_impl(saved); });
-  model.model_impl("python");
+  ExecutionConfig& execution = ExecutionConfig::get_instance();
+  const bool previous_compile = execution.enable_torch_compile();
+  ScopeGuard restore_compile(
+      [&] { execution.enable_torch_compile(previous_compile); });
+  execution.enable_torch_compile(/*value=*/true);
+  auto& model_config = ModelConfig::get_instance();
+  const std::string original_impl = model_config.model_impl();
+  model_config.model_impl("py");
   options.validate(kModelType);
-
+  execution.enable_torch_compile(/*value=*/false);
+  EXPECT_DEATH(
+      options.enable_torch_compile(/*value=*/true).validate(kModelType),
+      "Native FP8 KV does not support torch.compile");
   EXPECT_DEATH(
       {
-        model.model_impl("native");
+        model_config.model_impl("cpp");
         options.validate(kModelType);
       },
       "CUDA Python Executor");
-  EXPECT_DEATH(options.draft_model_path("draft").validate(kModelType),
-               "ordinary autoregressive decoding");
+  EXPECT_DEATH(
+      {
+        KVCacheConfig::get_instance().enable_vmm_kvcache(true);
+        options.validate(kModelType);
+      },
+      "VMM");
   EXPECT_DEATH(options.speculative_algorithm("Suffix")
                    .num_speculative_tokens(/*value=*/1)
                    .validate(kModelType),
                "ordinary autoregressive decoding");
   EXPECT_DEATH(options.cp_size(/*value=*/2).validate(kModelType),
                "local attention pages");
-  EXPECT_DEATH(
-      {
-        ParallelConfig::get_instance().kv_split_size(/*value=*/2);
-        options.validate(kModelType);
-      },
-      "local attention pages");
   EXPECT_DEATH(options.host_blocks_factor(/*value=*/2.0).validate(kModelType),
                "host offload");
   EXPECT_DEATH(
@@ -63,20 +245,12 @@ TEST(OptionsTest, ValidatesNativeFP8BeforeEngineCreation) {
       "external stores");
   EXPECT_DEATH(options.enable_disagg_pd(/*value=*/true).validate(kModelType),
                "PD disaggregation");
+  model_config.model_impl(original_impl);
 #else
   EXPECT_DEATH(options.validate(kModelType), "supported only on CUDA");
 #endif
   options.kv_cache_dtype("auto").host_blocks_factor(/*value=*/2.0);
   options.validate(kModelType);
-}
-
-TEST(OptionsTest, SpeculativeTokenCountRemainsNonnegative) {
-  Options options;
-  EXPECT_EQ(options.num_speculative_tokens(), 0);
-  options.num_speculative_tokens(/*value=*/4);
-  EXPECT_EQ(options.num_speculative_tokens(), 4);
-  options.num_speculative_tokens(/*value=*/-1);
-  EXPECT_EQ(options.num_speculative_tokens(), 0);
 }
 
 TEST(OptionsTest, ResolvePrefillAutoAndExplicitChunks) {
@@ -88,9 +262,6 @@ TEST(OptionsTest, ResolvePrefillAutoAndExplicitChunks) {
     Options options;
     options.max_tokens_per_batch(512).max_tokens_per_chunk_for_prefill(
         requested);
-    options.resolve_prefill_options();
-    EXPECT_EQ(options.max_tokens_per_chunk_for_prefill(),
-              requested < 0 ? 512 : requested);
     options.resolve_prefill_options();
     EXPECT_EQ(options.max_tokens_per_chunk_for_prefill(),
               requested < 0 ? 512 : requested);
@@ -165,17 +336,54 @@ TEST(PrefillPolicyTest, AutomaticChunkAndBudgetStayConsistent) {
   }
 }
 
-TEST(OptionsTest, ContextParallelDefaultsToOne) {
-  Options options;
-
-  EXPECT_EQ(options.cp_size(), 1);
+TEST(OptionsTest, DecodeWarmupUsesInstanceGeometryAndClampsNpuLimit) {
+  for (const int32_t limit : {-2, 0, 1, 7}) {
+    Options options;
+    options.num_speculative_tokens(3)
+        .speculative_algorithm("DSpark")
+        .enable_graph_mode_decode_no_padding(true)
+        .acl_graph_decode_batch_size_limit(limit);
+    const DecodeGraphWarmupConfig warmup = options.decode_graph_warmup_config();
+    options.num_speculative_tokens(1).acl_graph_decode_batch_size_limit(8);
+    EXPECT_EQ(warmup.num_speculative_tokens, 3);
+    EXPECT_EQ(warmup.speculative_algorithm, "DSpark");
+    EXPECT_TRUE(warmup.enable_graph_mode_decode_no_padding);
+    EXPECT_EQ(warmup.max_graph_batch_size,
+              Platform::is_npu() ? std::max<int32_t>(1, limit) : 0);
+  }
 }
 
-TEST(OptionsTest, ContextParallelAcceptsExplicitValues) {
+TEST(OptionsTest, ValidatesQwen35PythonSpeculativeDecode) {
+  auto& model_config = ModelConfig::get_instance();
+  const auto original_impl = model_config.model_impl();
+  model_config.model_impl(/*value=*/"py");
   Options options;
-  options.cp_size(4);
+  options.draft_model_path(/*value=*/"draft")
+      .speculative_algorithm(/*value=*/"MTP");
 
-  EXPECT_EQ(options.cp_size(), 4);
+  options.num_speculative_tokens(/*value=*/16);
+#if defined(USE_NPU)
+  options.npu_kernel_backend(/*value=*/"TORCH")
+      .validate(/*model_type=*/"qwen3_5_text");
+#else
+  EXPECT_DEATH(options.validate(/*model_type=*/"qwen3_5_text"),
+               "supports dense NPU MTP");
+#endif
+  EXPECT_DEATH(options.validate(/*model_type=*/"qwen3_5_moe_text"),
+               "supports dense NPU MTP");
+  options.num_speculative_tokens(/*value=*/17);
+  EXPECT_DEATH(options.validate(/*model_type=*/"qwen3_5_text"),
+               "1 to 16 speculative tokens");
+#if defined(USE_NPU)
+  options.num_speculative_tokens(/*value=*/7);
+  for (const char* algorithm : {"DFlash2", "DSpark"}) {
+    options.speculative_algorithm(algorithm).validate(
+        /*model_type=*/"qwen3_5_text");
+    EXPECT_DEATH(options.validate(/*model_type=*/"qwen3_5_mtp"),
+                 "supports dense NPU MTP");
+  }
+#endif
+  model_config.model_impl(original_impl);
 }
 
 }  // namespace

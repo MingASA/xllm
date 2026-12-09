@@ -20,7 +20,7 @@ limitations under the License.
 #include "core/kernels/npu/utils.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "core/platform/platform.h"
-#include "ops_npu/npu_ops.h"
+#include "csrc/npu/atb_adapter/ops_api.h"
 
 namespace {
 
@@ -57,8 +57,8 @@ void ascend950_paged_attention(const torch::Tensor& query,
         v_cache.index_select(0, block_indices)
             .reshape({num_blocks * block_size, num_kv_heads, head_size})
             .narrow(0, 0, seq_len);
-    key = xllm::kernel::npu::expand_kv_heads(key, num_heads, num_kv_heads);
-    value = xllm::kernel::npu::expand_kv_heads(value, num_heads, num_kv_heads);
+    key = xllm::kernel::npu::expand_kv_heads(key, num_heads);
+    value = xllm::kernel::npu::expand_kv_heads(value, num_heads);
 
     const torch::Tensor query_4d = query[batch_index].unsqueeze(0).unsqueeze(2);
     const torch::Tensor key_4d = key.permute({1, 0, 2}).unsqueeze(0);
@@ -110,33 +110,6 @@ void batch_prefill(const torch::Tensor& query,
   int64_t num_kv_heads = key.size(-2);
   atb::npu_flash_attention(
       query, key, value, mask, seq_len, scale, num_heads, num_kv_heads, output);
-}
-
-void batch_chunked_paged_prefill(const torch::Tensor& query,
-                                 const torch::Tensor& k_cache,
-                                 const torch::Tensor& v_cache,
-                                 float scale,
-                                 const torch::Tensor& block_table,
-                                 const torch::Tensor& seq_lens,
-                                 const torch::Tensor& attn_mask,
-                                 const torch::Tensor& q_seq_lens,
-                                 torch::Tensor& output) {
-  int64_t head_size = query.size(-1);
-  int64_t num_heads = query.size(-2);
-  int64_t num_kv_heads = k_cache.size(-2);
-  auto q = query.view({-1, num_heads, head_size});
-  auto o = output.view({-1, num_heads, head_size});
-  atb::npu_chunked_paged_attention(q,
-                                   k_cache,
-                                   v_cache,
-                                   num_kv_heads,
-                                   num_heads,
-                                   scale,
-                                   block_table,
-                                   seq_lens,
-                                   attn_mask,
-                                   q_seq_lens,
-                                   o);
 }
 
 void batch_decode(const torch::Tensor& query,

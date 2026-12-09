@@ -25,13 +25,13 @@ limitations under the License.
 #include "common/types.h"
 #include "core/kv_cache/layout/cache_layout_types.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
-#include "core/kv_cache/layout/layerwise_split_layout.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 
 namespace xllm {
 
 class ModelArgs;
 namespace runtime {
-struct Options;
+class Options;
 }
 
 struct KVCacheMemorySnapshot {
@@ -61,6 +61,8 @@ struct KVCacheEstimateOptions {
   // block id. Internal accounting only; this is not a user configuration.
   int64_t embedding_context_bytes_per_block = 0;
   int64_t block_size = 0;
+  // Effective KV split; the runtime boundary resolves zero to the CP width.
+  int32_t kv_split_size = 1;
   int64_t world_size = 1;
   int64_t n_local_kv_heads = 0;
   int64_t n_local_linear_k_heads = 0;
@@ -121,20 +123,11 @@ struct DeepSeekV4KVCacheEstimateCost {
   int64_t manager_blocks_per_unit = 1;
 };
 
-std::vector<bool> resolve_indexer_cache_enabled_layers(
-    const ModelArgs& model_args);
-
-// Linear-attention layers stay owned on every rank. Full-attention layers
-// follow LayerwiseSplitLayout.
-std::vector<bool> build_layer_cache_owned(const ModelArgs& model_args,
-                                          const LayerwiseSplitLayout& layout,
-                                          int64_t num_layers);
-
 // Common block count across a layerwise split group. Each rank pays for the
 // layers it owns plus one shared scratch layer of the same per-block cost, so
 // the group settles on the smallest count any rank can afford.
 int64_t estimate_layerwise_split_block_count(
-    const ModelArgs& model_args,
+    const ModelCacheLayout& layout,
     int32_t layerwise_split_size,
     const KVCacheCapacity& kv_cache_cap,
     int64_t available_bytes,
@@ -163,11 +156,7 @@ struct SharedStaticKVCachePlan {
   KVCacheCapacity draft;
 };
 
-SharedStaticKVCachePlan plan_shared_static_kv_cache(
-    KVCacheCapacity target_cap,
-    KVCacheCapacity draft_cap,
-    const ModelArgs& target_args,
-    int64_t world_size,
-    torch::ScalarType dtype);
+SharedStaticKVCachePlan plan_shared_static_kv_cache(KVCacheCapacity target_cap,
+                                                    KVCacheCapacity draft_cap);
 
 }  // namespace xllm

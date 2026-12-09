@@ -15,16 +15,18 @@
 """MLA DSpark checkpoint, rotary and compressed-attention contracts."""
 
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
-import torch.nn.functional as F
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import kernels
+from xllm.python.attention.backend import LayerCache
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models import glm5_dspark
-from xllm.python.models.glm5_dspark import Glm5DSparkConfig, Glm5DSparkForCausalLM, _apply_rope
+from xllm.python.models.glm5_dspark import Glm5DSparkConfig, Glm5DSparkForCausalLM, Glm5DSparkModel, _apply_rope
 
 
 def _config(**overrides: object) -> dict:
@@ -46,7 +48,6 @@ def _config(**overrides: object) -> dict:
         max_position_embeddings=32,
         markov_rank=2,
         dtype="float32",
-        device="cpu",
         tie_word_embeddings=False,
     )
     values.update(overrides)
@@ -60,7 +61,7 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Glm5DSparkForCausalLM:
 
     monkeypatch.setattr(kernels, "rms_norm", rms_norm)
     monkeypatch.setattr(kernels, "prepare_row_parallel_weight", lambda weight: (weight, False))
-    result = Glm5DSparkForCausalLM(_config(enable_confidence_head=True, confidence_head_with_markov=True))
+    result = Glm5DSparkForCausalLM(*split_parallel_config(_config()), torch.device("cpu"))
     torch.manual_seed(17)
     with torch.no_grad():
         result.model.context_proj.load_weight(torch.randn(8, 16), 0)
@@ -100,7 +101,8 @@ def test_speculators_config_uses_mla_dimensions_and_nested_rope() -> None:
                     sliding_window=None,
                 ),
             ),
-        }
+        },
+        {},
     )
     config.validate()
     assert config.head_dim == 256
@@ -113,7 +115,7 @@ def test_speculators_config_uses_mla_dimensions_and_nested_rope() -> None:
 @pytest.mark.parametrize("override", [{"q_lora_rank": 0}, {"qk_rope_head_dim": 3}, {"attention_bias": True}])
 def test_invalid_projection_geometry_is_rejected(override: dict) -> None:
     with pytest.raises(ValueError):
-        Glm5DSparkForCausalLM(_config(**override))
+        Glm5DSparkForCausalLM(*split_parallel_config(_config(**override)), torch.device("cpu"))
 
 
 def test_interleaved_rope_rotates_adjacent_pairs() -> None:
@@ -177,7 +179,9 @@ def test_context_writes_compressed_latent_and_rotary_cache_only(
     monkeypatch.setattr(glm5_dspark, "reshape_paged_cache", scatter)
     caches = [(torch.full((1, 8, 1, 4), 42.0), torch.full((1, 8, 1, 2), 43.0)) for _ in range(2)]
     hidden = torch.randn(3, 16)
-    model.write_context_kv(hidden, torch.arange(3), torch.tensor([1, -1, 3]), caches, None)
+    cast("Glm5DSparkModel", model.model).write_context_kv(
+        hidden, torch.arange(3), torch.tensor([1, -1, 3]), [LayerCache(*cache) for cache in caches], None
+    )
     assert calls == [(torch.Size([3, 1, 4]), torch.Size([3, 1, 2]))] * 2
     for latent_cache, rope_cache in caches:
         assert torch.all(latent_cache[0, 2] == 42)
@@ -186,11 +190,11 @@ def test_context_writes_compressed_latent_and_rotary_cache_only(
 
 def test_attention_tp_loads_head_shards_and_replicated_latents(model: Glm5DSparkForCausalLM) -> None:
     tensors = {key: value.detach().clone() for key, value in model.model.layers[0].self_attn.state_dict().items()}
-    cfg = Glm5DSparkConfig.from_dict(_config(tp_size=2, tp_rank=1))
+    cfg = Glm5DSparkConfig.from_dict(*split_parallel_config(_config(tp_size=2, tp_rank=1)))
     cfg.validate()
     from xllm.python.models.glm5_dspark import Glm5DSparkAttention
 
-    attention = Glm5DSparkAttention(cfg, 0, torch.float32, torch.device("cpu"))
+    attention = Glm5DSparkAttention(cfg, 0, torch.device("cpu"))
     attention.load_weights(ScopedWeightLoader([_StateDict(tensors)]), ParallelLoadContext(1, 2))
     torch.testing.assert_close(attention.q_a_proj.weight, tensors["q_a_proj.weight"])
     torch.testing.assert_close(attention.kv_a_proj_with_mqa.weight, tensors["kv_a_proj_with_mqa.weight"])
@@ -207,7 +211,7 @@ def test_checkpoint_loads_original_mla_and_context_weight_names(model: Glm5DSpar
         tensors[f"layers.{index}.mlp.gate_proj.weight"], tensors[f"layers.{index}.mlp.up_proj.weight"] = fused.chunk(2)
     tensors["embed_tokens.weight"] = torch.randn(16, 8)
     tensors["lm_head.weight"] = torch.randn(16, 8)
-    model.load_weights([_StateDict(tensors)], 0, 1)
+    model.load_weights([_StateDict(tensors)])
     torch.testing.assert_close(model.model.context_projection_weight, tensors["context_proj.weight"])
     torch.testing.assert_close(model.model.context_norm.weight, tensors["context_norm.weight"])
     torch.testing.assert_close(model.model.embed_tokens.weight, tensors["embed_tokens.weight"])

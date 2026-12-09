@@ -17,21 +17,29 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 
 #include "core/kv_cache/transfer/host_transfer/layout.h"
+
+#if defined(USE_NPU)
+#include "core/platform/npu/npu_layer_synchronizer.h"
+#endif
 
 namespace xllm {
 
 class Device;
+#if defined(USE_NPU)
+class FabricHostAllocator;
+class FabricPrefillWriteback : public NPULayerEventRecorder {
+ public:
+  virtual void finish() = 0;
+};
+#endif
 class LayerSynchronizer;
 class Stream;
 class StreamEvent;
 
 struct HostKVLoadHandle {
   std::shared_ptr<LayerSynchronizer> synchronizer;
-  uint32_t layers_per_event = 1;
-  std::optional<uint32_t> draft_event_index;
   // Snapshot of preceding model work, before this load is registered. Keep it
   // alive through the consumer task so reused HBM destinations are safe.
   std::shared_ptr<StreamEvent> producer_ready;
@@ -45,13 +53,25 @@ enum class HostKVTransferMode : uint8_t {
 struct HostKVTransferConfig {
   uint32_t layer_copy_batches = 1;
   HostKVTransferMode mode = HostKVTransferMode::AUTO;
+#if defined(USE_NPU)
+  std::shared_ptr<FabricHostAllocator> fabric_allocator;
+#endif
 };
 
 class HostKVTransfer {
  public:
   virtual ~HostKVTransfer() = default;
 
-  virtual HostKVLoadHandle prepare_load(bool draft = false) = 0;
+#if defined(USE_NPU)
+  virtual std::shared_ptr<FabricPrefillWriteback> start_prefill_writeback(
+      const HostKVRequest& blocks,
+      const Stream& producer,
+      std::shared_ptr<NPULayerEventRecorder> other_recorder);
+  virtual std::shared_ptr<StreamEvent> record_writeback_completion();
+#endif
+  virtual uint32_t layers_per_event() const = 0;
+  virtual uint32_t load_event_count() const = 0;
+  virtual HostKVLoadHandle prepare_load(const HostKVRequest& request);
   // Success means all layer-ready events have been recorded.
   bool load(const HostKVRequest& request, const HostKVLoadHandle& handle);
   // Success means Host data is safe for CPU and Store access.
@@ -63,17 +83,13 @@ class HostKVTransfer {
   explicit HostKVTransfer(HostKVLayout layout);
 
   const HostKVLayout& layout() const { return layout_; }
-  virtual uint32_t load_event_count() const = 0;
-  virtual uint32_t layers_per_event() const = 0;
   virtual bool load_impl(const HostKVRequest& request,
                          const HostKVLoadHandle& handle) = 0;
   virtual bool offload_impl(const HostKVRequest& request) = 0;
 
- private:
   bool valid_request(const HostKVRequest& request, bool is_load) const;
-  bool valid_handle(const HostKVRequest& request,
-                    const HostKVLoadHandle& handle) const;
 
+ private:
   const HostKVLayout layout_;
 };
 

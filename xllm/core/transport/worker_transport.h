@@ -30,7 +30,7 @@ limitations under the License.
 
 namespace xllm {
 class CommChannel;
-class VlmForwardInput;
+class ForwardInput;
 class ForwardInputEncoding;
 
 // Owns worker communication resources and selects the model payload route.
@@ -47,6 +47,8 @@ class WorkerTransport final {
   bool hello();
 
   bool allocate_kv_cache(const KVCacheShape& kv_cache_shape);
+
+  void get_store_key_layout(proto::StoreKeyLayout* layout);
 
   bool get_cache_info(uint64_t& cluster_id, std::string& addr, uint16_t& port);
 
@@ -75,7 +77,7 @@ class WorkerTransport final {
                       const std::vector<KVTransferMapping>& mappings);
 
   void execute_llm_model_async(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr);
 
@@ -84,7 +86,7 @@ class WorkerTransport final {
       folly::Promise<std::optional<RawForwardOutput>>& promise);
 
   void execute_vlm_model_async(
-      const VlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr);
 
@@ -100,7 +102,7 @@ class WorkerTransport final {
       const uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info);
 
-  bool wait_for_kv_blocks_transfer(uint64_t batch_id);
+  bool wait_for_kv_blocks_transfer(uint64_t batch_id, bool writeback = false);
 
   void prefetch_from_storage(const StoragePrefetchRequest& request,
                              std::shared_ptr<PrefetchResult> result,

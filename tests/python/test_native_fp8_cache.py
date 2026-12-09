@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -25,19 +27,44 @@ from xllm.python.attention.backend import LayerCache
 from xllm.python.model_loader.quantized_weight_loader import load_kv_cache_scales
 
 if TYPE_CHECKING:
-    from xllm.python.attention.flashinfer_native_kv import FlashInferNativeKVBackend
+    from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
 
 
 _SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
 
 
+@pytest.mark.skipif(not _SM90, reason="requires SM90")
+def test_cuda_startup_without_triton() -> None:
+    pytest.importorskip("flashinfer")
+    # Start a fresh registry with Triton unavailable to discovery and import.
+    script = """
+import sys
+sys.modules["triton"] = None
+import pytest
+import torch
+from xllm import xllm_export
+from xllm.python import initialize_runtime
+
+initialize_runtime()
+from xllm_kernel.ops.positional_encoding import PARTIAL_ROTARY_EMBEDDING_OPERATION
+from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
+
+assert PARTIAL_ROTARY_EMBEDDING_OPERATION.prepared is not None
+assert "xllm_kernel.ops.kv_cache._triton.write_fp8_kv" not in sys.modules
+assert "xllm_kernel.ops.quantization._triton.query_quantization" not in sys.modules
+with pytest.raises(RuntimeError, match="Native FP8 KV.*prepared at startup with Triton"):
+    FlashInferFp8KVBackend(8, 1, 128, 0.125, 0, torch.device("cuda"), torch.bfloat16, "fp8_e4m3")
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
 @pytest.fixture
-def backend_type() -> type[FlashInferNativeKVBackend]:
+def backend_type() -> type[FlashInferFp8KVBackend]:
     pytest.importorskip("triton")
     pytest.importorskip("flashinfer")
-    from xllm.python.attention.flashinfer_native_kv import FlashInferNativeKVBackend
+    from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
 
-    return FlashInferNativeKVBackend
+    return FlashInferFp8KVBackend
 
 
 @pytest.mark.parametrize(
@@ -76,7 +103,7 @@ def test_invalid_checkpoint_scales(tmp_path: Path, scales: object) -> None:
 
 
 @pytest.fixture
-def storage_backend(backend_type: type[FlashInferNativeKVBackend]) -> FlashInferNativeKVBackend:
+def storage_backend(backend_type: type[FlashInferFp8KVBackend]) -> FlashInferFp8KVBackend:
     # Binding needs the workspace device, but does not allocate or launch CUDA kernels.
     backend = backend_type.__new__(backend_type)
     backend.head_dim = 256
@@ -92,22 +119,22 @@ def storage_backend(backend_type: type[FlashInferNativeKVBackend]) -> FlashInfer
     "device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not _SM90, reason="requires SM90"))]
 )
 def test_fp8_binding_preserves_storage_and_whole_page_copy(
-    storage_backend: FlashInferNativeKVBackend, device: str
+    storage_backend: FlashInferFp8KVBackend, device: str
 ) -> None:
     storage_backend._decode_workspace = torch.empty(0, device=device)
     owner_k = torch.zeros((3, 128, 4, 256), dtype=torch.float8_e4m3fn, device=device)
     owner_v = torch.zeros_like(owner_k)
     caches = [LayerCache(None, None), LayerCache(owner_k, owner_v)]
     storage_backend.bind_kv_caches(caches)
-    key, value = storage_backend._pages[1]
+    key, value = storage_backend._kv_caches[1].key, storage_backend._kv_caches[1].value
+    assert key is not None and value is not None
     assert key.dtype == value.dtype == torch.float8_e4m3fn
     assert key.data_ptr() == owner_k.data_ptr()
     assert value.data_ptr() == owner_v.data_ptr()
     assert storage_backend._kv_caches is caches
-    assert 0 not in storage_backend._pages
     info = storage_backend.native_kv_runtime_info()
     actual_storage = owner_k.untyped_storage().nbytes() + owner_v.untyped_storage().nbytes()
-    assert info["resident_KV_bytes"] == info["KV_tensor_address_bytes"] == actual_storage
+    assert info["resident_KV_bytes"] == actual_storage
     owner_k[0].view(torch.uint8).fill_(17)
     owner_v[0].view(torch.uint8).fill_(29)
     owner_k[2].copy_(owner_k[0])
@@ -118,7 +145,7 @@ def test_fp8_binding_preserves_storage_and_whole_page_copy(
 
 
 @pytest.mark.parametrize("kind", ["bf16", "byte", "shape", "strides", "missing_value"])
-def test_fp8_binding_rejects_wrong_physical_storage(storage_backend: FlashInferNativeKVBackend, kind: str) -> None:
+def test_fp8_binding_rejects_wrong_physical_storage(storage_backend: FlashInferFp8KVBackend, kind: str) -> None:
     key = torch.zeros((2, 128, 4, 256), dtype=torch.float8_e4m3fn)
     if kind == "byte":
         key = key.view(torch.uint8)
@@ -134,9 +161,7 @@ def test_fp8_binding_rejects_wrong_physical_storage(storage_backend: FlashInferN
 
 
 @pytest.mark.parametrize("shape", [(2, 64, 4, 256), (3, 128, 4, 256)])
-def test_fp8_layers_must_share_page_geometry(
-    storage_backend: FlashInferNativeKVBackend, shape: tuple[int, ...]
-) -> None:
+def test_fp8_layers_must_share_page_geometry(storage_backend: FlashInferFp8KVBackend, shape: tuple[int, ...]) -> None:
     first = torch.zeros((2, 128, 4, 256), dtype=torch.float8_e4m3fn)
     other = torch.zeros(shape, dtype=torch.float8_e4m3fn)
     with pytest.raises(ValueError, match="same page geometry"):
@@ -148,7 +173,7 @@ def test_fp8_layers_must_share_page_geometry(
     [(0, 128, "nonempty resident pages"), (2, 0, "nonempty resident pages"), (2, 256, "XQA page size")],
 )
 def test_fp8_rejects_invalid_pages(
-    storage_backend: FlashInferNativeKVBackend, blocks: int, page_size: int, error: str
+    storage_backend: FlashInferFp8KVBackend, blocks: int, page_size: int, error: str
 ) -> None:
     key = torch.empty((blocks, page_size, 4, 256), dtype=torch.float8_e4m3fn)
     with pytest.raises(ValueError, match=error):
@@ -156,31 +181,31 @@ def test_fp8_rejects_invalid_pages(
 
 
 @pytest.mark.parametrize("cache_dtype", ["nvfp4", "mxfp4", "fp8_e5m2"])
-def test_backend_rejects_other_formats(backend_type: type[FlashInferNativeKVBackend], cache_dtype: str) -> None:
+def test_backend_rejects_other_formats(backend_type: type[FlashInferFp8KVBackend], cache_dtype: str) -> None:
     with pytest.raises(ValueError, match="fp8_e4m3"):
         backend_type(24, 4, 256, 0.0625, 0, torch.device("cuda"), torch.bfloat16, cache_dtype)
 
 
 @pytest.mark.parametrize(
-    ("capability", "heads", "kv_heads", "dim", "window", "vmm", "error"),
+    ("capability", "heads", "kv_heads", "dim", "window", "causal", "error"),
     [
-        ((8, 6), 24, 4, 256, 0, False, "SM90"),
-        ((9, 0), 24, 4, 64, 0, False, "head_dim"),
-        ((9, 0), 8, 4, 256, 0, False, "GQA"),
-        ((9, 0), 17, 4, 256, 0, False, "GQA"),
-        ((9, 0), 24, 4, 256, 0, True, "VMM"),
-        ((9, 0), 24, 4, 256, 128, False, "full attention"),
+        ((8, 6), 24, 4, 256, 0, True, "SM90"),
+        ((9, 0), 24, 4, 64, 0, True, "head_dim"),
+        ((9, 0), 8, 4, 256, 0, True, "GQA"),
+        ((9, 0), 17, 4, 256, 0, True, "GQA"),
+        ((9, 0), 24, 4, 256, 128, True, "full attention"),
+        ((9, 0), 24, 4, 256, 0, False, "causal attention"),
     ],
 )
 def test_rejects_unsupported_attention_before_allocation(
-    backend_type: type[FlashInferNativeKVBackend],
+    backend_type: type[FlashInferFp8KVBackend],
     monkeypatch: pytest.MonkeyPatch,
     capability: tuple[int, int],
     heads: int,
     kv_heads: int,
     dim: int,
     window: int,
-    vmm: bool,
+    causal: bool,
     error: str,
 ) -> None:
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
@@ -194,7 +219,7 @@ def test_rejects_unsupported_attention_before_allocation(
             torch.device("cuda"),
             torch.bfloat16,
             "fp8_e4m3",
-            virtual_memory=vmm,
+            causal=causal,
         )
 
 
@@ -202,19 +227,19 @@ def test_rejects_unsupported_attention_before_allocation(
 @pytest.mark.parametrize("graph", [False, True])
 def test_fp8_writer_matches_independent_cast_and_replays(graph: bool) -> None:
     pytest.importorskip("triton")
-    from xllm_kernel.ops.kv_cache.native_kv_writer import write_fp8_kv
+    from xllm_kernel.ops.kv_cache import write_fp8_kv
 
     key = torch.randn((5, 4, 512), device="cuda", dtype=torch.bfloat16)[..., ::2]
     value = torch.randn_like(key) * 100
     slots = torch.tensor([0, 127, 128, 255, -1], dtype=torch.int32, device="cuda")
     pages = tuple(torch.zeros((3, 128, 4, 256), dtype=torch.float8_e4m3fn, device="cuda") for _ in range(2))
     scales = (0.125, 0.5)
-    write_fp8_kv(key, value, slots, pages, scales)
+    write_fp8_kv(key, value, slots, *pages, *scales)
     torch.cuda.synchronize()
     if graph:
         captured = torch.cuda.CUDAGraph()
         with torch.cuda.graph(captured):
-            write_fp8_kv(key, value, slots, pages, scales)
+            write_fp8_kv(key, value, slots, *pages, *scales)
         key.mul_(2)
         value.mul_(0.5)
         captured.replay()
@@ -226,14 +251,21 @@ def test_fp8_writer_matches_independent_cast_and_replays(graph: bool) -> None:
 
 
 @pytest.mark.skipif(not _SM90, reason="Native FP8 integration targets SM90")
-def test_query_conversion_preserves_strided_values() -> None:
+@pytest.mark.parametrize("graph", [False, True])
+def test_query_conversion_preserves_strided_values(graph: bool) -> None:
     pytest.importorskip("triton")
-    from xllm_kernel.ops.quantization.query_quantization import quantize_query_fp8
+    from xllm_kernel.ops.quantization import quantize_query_fp8
 
     query = torch.randn((17, 24, 512), dtype=torch.bfloat16, device="cuda")[..., ::2]
     actual = quantize_query_fp8(query, 1.0)
+    if graph:
+        captured = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(captured):
+            actual = quantize_query_fp8(query, 1.0)
+        query.mul_(2)
+        captured.replay()
     expected = query.float().clamp(-448, 448).to(torch.float8_e4m3fn)
-    assert actual.is_contiguous()
+    assert actual.is_contiguous() and actual.data_ptr() != query.data_ptr()
     assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
@@ -245,7 +277,7 @@ def test_native_attention_matches_dense_reference(
 ) -> None:
     pytest.importorskip("triton")
     pytest.importorskip("flashinfer")
-    from xllm.python.attention.flashinfer_native_kv import FlashInferNativeKVBackend
+    from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
 
     # The first sequence crosses a page boundary. The second stays in one page.
     # Mixed prefill appends two queries and one decode token in a single call.
@@ -255,7 +287,7 @@ def test_native_attention_matches_dense_reference(
     (tmp_path / "config.json").write_text(
         json.dumps({"quantization_config": {"kv_cache_scales": {"k": k_scale, "v": v_scale}}})
     )
-    backend = FlashInferNativeKVBackend(
+    backend = FlashInferFp8KVBackend(
         heads,
         1,
         dim,
@@ -265,7 +297,7 @@ def test_native_attention_matches_dense_reference(
         dtype,
         "fp8_e4m3",
         fixed_scales=load_kv_cache_scales(tmp_path),
-        max_context_tokens=32,
+        max_context_tokens=17,
     )
     rng = torch.Generator(device=device).manual_seed(73)
 
@@ -298,8 +330,7 @@ def test_native_attention_matches_dense_reference(
         is_chunked_prefill=mixed,
         qo_indptr=None if prefill else qo_indptr,
         q_cu_seq_lens=qo_indptr,
-        paged_kv_indptr_host=indptr,
-        paged_kv_last_page_len_host=tails,
+        kv_seq_lens_host=torch.tensor([17, 3], dtype=torch.int32),
         paged_kv_indptr=indptr.cuda(),
         paged_kv_last_page_len=tails.cuda(),
         paged_kv_indices=torch.tensor([2, 1, 3], device=device, dtype=torch.int32),
@@ -310,14 +341,20 @@ def test_native_attention_matches_dense_reference(
     layer = SimpleNamespace(layer_id=0)
     if phase == "decode":
         # A failed plan must leave the original pages intact even if execute is called.
-        metadata.paged_kv_indptr_host = None
-        with pytest.raises(ValueError, match="CPU planner metadata"):
+        backend.prepare(metadata)
+        metadata.kv_seq_lens_host[0] = 18  # Fits the padded table, exceeds the declared context.
+        with pytest.raises(ValueError, match="exceeds the declared model context"):
+            backend.prepare(metadata)
+        with pytest.raises(RuntimeError, match="before writing KV"):
+            backend.execute(q, k, v, layer)
+        metadata.kv_seq_lens_host = None
+        with pytest.raises(ValueError, match="host KV length"):
             backend.prepare(metadata)
         with pytest.raises(RuntimeError, match="before writing KV"):
             backend.execute(q, k, v, layer)
         for owner in caches:
             assert not owner.view(torch.uint8).view(-1, 1, dim)[cache_slots[new_indices]].any()
-        metadata.paged_kv_indptr_host = indptr
+        metadata.kv_seq_lens_host = torch.tensor([17, 3], dtype=torch.int32)
     backend.prepare(metadata, graph_mode=graph_mode)
     if phase in ("decode", "decode_graph"):
         plan = backend._active_xqa_plan

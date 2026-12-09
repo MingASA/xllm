@@ -35,7 +35,18 @@ DEFINE_double(host_blocks_factor,
               "Host block factor, e.g. host block num = host_blocks_factor * "
               "hbm block num.");
 
+DEFINE_bool(
+    enable_fabric_host_kv,
+    false,
+    "Use Ascend Fabric block transfers for Host KV offload and restore.");
+
+DEFINE_bool(enable_fabric_prefill_offload,
+            true,
+            "Write Fabric Host prefixes as their prefill layers finish.");
+
 DEFINE_bool(enable_kvcache_store, false, "Whether to use kvcache store.");
+
+DEFINE_string(store_backend, "mooncake", "Global KV storage backend.");
 
 DEFINE_string(store_protocol,
               "tcp",
@@ -69,7 +80,10 @@ void KVCacheStoreConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(prefetch_batch_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(layers_wise_copy_batchs);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(host_blocks_factor);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_fabric_host_kv);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_fabric_prefill_offload);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_kvcache_store);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(store_backend);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_protocol);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_rdma_devices);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(store_master_server_address);
@@ -83,7 +97,10 @@ void KVCacheStoreConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(prefetch_batch_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(layers_wise_copy_batchs);
   XLLM_CONFIG_ASSIGN_FROM_JSON(host_blocks_factor);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_fabric_host_kv);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(enable_fabric_prefill_offload);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_kvcache_store);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(store_backend);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_protocol);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_rdma_devices);
   XLLM_CONFIG_ASSIGN_FROM_JSON(store_master_server_address);
@@ -104,7 +121,13 @@ void KVCacheStoreConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, host_blocks_factor);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_fabric_host_kv);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, enable_fabric_prefill_offload);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_kvcache_store);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, store_backend);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, store_protocol);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

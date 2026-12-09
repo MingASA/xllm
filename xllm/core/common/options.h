@@ -29,6 +29,8 @@ limitations under the License.
 
 namespace xllm {
 
+struct DecodeGraphWarmupConfig;
+
 class Options {
  public:
   Options() = default;
@@ -36,13 +38,21 @@ class Options {
 
   std::string to_string() const;
 
+  void validate() const;
   void validate(std::string_view model_type) const;
+  static void validate(std::string_view model_type,
+                       std::string_view model_impl);
 
   void resolve_prefill_options();
+
+  DecodeGraphWarmupConfig decode_graph_warmup_config() const;
 
   PROPERTY(std::string, model_path);
 
   PROPERTY(std::string, model_id);
+
+  // Seed supplied to every worker during model initialization.
+  PROPERTY(int32_t, random_seed) = -1;
 
   // Model implementation flavor ("native" | "python"); pybind callers use
   // this to select the Python model executor since the offline API has no
@@ -61,6 +71,12 @@ class Options {
 
   // max image num per prompt, default 8
   PROPERTY(int32_t, limit_image_per_prompt) = 8;
+
+  // Speech-to-text upload limit in MiB. Must be positive.
+  PROPERTY(int32_t, audio_max_upload_file_mb) = 25;
+
+  // Maximum decoded speech duration in seconds; zero disables the limit.
+  PROPERTY(int32_t, audio_max_decode_duration_s) = 600;
 
   // block size, default 128
   PROPERTY(int32_t, block_size) = 128;
@@ -109,6 +125,10 @@ class Options {
   // thread num to handle requests
   PROPERTY(size_t, num_request_handling_threads) = 4;
 
+  PROPERTY(int32_t, max_concurrent_requests) = 200;
+
+  PROPERTY(bool, enable_json_object_output) = true;
+
   PROPERTY(std::optional<bool>, enable_eplb);
 
   PROPERTY(std::optional<int32_t>, redundant_experts_num);
@@ -131,6 +151,8 @@ class Options {
 
   PROPERTY(bool, enable_chunked_prefill) = true;
 
+  PROPERTY(bool, enable_dp_fair_token_budget) = true;
+
   // Flash Communication 1 (FC1) sequence-parallel optimization.
   PROPERTY(bool, enable_flashcomm1) = false;
 
@@ -149,6 +171,19 @@ class Options {
   PROPERTY(int32_t, dp_size) = 1;
 
   PROPERTY(int32_t, cp_size) = 1;
+
+  // KV-cache shard width; 0 follows cp_size, 1 disables sharding.
+  PROPERTY(int32_t, kv_split_size) = 1;
+
+  // Layer-owner KV cache group size within each attention TP group.
+  PROPERTY(int32_t, layerwise_split_size) = 1;
+
+  // Distribute multimodal encoder work within each language-model TP group.
+  PROPERTY(bool, enable_mm_encoder_dp) = false;
+
+  [[nodiscard]] int32_t kv_split_size_effective() const noexcept {
+    return kv_split_size_ > 0 ? kv_split_size_ : cp_size_;
+  }
 
   PROPERTY(int32_t, ep_size) = 1;
 
@@ -182,14 +217,18 @@ class Options {
 
   PROPERTY(std::optional<std::string>, tool_call_parser);
 
+  // Missing or empty parser names leave default reasoning disabled.
   PROPERTY(std::optional<std::string>, reasoning_parser);
 
   PROPERTY(std::string, priority_strategy) = "fcfs";
 
   PROPERTY(double, host_blocks_factor) = 0.0;
+  PROPERTY(bool, enable_fabric_host_kv) = false;
+  PROPERTY(bool, enable_fabric_prefill_offload) = true;
 
   PROPERTY(bool, enable_kvcache_store) = false;
 
+  PROPERTY(std::string, store_backend) = "mooncake";
   PROPERTY(std::string, store_protocol) = "tcp";
 
   PROPERTY(std::string, store_rdma_devices) = "";
@@ -214,14 +253,37 @@ class Options {
   // true if disable ttft profiling
   PROPERTY(bool, disable_ttft_profiling) = false;
 
+  // Online timeline profiling control, backend and trace output directory.
+  PROPERTY(bool, enable_online_profile) = false;
+  PROPERTY(std::string, profile_backend) = "torch";
+  PROPERTY(std::string, profile_dir) = "";
+
   // enable CUDA graph/ACL graph for performance optimization
   PROPERTY(bool, enable_graph) = false;
+  // Compile Python model execution with torch.compile.
+  PROPERTY(bool, enable_torch_compile) = false;
+  // Overlap projections within the Python GLM DSA indexer.
+  PROPERTY(bool, enable_dsa_multi_stream) = false;
+  // skip synthetic graph warmup while retaining lazy graph capture
+  PROPERTY(bool, disable_graph_warmup) = false;
+  // Use FIA for NPU decode attention.
+  PROPERTY(bool, enable_fia_decode) = false;
+  // Allocate CUDA graph memory from the VMM pool.
+  PROPERTY(bool, enable_graph_vmm_pool) = true;
+  // Python vision encoder graph policy; offline executors retain eager
+  // encoding.
+  PROPERTY(bool, enable_graph_mm_encoder) = false;
+  PROPERTY(int32_t, mm_encoder_graph_capture_shapes) = 8;
+  // alternate NPU graph slots so input preparation can overlap replay
+  PROPERTY(bool, enable_graph_double_buffer) = true;
   // enable graph-mode decode without padding
   PROPERTY(bool, enable_graph_mode_decode_no_padding) = false;
   // enable piecewise graph for prefill
   PROPERTY(bool, enable_prefill_piecewise_graph) = false;
   // maximum number of tokens for graph execution
   PROPERTY(int32_t, max_tokens_for_graph_mode) = 2048;
+  // maximum per-DP-rank decode batch size for NPU graphs
+  PROPERTY(int32_t, acl_graph_decode_batch_size_limit) = 16;
   // all requests use single global ttft
   PROPERTY(int32_t, max_global_ttft_ms) = std::numeric_limits<int32_t>::max();
   // all requests use single global tpot
@@ -267,6 +329,9 @@ class Options {
   // "auto" (default): KV cache dtype aligns with model dtype (no quantization).
   // "int8": Enables INT8 quantization. Only supported on MLU backend.
   PROPERTY(std::string, kv_cache_dtype) = "auto";
+
+  // Indexer keys use the model dtype ("auto") or INT8 with per-token scales.
+  PROPERTY(std::string, indexer_cache_dtype) = "auto";
 
   // Capacity of the scheduler request queue.
   PROPERTY(int32_t, request_queue_size) = 100000;

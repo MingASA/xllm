@@ -97,9 +97,12 @@ struct SequenceParams {
   // enable_schedule_overlap or not. default = false.
   bool enable_schedule_overlap = false;
 
+  bool retain_first_token = false;
+
   bool is_graph_warmup = false;
 
-  int32_t bos_token_id = 0;
+  EmbeddingOutputLayout embedding_output_layout =
+      EmbeddingOutputLayout::PER_SEQUENCE;
 
   // request id for suffix-decoding request identity
   std::string request_id;
@@ -123,7 +126,7 @@ struct SequenceParams {
 // One generation stream of a request: the token buffer, KV/logprob state,
 // stopping and timing bookkeeping, and the detokenizing output path of a plain
 // LLM / VLM request.
-class Sequence {
+class Sequence final {
  public:
   // Decoder seeded by the prompt tokens (LLM / VLM).
   Sequence(size_t index,
@@ -133,13 +136,7 @@ class Sequence {
            IncrementalDecoder incremental_decoder,
            const SequenceParams& seq_params);
 
-  Sequence(const Sequence& other);
-  Sequence(const Sequence& other, size_t index);
-  virtual ~Sequence();
-
-  // Polymorphic copy for best_of expansion: same request, new index.
-  // Derived types return their own type so no state is sliced away.
-  virtual std::unique_ptr<Sequence> fork(size_t index) const;
+  ~Sequence();
 
   size_t index() const { return index_; }
 
@@ -158,7 +155,7 @@ class Sequence {
   }
   const torch::Tensor& mrope_positions() const { return mrope_positions_; }
   bool has_mrope_positions() const {
-    return mrope_positions_.defined() && mrope_positions_.dim() == 2 &&
+    return mrope_positions_.defined() &&
            mrope_positions_.size(1) == static_cast<int64_t>(num_tokens_);
   }
 
@@ -205,11 +202,6 @@ class Sequence {
     return {tokens_, kv_state_.kv_cache_tokens_num()};
   }
 
-  // get token ids in host kv cache
-  Slice<int32_t> cached_host_tokens() const {
-    return {tokens_, host_kv_state_.kv_cache_tokens_num()};
-  }
-
   // get the number of tokens need compute
   size_t num_need_compute_tokens() const {
     return num_tokens_ - kv_cache_tokens_num();
@@ -226,11 +218,13 @@ class Sequence {
   // add a new token id to the sequence and update the count
   // the token would be discarded if the sequence is still in prefill stage
   void append_token(const Token& token);
-  void append_token(int64_t token_id) { append_token(Token(token_id)); }
-  void update_token(size_t index, const Token& token);
   void update_last_step_token(const Token& token, size_t token_offset = 0);
   bool has_new_tokens_generated() const {
     return num_tokens_ > stream_output_token_offset_;
+  }
+
+  EmbeddingOutputLayout embedding_output_layout() const {
+    return sequence_params_.embedding_output_layout;
   }
 
   // update mm embeddings to the sequence
@@ -254,15 +248,8 @@ class Sequence {
   // Linear-state (Qwen3.5 GDN) live slot, stored in composite_blocks_ under
   // BlockType::LINEAR. Drawn from the dedicated LinearStateBlockManager id
   // space.
-  bool has_linear_state_slot() const {
-    return kv_state_.get_linear_block_id() >= 0;
-  }
   int32_t get_linear_state_slot_id() const {
     return kv_state_.get_linear_block_id();
-  }
-
-  int32_t get_recurrent_state_slot_id() const {
-    return get_linear_state_slot_id();
   }
 
   // The request id already lives in sequence_params_; don't keep a second
@@ -273,31 +260,19 @@ class Sequence {
   }
 
   bool is_graph_warmup() const { return sequence_params_.is_graph_warmup; }
+  bool enable_schedule_overlap() const {
+    return sequence_params_.enable_schedule_overlap;
+  }
   // get input embedding
   torch::Tensor get_input_embedding() const { return input_embedding_; }
   bool has_input_embedding() const { return input_embedding_.defined(); }
 
   void add_blocks(BlockType type, const std::vector<Block>& blocks);
-  void add_host_blocks(BlockType type, const std::vector<Block>& blocks);
-  void add_shared_host_blocks(BlockType type, std::vector<Block>&& blocks);
 
-  // Precomputed chained block hashes used by the prefix cache. Covers all full
-  // blocks with available token dependencies; reused by match()/insert() so the
-  // hash is computed once per sequence instead of recomputed on every call.
-  // Returns the chain for the stride set by the most recent
-  // update_block_hashes() call.
-  Slice<XXH3Key> block_hashes() const;
+  Slice<int32_t> hash_tokens(size_t num_lookahead_tokens) const;
 
-  // MTP identity must never include overlap placeholders or unverified tokens.
-  Slice<int32_t> hash_tokens(BlockHasherType hasher_type) const;
-
-  // Extend the per-stride chain for `block_size` to cover any newly completed
-  // full blocks, and select it as the one block_hashes() returns. Cheap (no-op)
-  // when no new full block is available, so it is safe to call before every
-  // match()/cache(). DSV4 admission probes SWA / C4 / C128 back-to-back with
-  // different strides (base / 4*base / 128*base); each stride keeps its own
-  // chain so switching strides no longer discards and rebuilds the whole chain.
-  void update_block_hashes(uint32_t block_size, BlockHasherType hasher_type);
+  Slice<XXH3Key> block_hashes(uint32_t block_size,
+                              size_t num_lookahead_tokens = 0);
 
   // Precomputed chained per-chunk hashes for the linear-state checkpoint index.
   // Separate hash domain from the KV block-hash chains: the stride is one
@@ -331,13 +306,11 @@ class Sequence {
   void finish();
   void fail(Status status);
 
-  // get the output of the sequence until the specified number of tokens,
-  // returns nullopt if no delta text and not finished
-  virtual std::optional<SequenceOutput> generate_streaming_output(
-      size_t size,
+  // Return newly available output, skipping trailing placeholders.
+  std::optional<SequenceOutput> generate_streaming_output(
       const Tokenizer& tokenizer);
   // get the full output of the sequence
-  virtual SequenceOutput generate_output(const Tokenizer& tokenizer);
+  SequenceOutput generate_output(const Tokenizer& tokenizer);
   SequenceOutput generate_output();
   void generate_sample_outputs(std::vector<SequenceOutput>& outputs,
                                const Tokenizer& tokenizer);
@@ -372,12 +345,6 @@ class Sequence {
     return generated_tokens_since_latency_;
   }
 
-  void set_wait_time_ms() {
-    wait_time_ms_ = static_cast<int32_t>(
-        absl::ToDoubleSeconds(absl::Now() - latest_generate_time_) * 1000);
-  }
-  int32_t get_wait_time_ms() const { return wait_time_ms_; }
-
   // set sequence ttft
   void set_time_to_first_token_latency_seconds(
       double time_to_first_token_latency_seconds) {
@@ -391,15 +358,8 @@ class Sequence {
 
   int32_t dp_rank() const { return dp_rank_; }
 
-  void enable_checking_prefill_token() {
-    decoder_.enable_checking_prefill_token();
-    // Prefill already emitted this token's metadata. Keep the text decoder
-    // independent so it can still complete an unfinished byte sequence.
-    stream_output_token_offset_ =
-        std::max(stream_output_token_offset_, num_prompt_tokens_ + 1);
-  }
-
   KVCacheState& kv_state() { return kv_state_; }
+  const KVCacheState& kv_state() const { return kv_state_; }
 
   bool has_any_blocks() const {
     return kv_state_.has_any_blocks() || host_kv_state_.has_any_blocks();
@@ -415,6 +375,9 @@ class Sequence {
   // Scheduler-owned H2D aliases move to the batch before transfer submission.
   std::shared_ptr<KVCacheBlockLease> retain_host_restore_blocks(
       std::vector<Block> blocks);
+  const std::shared_ptr<KVCacheBlockLease>& host_restore_blocks() const {
+    return pending_host_restore_;
+  }
   std::shared_ptr<KVCacheBlockLease> take_host_restore_blocks();
 
   // for generated tokens
@@ -434,19 +397,11 @@ class Sequence {
                : *sequence_params_.sample_slots;
   }
 
-  bool check_need_unique_tokens() { return need_unique_tokens_; }
-
   void set_estimated_latency(double estimated_latency) {
     estimated_latency_ = estimated_latency;
   }
 
   double estimated_latency() const { return estimated_latency_; }
-
-  // set sequence id
-  void set_seq_id(int32_t seq_id) { seq_id_ = seq_id; }
-
-  // get sequence id
-  int32_t seq_id() const { return seq_id_; }
 
   void set_cancel() { cancelled_.store(true, std::memory_order_relaxed); }
 
@@ -460,39 +415,12 @@ class Sequence {
     return last_token_handled_.load(std::memory_order_relaxed);
   }
 
- protected:
-  // How a derived type seeds the decoder instead of using the prompt tokens:
-  // `num_bos_tokens` BOS tokens in a buffer of `capacity` slots.
-  struct DecoderSeed {
-    size_t num_bos_tokens = 0;
-    size_t capacity = 0;
-  };
-
-  // Internal construction with an explicit decoder seed and logprob policy.
-  Sequence(size_t index,
-           const DecoderSeed& seed,
-           torch::Tensor input_embedding,
-           const MMData& mm_data,
-           const IncrementalDecoder& incremental_decoder,
-           const SequenceParams& seq_params,
-           bool force_token_logprobs);
-
-  // Hooks for derived types. Defaults are the plain LLM behavior.
-  // Whether a token may be appended before any KV cache has been filled.
-  virtual bool allows_append_before_prefill() const { return false; }
-  // Whether the sequence can only be finished once it generated a token.
-  virtual bool requires_generated_token_to_finish() const { return false; }
-
-  // Read access for derived output paths.
-  const SequenceParams& sequence_params() const { return sequence_params_; }
-  const torch::Tensor& output_embedding() const { return output_embedding_; }
+ private:
   // Number of leading tokens that are real: trailing placeholder tokens (< 0,
   // appended under schedule overlap) are excluded.
   size_t num_valid_tokens() const;
 
- private:
   void init_request_state();
-  void init_logprob_state(bool force_token_logprobs);
 
   void record_first_token(const Token& token);
   bool try_commit_json_object_token(int32_t token_id, int64_t token_offset);
@@ -514,7 +442,6 @@ class Sequence {
   void generate_embeddings_output(SequenceOutput& output);
   void generate_mm_embeddings_output(SequenceOutput& output);
 
-  int32_t wait_time_ms_ = 0;
   double estimated_latency_ = 0.0;
 
   // the index of the sequence in the request
@@ -547,7 +474,6 @@ class Sequence {
 
   // whether the prefill stage has been cached.
   bool is_cache_block_for_prefill_ = false;
-  bool is_mm_embed_ = false;
 
   SequenceParams sequence_params_;
 
@@ -594,19 +520,7 @@ class Sequence {
   // the length of the prompt tokens
   size_t num_prompt_tokens_ = 0;
 
-  // Precomputed chained block hashes covering dependency-complete blocks,
-  // keyed by block-size stride. DSV4 admission probes multiple strides (base /
-  // 4*base / 128*base) per tick; each keeps its own chain so a stride switch
-  // extends incrementally instead of discarding and rebuilding. Extended
-  // incrementally; consumed by the prefix cache. std::map node storage is
-  // pointer-stable, so a Slice handed out by block_hashes() survives inserts of
-  // other strides.
-  std::map<uint32_t, std::vector<XXH3Key>> block_hashes_by_stride_;
-
-  // Stride selected by the most recent update_block_hashes() call; keys
-  // block_hashes() into `block_hashes_by_stride_` (0 until first computed).
-  uint32_t hash_block_size_ = 0;
-  BlockHasherType hash_type_ = BlockHasherType::TEXT;
+  std::map<std::pair<uint32_t, size_t>, std::vector<XXH3Key>> block_hashes_;
 
   // Precomputed chained per-chunk hashes for the linear-state checkpoint index
   // (own hash domain, chunk-strided). Extended incrementally, invalidated on
@@ -647,9 +561,6 @@ class Sequence {
 
   // dp_rank
   int32_t dp_rank_ = -1;
-
-  // seq id in the batch
-  int32_t seq_id_ = -1;
 
   // for enable_schedule_overlap case
   uint32_t cur_generated_token_idx_;

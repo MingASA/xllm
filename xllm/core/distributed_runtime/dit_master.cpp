@@ -25,7 +25,9 @@ limitations under the License.
 
 #include "api_service/call.h"
 #include "common/metrics.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config_validation.h"
+#include "core/framework/config/service_config.h"
 #include "dit_engine.h"
 #include "framework/request/dit_request.h"
 #include "runtime/options.h"
@@ -34,20 +36,30 @@ limitations under the License.
 #include "util/timer.h"
 
 namespace xllm {
+
 DiTMaster::DiTMaster(const Options& options) : Master(options) {
+  options_.validate(/*model_type=*/"");
   const std::optional<std::string> cp_error = validate_context_parallel_config(
-      options_, EngineType::DIT, /*model_type=*/"", options_.nnodes());
+      options_, /*engine_type=*/EngineType::DIT, /*model_type=*/"");
   CHECK(!cp_error.has_value()) << cp_error.value();
-  validate_layerwise_split_size_startup_config(
-      options_, /*model_type=*/"", options_.nnodes());
   CHECK(!options_.enable_disagg_pd())
       << "Disaggregated PD is not supported by the DiT engine.";
   CHECK(options_.host_blocks_factor() <= 1.0)
       << "Basic host KV cache offload is not supported by the DiT engine.";
+  const std::string& model_impl = ModelConfig::get_instance().model_impl();
+  const DiTRequestPolicy request_policy =
+      resolve_dit_request_policy(options_, model_impl);
+  if (request_policy.required_batch_size.has_value()) {
+    CHECK_EQ(options_.max_requests_per_batch(),
+             *request_policy.required_batch_size);
+  }
+  request_validator_ = request_policy.validator;
 
   runtime::Options engine_options;
   engine_options.model_path(options_.model_path())
       .model_id(options_.model_id())
+      .random_seed(options_.random_seed())
+      .model_impl(model_impl)
       .extension_impl(options_.extension_impl())
       .devices(devices_)
       .backend(options_.backend())
@@ -66,6 +78,8 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
           options_.max_tokens_per_chunk_for_prefill())
       .enable_offline_inference(options_.enable_offline_inference())
       .disable_log_stats(options_.disable_log_stats())
+      .profile_backend(options_.profile_backend())
+      .profile_dir(options_.profile_dir())
       .spawn_worker_path(options_.spawn_worker_path())
       .enable_shm(options_.enable_shm())
       .input_shm_size(options_.input_shm_size() * 1024 * 1024)
@@ -85,6 +99,8 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
 
   DiTScheduler::Options scheduler_options;
   scheduler_options.max_request_per_batch(options.max_requests_per_batch())
+      .num_response_handling_threads(
+          ServiceConfig::get_instance().num_response_handling_threads())
       .disable_log_stats(options.disable_log_stats());
 
   scheduler_ = create_dit_scheduler(dit_engine_.get(), scheduler_options);
@@ -133,6 +149,11 @@ void DiTMaster::handle_request(DiTRequestParams params,
     Timer timer;
     // verify the prompt
     if (!params.verify_params(callback)) {
+      return;
+    }
+    if (const char* error =
+            request_validator_ ? request_validator_(params) : nullptr) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, error);
       return;
     }
     DiTRequestState dit_state =

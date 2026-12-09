@@ -75,8 +75,14 @@ class FFmpegVideoEncoder final {
   FFmpegVideoEncoder() = default;
   ~FFmpegVideoEncoder() = default;
 
-  // Encode video tensor [T, C, H, W] (float32, RGB, 0-1 range) with explicit
-  // container format ("mp4", "avi", etc.).
+  // Preserve planar interpretation when both channel axes have size three.
+  static bool is_packed_rgb24(const torch::Tensor& video) {
+    return video.scalar_type() == torch::kUInt8 && video.dim() == 4 &&
+           video.size(1) != 3 && video.size(3) == 3;
+  }
+
+  // Encode CPU RGB frames as planar [T,3,H,W] float32 in [0,1] or uint8,
+  // or as contiguous packed [T,H,W,3] uint8.
   bool encode(const torch::Tensor& video,
               double fps,
               const std::string& format,

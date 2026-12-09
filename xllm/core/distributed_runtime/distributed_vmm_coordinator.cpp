@@ -99,7 +99,7 @@ DistributedVmmCoordinator::DistributedVmmCoordinator() {
   // These singletons must outlive the coordinator and its RPC shutdown.
   WorkerMemoryResources::get_instance();
   ServerRegistry::get_instance();
-  kv_cache_pages_ = std::make_unique<VmmKVPageAllocatorImpl>(*this);
+  kv_cache_pages_ = std::make_unique<VmmKVPageAllocatorImpl>(*this, *this);
 }
 
 DistributedVmmCoordinator::~DistributedVmmCoordinator() { destroy(); }
@@ -637,7 +637,7 @@ bool DistributedVmmCoordinator::broadcast_free_weight_pages(
   return true;
 }
 
-bool DistributedVmmCoordinator::get_virtual_kv_offsets(
+bool DistributedVmmCoordinator::get_vmm_kv_offsets(
     int32_t dp_rank,
     const std::string& model_id,
     const std::vector<int32_t>& block_ids,
@@ -687,7 +687,7 @@ bool DistributedVmmCoordinator::get_virtual_kv_offsets(
     }
     layer_offsets = std::move(local_layer_offsets);
 
-    VLOG(1) << "get_virtual_kv_offsets (local): model_id=" << model_id
+    VLOG(1) << "get_vmm_kv_offsets (local): model_id=" << model_id
             << ", num_blocks=" << block_ids.size()
             << ", num_layers=" << num_layers;
     return true;
@@ -702,14 +702,14 @@ bool DistributedVmmCoordinator::get_virtual_kv_offsets(
     return false;
   }
   const auto& client = clients_[worker_rank];
-  layer_offsets = client->get_virtual_kv_offsets(model_id, block_ids);
+  layer_offsets = client->get_vmm_kv_offsets(model_id, block_ids);
   if (layer_offsets.empty()) {
-    LOG(ERROR) << "get_virtual_kv_offsets failed for dp_rank=" << dp_rank
+    LOG(ERROR) << "get_vmm_kv_offsets failed for dp_rank=" << dp_rank
                << ", model_id=" << model_id;
     return false;
   }
 
-  VLOG(1) << "get_virtual_kv_offsets: dp_rank=" << dp_rank
+  VLOG(1) << "get_vmm_kv_offsets: dp_rank=" << dp_rank
           << ", model_id=" << model_id << ", num_blocks=" << block_ids.size()
           << ", num_layers=" << layer_offsets.size();
 
@@ -735,7 +735,7 @@ void DistributedVmmCoordinator::init_page_budget(size_t total_pages,
     tp_size_ = worker_count / dp_size;
     page_budget_.reset(total_pages, worker_count);
   }
-  // The KV allocator can enter the backend while holding its own lock.
+  // The KV allocator can enter the page budget while holding its own lock.
   const bool elastic = KVCacheConfig::get_instance().vmm_elastic();
   kv_cache_pages_->init(total_pages,
                         page_size,

@@ -21,19 +21,21 @@ limitations under the License.
 #include <memory>
 
 #include "core/framework/batch/batch_forward_type.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/expanded_decode_metadata_builder.h"
 
 namespace xllm::layer {
 namespace {
 
-ModelParamsView make_params() {
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+ModelParams make_params() {
+  ModelParams params_owner;
+  ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::PREFILL;
   params.meta.num_sequences = 3;
   params.meta.q_max_seq_len = 1;
   params.meta.kv_max_seq_len = 8;
+  params.attention.host.q_seq_lens = {1, 1, 1};
   const torch::TensorOptions options =
       torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU);
   params.attention.device.q_seq_lens = torch::tensor({1, 1, 1}, options);
@@ -44,15 +46,15 @@ ModelParamsView make_params() {
   params.embedding.linear_state_ids = {4, 2, 9};
   params.embedding.linear_state_indices = torch::tensor({4, 2, 9}, options);
   params.linear_state_validity_mask = {0, 1, 0};
-  return params;
+  return params.clone();
 }
 
 TEST(AttentionMetadataBuilderTest, LinearPrefillSchedulesRespectChunkSize) {
   for (const int32_t block_size : {16, 64}) {
     for (const bool chunked : {false, true}) {
       AttentionMetadata metadata;
-      metadata.is_prefill = !chunked;
-      metadata.is_chunked_prefill = chunked;
+      metadata.batch_forward_type = chunked ? BatchForwardType::CHUNKED_PREFILL
+                                            : BatchForwardType::PREFILL;
       metadata.q_cu_seq_lens =
           torch::tensor({0, block_size, 2 * block_size + 1}, torch::kInt32);
       AttentionMetadataBuilder::build_linear_prefill(metadata, block_size);
@@ -73,15 +75,14 @@ TEST(AttentionMetadataBuilderTest, LinearPrefillSchedulesRespectChunkSize) {
 
 TEST(AttentionMetadataBuilderTest, LinearDecodeDoesNotRequirePrefillLengths) {
   AttentionMetadata metadata;
-  metadata.is_prefill = false;
-  metadata.is_chunked_prefill = false;
+  metadata.batch_forward_type = BatchForwardType::DECODE;
   AttentionMetadataBuilder::build_linear_prefill(metadata, /*block_size=*/64);
   EXPECT_FALSE(metadata.batch.defined());
   EXPECT_FALSE(metadata.chunk_indices.defined());
 }
 
 TEST(AttentionMetadataBuilderTest, PreservesSharedFullFinalAddresses) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
   const torch::Tensor final_pages =
       torch::tensor({{120, 60}, {122, 124}, {126, 60}}, torch::kInt32);
   const torch::Tensor final_slots =
@@ -111,24 +112,31 @@ TEST(AttentionMetadataBuilderTest, PreservesSharedFullFinalAddresses) {
 }
 
 TEST(AttentionMetadataBuilderTest, PreservesExpandedSharedFullFinalAddresses) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.q_max_seq_len = 2;
+  params.meta.num_sequences = 2;
+  params.attention.host.q_seq_lens = {2, 2};
+  params.attention.device.q_seq_lens = torch::tensor(
+      params.attention.host.q_seq_lens, /*options=*/torch::kInt32);
+  params.attention.device.q_cu_seq_lens =
+      torch::tensor(/*data=*/{2, 4}, /*options=*/torch::kInt32);
   params.attention.device.shared_full_block_table = torch::tensor(
       {{120, 60}, {120, 60}, {122, 124}, {122, 124}}, torch::kInt32);
   params.attention.device.shared_full_slot_mapping =
       torch::tensor({15362, 15363, 15622, 15623}, torch::kInt32);
-  ExpandedDecodeMetadataBuilder::populate_expanded_layout(
-      params,
-      torch::tensor({3, 4, 7, 8}, torch::kInt32),
-      torch::tensor({{1, 0}, {1, 0}, {2, 3}, {2, 3}}, torch::kInt32),
-      /*expanded_host_kv_seq_lens=*/{3, 4, 7, 8},
-      /*block_size=*/128);
+  params.graph.expanded_kv_seq_lens =
+      torch::tensor(/*data=*/{3, 4, 7, 8}, /*options=*/torch::kInt32);
+  params.graph.expanded_block_tables = torch::tensor(
+      /*data=*/{{1, 0}, {1, 0}, {2, 3}, {2, 3}}, /*options=*/torch::kInt32);
+  params.graph.expanded_kv_seq_lens_vec = {3, 4, 7, 8};
+  ExpandedDecodeMetadataBuilder::populate_expanded_layout(params,
+                                                          /*block_size=*/128);
 
   const AttentionMetadata metadata =
       AttentionMetadataBuilder::build(params, /*enable_mla=*/false);
 
-  ASSERT_TRUE(metadata.expanded_decode.enabled);
+  EXPECT_EQ(metadata.max_query_len(), 2);
   EXPECT_EQ(metadata.shared_full_block_table.sizes(),
             metadata.expanded_decode.block_table.sizes());
   EXPECT_EQ(metadata.shared_full_block_table.data_ptr(),
@@ -140,7 +148,7 @@ TEST(AttentionMetadataBuilderTest, PreservesExpandedSharedFullFinalAddresses) {
 }
 
 TEST(AttentionMetadataBuilderTest, MaterializesCanonicalInitialStateMask) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
 
   AttentionMetadata metadata =
       AttentionMetadataBuilder::build(params, /*enable_mla=*/false);
@@ -153,7 +161,7 @@ TEST(AttentionMetadataBuilderTest, MaterializesCanonicalInitialStateMask) {
 }
 
 TEST(AttentionMetadataBuilderTest, DoesNotDeriveValidityFromContextOrSlot) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
   params.embedding.linear_state_indices = torch::tensor({0, 0, 0}, torch::kInt);
   params.attention.device.kv_cache_tokens_nums =
       torch::tensor({9, 0, 11}, torch::kInt);
@@ -167,7 +175,7 @@ TEST(AttentionMetadataBuilderTest, DoesNotDeriveValidityFromContextOrSlot) {
 }
 
 TEST(AttentionMetadataBuilderTest, MaterializesChunkedPrefillMask) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
 
   AttentionMetadata metadata =
@@ -178,21 +186,24 @@ TEST(AttentionMetadataBuilderTest, MaterializesChunkedPrefillMask) {
                            torch::tensor({false, true, false}, torch::kBool)));
 }
 
-TEST(AttentionMetadataBuilderTest, SkipsInitialStateMaterializationOnRequest) {
-  ModelParamsView params = make_params();
-  AttentionMetadataBuildOptions build_options;
-  build_options.materialize_linear_state_validity = false;
+TEST(AttentionMetadataBuilderTest, SkipsNativeMasksOnRequest) {
+  ModelParams params = make_params();
+  const AttentionMetadataBuildOptions build_options{
+      .materialize_linear_state_validity = false,
+      .materialize_fia_attn_mask_ = false};
 
   AttentionMetadata metadata = AttentionMetadataBuilder::build(
       params, /*enable_mla=*/false, {}, std::nullopt, build_options);
-
   EXPECT_FALSE(metadata.has_initial_states.defined());
+#if defined(USE_NPU)
+  EXPECT_FALSE(metadata.fia_attn_mask.defined());
+#endif
   EXPECT_EQ(params.linear_state_validity_mask, std::vector<int64_t>({0, 1, 0}));
   EXPECT_EQ(params.embedding.linear_state_ids, std::vector<int32_t>({4, 2, 9}));
 }
 
 TEST(AttentionMetadataBuilderTest, DecodeDoesNotMaterializeInitialStateMask) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
   params.meta.batch_forward_type = BatchForwardType::DECODE;
 
   AttentionMetadata metadata =
@@ -202,7 +213,7 @@ TEST(AttentionMetadataBuilderTest, DecodeDoesNotMaterializeInitialStateMask) {
 }
 
 TEST(AttentionMetadataBuilderTest, IgnoresTransportIdsWithoutLinearStateOps) {
-  ModelParamsView params = make_params();
+  ModelParams params = make_params();
   params.embedding.linear_state_ids = {-1, -1, -1};
   params.embedding.linear_state_indices =
       torch::tensor({-1, -1, -1}, torch::kInt);
@@ -215,7 +226,8 @@ TEST(AttentionMetadataBuilderTest, IgnoresTransportIdsWithoutLinearStateOps) {
 }
 
 TEST(AttentionMetadataBuilderTest, MaterializesColdMaskForDummyShard) {
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  ModelParams params_owner;
+  ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.meta.num_sequences = 0;
   params.meta.q_max_seq_len = 0;
@@ -228,8 +240,9 @@ TEST(AttentionMetadataBuilderTest, MaterializesColdMaskForDummyShard) {
                                       torch::Device(torch::kCPU));
 
   ASSERT_TRUE(metadata.is_dummy);
-  EXPECT_EQ(metadata.q_seq_lens_vec, std::vector<int32_t>({1}));
-  EXPECT_EQ(metadata.kv_seq_lens_vec, std::vector<int32_t>({1}));
+  EXPECT_EQ(metadata.slot_mapping.item<int32_t>(), -1);
+  EXPECT_EQ(metadata.q_seq_lens_vec(), std::vector<int32_t>(/*init=*/{1}));
+  EXPECT_EQ(metadata.kv_seq_lens_vec, std::vector<int32_t>(/*init=*/{1}));
   EXPECT_TRUE(
       torch::equal(metadata.q_seq_lens, torch::tensor({1}, torch::kInt32)));
   EXPECT_TRUE(
@@ -245,7 +258,8 @@ TEST(AttentionMetadataBuilderTest, MaterializesColdMaskForDummyShard) {
 
 #if defined(USE_MUSA)
 TEST(AttentionMetadataBuilderTest, BuildsMusaMetadataWithCommonBuilder) {
-  ModelParamsView params = ModelInputSnapshot(LlmModelParams()).view();
+  ModelParams params_owner;
+  ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 2;
   params.meta.q_max_seq_len = 1;

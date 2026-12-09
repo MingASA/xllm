@@ -35,15 +35,15 @@ from xllm.python.models.qwen3_dflash import (
 
 @dataclass
 class DFlash2Qwen3Config(DFlashQwen3Config):
-    num_speculative_tokens: int = 0
+    num_decode_tokens_per_req: int = 1
     conv_group_size: int = 0
     conv_kernel_size: int = 0
     selector_rank: int = 0
     selector_top_k: int = 0
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> DFlash2Qwen3Config:
-        base = DFlashQwen3Config.from_dict(d)
+    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> DFlash2Qwen3Config:
+        cfg = super().from_dict(d, parallel_config)
         nested = d.get("dflash_config")
         dflash_config = nested if isinstance(nested, dict) else {}
 
@@ -53,20 +53,18 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
                     return int(source)
             return 0
 
-        return cls(
-            **base.__dict__,
-            num_speculative_tokens=int(d.get("num_speculative_tokens", 0)),
-            conv_group_size=pick("conv_group_size"),
-            conv_kernel_size=pick("conv_kernel_size"),
-            selector_rank=pick("selector_rank"),
-            selector_top_k=pick("selector_top_k"),
-        )
+        cfg.num_decode_tokens_per_req = int(d.get("num_decode_tokens_per_req", 1))
+        cfg.conv_group_size = pick("conv_group_size")
+        cfg.conv_kernel_size = pick("conv_kernel_size")
+        cfg.selector_rank = pick("selector_rank")
+        cfg.selector_top_k = pick("selector_top_k")
+        return cfg
 
     def validate(self) -> None:
         super().validate()
         if (
-            min(
-                self.num_speculative_tokens,
+            self.num_decode_tokens_per_req <= 1
+            or min(
                 self.conv_group_size,
                 self.conv_kernel_size,
                 self.selector_rank,
@@ -77,8 +75,6 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
             raise ValueError("DFlash2 geometry values must be positive")
         if self.hidden_size % self.conv_group_size:
             raise ValueError("DFlash2 conv_group_size must divide hidden_size")
-        if self.sliding_window <= 0:
-            raise ValueError("DFlash2 requires a positive sliding_window")
         if self.selector_top_k > self.vocab_size:
             raise ValueError("DFlash2 selector_top_k must not exceed vocab_size")
 
@@ -142,17 +138,15 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
         self,
         cfg: DFlash2Qwen3Config,
         layer_id: int,
-        dtype: torch.dtype,
         device: torch.device,
-        causal: bool = False,
     ) -> None:
-        super().__init__(cfg, layer_id, dtype, device, causal=causal)
-        self.self_attn.attn.fia_sparse_mode = 4
+        dtype = cfg.dtype
+        super().__init__(cfg, layer_id, device)
         self.attention_conv = DFlash2GroupedConv(
             cfg.hidden_size,
             cfg.conv_kernel_size,
             cfg.conv_group_size,
-            cfg.num_speculative_tokens,
+            cfg.num_decode_tokens_per_req,
             dtype,
             device,
         )
@@ -160,7 +154,7 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
             cfg.hidden_size,
             cfg.conv_kernel_size,
             cfg.conv_group_size,
-            cfg.num_speculative_tokens,
+            cfg.num_decode_tokens_per_req,
             dtype,
             device,
         )
@@ -200,13 +194,9 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
 
 
 class DFlash2Qwen3Model(DFlashQwen3Model):
-    def __init__(self, cfg: DFlash2Qwen3Config, dtype: torch.dtype, device: torch.device) -> None:
-        super().__init__(
-            cfg,
-            dtype,
-            device,
-            decoder_layer_type=DFlash2Qwen3DecoderLayer,
-        )
+    def __init__(self, cfg: DFlash2Qwen3Config, device: torch.device) -> None:
+        super().__init__(cfg, device, decoder_layer_type=DFlash2Qwen3DecoderLayer)
+        dtype = cfg.dtype
         self.candidate_selector = DFlash2CandidateSelector(
             cfg.hidden_size,
             cfg.vocab_size,
@@ -216,15 +206,14 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
             device,
         )
 
-    def load_weights(self, state_dicts: list, tp_rank: int, tp_size: int) -> ScopedWeightLoader:
-        weights = super().load_weights(state_dicts, tp_rank, tp_size)
+    def load_weights(self, weights: ScopedWeightLoader) -> None:
+        super().load_weights(weights)
         for name in (
             "candidate_selector.hidden_projection.weight",
             "candidate_selector.predecessor_codebook",
             "candidate_selector.successor_codebook",
         ):
             weights.load_tensor(self.get_parameter(name), name)
-        return weights
 
 
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):

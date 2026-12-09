@@ -30,8 +30,6 @@ limitations under the License.
 
 namespace xllm {
 
-using EmbeddingInput = EmbeddingOutput;
-
 struct MMInputItem {
   class IVisitor {
    public:
@@ -68,7 +66,7 @@ struct MMInputItem {
 
   VideoMetadata video_meta;
   AudioMetadata audio_meta;
-  EmbeddingInput embedding;
+  EmbeddingOutput embedding;
 };
 
 struct MMPayload {
@@ -159,7 +157,8 @@ inline const char* MMErrToString(MMErrCode code) {
     case MMErrCode::LOAD_DATA_ERR:
       return "Failed to load multimodal input from data url.";
     case MMErrCode::LOAD_HTTP_ERR:
-      return "Failed to download multimodal input from http url.";
+      return "Failed to download multimodal input. Remote media requires an "
+             "HTTP URL.";
     case MMErrCode::LOAD_LOCAL_ERR:
       return "Failed to download multimodal input from local url.";
     case MMErrCode::PARSE_EMB_ERR:
@@ -171,8 +170,8 @@ inline const char* MMErrToString(MMErrCode code) {
     case MMErrCode::AUDIO_DECODE_ERR:
       return "Failed to decode audio file.";
     case MMErrCode::INVALID_URL_ERR:
-      return "Multimodal input url must be data URL (base64 or binary) / "
-             "http(s) URL / local file URL.";
+      return "Use a data URL (base64 or binary) or an HTTP URL. "
+             "Offline image and video inputs also accept local files.";
     case MMErrCode::HANDLER_ERR:
       return "Unsupported multimodal input type.";
     default:
@@ -184,7 +183,7 @@ class MMHandlerSet;
 class ThreadPool;
 class MMInputTransfer {
  public:
-  MMInputTransfer();
+  explicit MMInputTransfer(bool offline);
   ~MMInputTransfer();
 
   MMErrCode trans(const std::vector<Message>& messages, MMInput& inputs);

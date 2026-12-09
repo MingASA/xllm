@@ -13,14 +13,45 @@ from setuptools import setup
 extensions = []
 commands = {}
 if (npu_spec := find_spec("torch_npu")) is not None:
+    from torch.utils import cmake_prefix_path
     from torch.utils.cpp_extension import BuildExtension, CppExtension
 
     npu_root = Path(npu_spec.origin).parent
     ascend_root = Path(os.environ.get("NPU_HOME_PATH") or os.environ["ASCEND_HOME_PATH"])
     atb_root = Path(os.environ["ATB_HOME_PATH"])
-    ascendc_vendor = Path("xllm_kernel/ascendc_opp/xllm_kernel")
+    ascendc_opp = Path("xllm_kernel/ascendc_opp")
+    compiler_launcher = f"-DCMAKE_CXX_COMPILER_LAUNCHER={shutil.which('ccache') or ''}"
 
     class NpuBuildExtension(BuildExtension):
+        def build_extensions(self) -> None:
+            from torch import _C
+
+            build = Path(self.build_temp).resolve() / "glog"
+            prefix = build / "install"
+            subprocess.run(
+                [
+                    "cmake",
+                    "-S",
+                    str(Path(__file__).resolve().parent / "cmake" / "glog"),
+                    "-B",
+                    str(build),
+                    f"-DCMAKE_INSTALL_PREFIX={prefix}",
+                    compiler_launcher,
+                    f"-DCMAKE_CXX_FLAGS=-D_GLIBCXX_USE_CXX11_ABI={int(_C._GLIBCXX_USE_CXX11_ABI)}",
+                ],
+                check=True,
+            )
+            jobs = os.environ.get("MAX_JOBS") or os.environ.get("OPS_CPU_NUMBER") or "8"
+            subprocess.run(["cmake", "--build", str(build), "--target", "install", "--parallel", jobs], check=True)
+            for extension in self.extensions:
+                extension.include_dirs.insert(0, str(prefix / "include"))
+                # Keep Torch headers from replacing glog's LOG/CHECK macros.
+                extension.define_macros.extend([("GLOG_STATIC_DEFINE", "1"), ("C10_USE_GLOG", "1")])
+                extension.extra_objects.append(str(prefix / "lib" / "libglog.a"))
+                # Keep the binding's logging state separate from an embedding host.
+                extension.extra_link_args.append("-Wl,--exclude-libs,libglog.a")
+            super().build_extensions()
+
         def run(self) -> None:
             super().run()
 
@@ -43,6 +74,9 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                     "-B",
                     str(build),
                     "-DCMAKE_BUILD_TYPE=Release",
+                    compiler_launcher,
+                    f"-DCMAKE_PREFIX_PATH={cmake_prefix_path}",
+                    f"-DTORCH_NPU_ROOT={npu_root}",
                     f"-DASCEND_CANN_PACKAGE_PATH={ascend_root}",
                     f"-DASCEND_COMPUTE_UNIT={compute_unit}",
                 ],
@@ -55,7 +89,8 @@ if (npu_spec := find_spec("torch_npu")) is not None:
 
             with tempfile.TemporaryDirectory(dir=build) as output:
                 subprocess.run(["cmake", "--install", str(build), "--prefix", output], check=True)
-                vendor = Path(output) / "packages/vendors/xllm_kernel"
+                vendors = Path(output) / "packages/vendors"
+                vendor = vendors / "xllm_kernel"
                 headers = vendor / "op_api/include"
                 (headers / "aclnn_xllm_kernel_gamma_add_rms_norm.h").unlink(missing_ok=True)
                 gamma = source / "gamma_add_rms_norm"
@@ -88,14 +123,14 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 if self.inplace:
                     paths.append(Path("python"))
                 for package in paths:
-                    destination = package / ascendc_vendor
+                    destination = package / ascendc_opp
                     if destination.exists():
                         shutil.rmtree(destination)
-                    shutil.copytree(vendor, destination, symlinks=True)
+                    shutil.copytree(vendors, destination, symlinks=True)
 
         def get_outputs(self) -> list[str]:
-            vendor = Path(self.build_lib) / ascendc_vendor
-            return [*super().get_outputs(), *(str(path) for path in vendor.rglob("*") if path.is_file())]
+            vendors = Path(self.build_lib) / ascendc_opp
+            return [*super().get_outputs(), *(str(path) for path in vendors.rglob("*") if path.is_file())]
 
     extensions.append(
         CppExtension(
@@ -103,20 +138,30 @@ if (npu_spec := find_spec("torch_npu")) is not None:
             sources=[
                 "csrc/atb/matmul_ein_sum.cpp",
                 "csrc/atb/reshape_paged_cache.cpp",
+                "csrc/npu/collectives.cpp",
+                "csrc/npu/cp_context.cpp",
+                "csrc/npu/decode_graph_metadata.cpp",
                 "csrc/npu/gamma_add_rms_norm.cpp",
                 "csrc/npu/gdn.cpp",
                 "csrc/npu/grouped_matmul.cpp",
                 "csrc/npu/hyper_connection.cpp",
                 "csrc/npu/inplace_partial_rotary_mul.cpp",
+                "csrc/npu/laser_attention_binding.cpp",
+                "csrc/npu/lightning_indexer.cpp",
                 "csrc/npu/mla_preprocess_v2.cpp",
                 "csrc/npu/mega_gdn.cpp",
+                "csrc/npu/mega_moe.cpp",
                 "csrc/npu/moe.cpp",
+                "csrc/npu/moe_collectives_bindings.cpp",
                 "csrc/npu/normalization.cpp",
                 "csrc/npu/quant_matmul.cpp",
                 "csrc/npu/quantization.cpp",
                 "csrc/npu/reshape_paged_cache.cpp",
                 "csrc/npu/sparse_attention.cpp",
                 "csrc/npu/sparse_indexing.cpp",
+                "csrc/npu/deepseek_v41_quant_indexer.cpp",
+                "csrc/npu/top_k_top_p.cpp",
+                "csrc/npu/sampling_bindings.cpp",
             ],
             include_dirs=[
                 str(Path(__file__).resolve().parent),
@@ -126,7 +171,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 str(atb_root / "include"),
             ],
             library_dirs=[str(npu_root / "lib"), str(ascend_root / "lib64"), str(atb_root / "lib")],
-            libraries=["torch_npu", "atb", "glog", "dl"],
+            libraries=["torch_npu", "atb", "hccl", "hcomm", "opapi_nn", "dl"],
             extra_compile_args=["-O2", "-fvisibility=hidden", "-fvisibility-inlines-hidden"],
         )
     )

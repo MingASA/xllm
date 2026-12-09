@@ -30,10 +30,11 @@ def test_attention_public_catalog_is_sdk_free(tmp_path: Path) -> None:
 import importlib.abc
 import sys
 from typing import Any
+from unittest.mock import patch
 
 class BlockDeviceImports(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
-        if fullname.split('.')[0] in {'torch', 'torch_npu', 'triton', 'xllm'}:
+        if fullname.split('.')[0] in {'torch', 'torch_npu', 'triton', 'xllm', 'cann_ops_transformer'}:
             raise AssertionError(f'unexpected dependency: {fullname}')
 
 sys.meta_path.insert(0, BlockDeviceImports())
@@ -46,7 +47,10 @@ from xllm_kernel.ops.attention.gdn import (
     fused_sigmoid_gating_delta_rule_update,
 )
 from xllm_kernel.ops.attention.kda import OPERATIONS as KDA_OPERATIONS, causal_conv1d_update_v2
+from xllm_kernel.ops.attention import dsa, mla
+from xllm_kernel.ops.attention.dsa import indexer
 from xllm_kernel.ops.attention.mla import mla_preprocess_v2
+from xllm_kernel.ops.moe import mega
 from xllm_kernel.ops.gemm import (
     MATMUL_EIN_SUM_OPERATION,
     MATMUL_EIN_SUM_OUT_OPERATION,
@@ -55,17 +59,31 @@ from xllm_kernel.ops.gemm import (
     quant_matmul_out,
 )
 from xllm_kernel.ops.hyper_connection import hc_post, hc_pre
-from xllm_kernel.ops.kv_cache import reshape_paged_cache
+from xllm_kernel.ops.kv_cache import convert_xqa_pages, reshape_paged_cache, write_fp8_kv
+from xllm_kernel.ops.quantization import quantize_query_fp8
 from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
 catalog = {operation.contract.operation: operation for operation in load_operations()}
+for family in (indexer, dsa, mla, mega):
+    for operation in family.CANN_OPERATIONS:
+        assert catalog[operation.contract.operation] is operation
+        assert operation.prepared is None
+for api, mutates in ((write_fp8_kv, ("key_cache", "value_cache")), (convert_xqa_pages, ("table", "lengths")), (quantize_query_fp8, ())):
+    operation = catalog[api.__name__]
+    assert operation.implementations == ("cuda.triton." + api.__name__,)
+    assert operation.contract.mutates == mutates and not operation.contract.aliases_inputs
+    assert operation.prepared is None
 for operation in (*GDN_OPERATIONS, *KDA_OPERATIONS):
     name = operation.contract.operation
-    if name in ("causal_conv1d", "causal_conv1d_qkv_prefill", "chunk_gated_delta_rule"):
-        continue
     assert catalog[name] is operation
-    assert operation.implementations == ('npu.triton.' + name,)
     assert operation.prepared is None
-    assert operation.backends[0].requires == ('torch_npu', 'triton')
+    if name in ("causal_conv1d", "causal_conv1d_prefill", "causal_conv1d_qkv_prefill", "chunk_gated_delta_rule", "chunk_kda_fwd", "recurrent_kda"):
+        continue
+    if name in ("fused_gdn_gating", "causal_conv1d_decode"):
+        assert operation.implementations == ("npu.tilelang." + name,)
+        assert operation.backends[0].requires == ("torch_npu", "tilelang", "triton")
+    else:
+        assert operation.implementations == ("npu.triton." + name,)
+        assert operation.backends[0].requires == ("torch_npu", "triton")
 for operation in (MATMUL_EIN_SUM_OPERATION, MATMUL_EIN_SUM_OUT_OPERATION):
     name = operation.contract.operation
     assert catalog[name] is operation
@@ -82,8 +100,11 @@ for name, mutates, aliases in (
     ("moe_grouped_matmul_swiglu_quant", (), False),
     ("dequant_swiglu_quant", (), False),
     ("causal_conv1d", ("conv_state",), False),
+    ("causal_conv1d_prefill", ("conv_state",), False),
     ("causal_conv1d_qkv_prefill", ("conv_state",), False),
     ("chunk_gated_delta_rule", (), False),
+    ("chunk_kda_fwd", (), False),
+    ("recurrent_kda", ("initial_state",), True),
     ("mega_gdn_prefill", ("conv_state", "ssm_cache"), False),
     ("mega_gdn_decode", ("conv_state", "ssm_state"), False),
     ("mega_gdn_mtp_decode", ("conv_state", "ssm_state"), False),
@@ -117,7 +138,18 @@ cache = catalog["reshape_paged_cache"].contract
 assert cache.mutates == ("key_cache", "value_cache") and cache.aliases_inputs
 rope = catalog["partial_rotary_embedding"].contract
 assert rope.mutates == () and not rope.aliases_inputs
+mrope = catalog["mrope"].contract
+assert mrope.mutates == () and not mrope.aliases_inputs
+inplace_rope = catalog["apply_rotary_embedding"].contract
+assert inplace_rope.mutates == ("q", "k") and not inplace_rope.aliases_inputs
 assert all(callable(fn) for fn in (fused_recurrent_gated_delta_rule, fused_sigmoid_gating_delta_rule_update, fused_qkvzba_split_reshape_cat))
+
+from xllm_kernel.platform import Platform, PlatformEnum
+from xllm_kernel.registry import KernelRegistry
+with patch.object(Platform, "enum", return_value=PlatformEnum.NPU):
+    import xllm_kernel.ops.kv_cache._triton.write_fp8_kv
+    from xllm_kernel.ops.quantization._triton import query_quantization
+assert not KernelRegistry.get().specs()
 """
     env = {**os.environ, "PYTHONPATH": str(Path(xllm_kernel.__file__).resolve().parent.parent)}
     subprocess.run([sys.executable, "-S", "-c", script], cwd=tmp_path, env=env, check=True)
@@ -269,15 +301,21 @@ def test_torch_modules_do_not_import_or_register_npu_on_other_platforms(
 ) -> None:
     import importlib.abc
 
+    blocked_imports = {"torch_npu", "xllm_kernel._npu_binding", "xllm_kernel.ops._tilelang"}
+
     class _BlockNpuImports(importlib.abc.MetaPathFinder):
         def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
-            if fullname == "torch_npu" or fullname.startswith("torch_npu."):
-                raise AssertionError(f"unexpected NPU import on {platform.value}: {fullname}")
+            if any(fullname == name or fullname.startswith(f"{name}.") for name in blocked_imports):
+                raise AssertionError(f"unexpected backend import on {platform.value}: {fullname}")
 
     registry = KernelRegistry()
+    compile_kernel = Mock(side_effect=AssertionError(f"unexpected TileLang compilation on {platform.value}"))
     monkeypatch.setattr(KernelRegistry, "_instance", registry)
     monkeypatch.setattr(Platform, "enum", classmethod(lambda cls: platform))
-    monkeypatch.delitem(sys.modules, "torch_npu", raising=False)
+    monkeypatch.setitem(sys.modules, "tilelang", SimpleNamespace(compile=compile_kernel))
+    for name in blocked_imports:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.delattr(xllm_kernel, "_npu_binding", raising=False)
     monkeypatch.setattr(sys, "meta_path", [_BlockNpuImports(), *sys.meta_path])
     modules = (
         "xllm_kernel.ops.activation.torch",
@@ -286,15 +324,42 @@ def test_torch_modules_do_not_import_or_register_npu_on_other_platforms(
         "xllm_kernel.ops.attention.gdn.triton",
         "xllm_kernel.ops.attention.kda.triton",
         "xllm_kernel.ops.gemm.atb",
+        "xllm_kernel.ops.attention.dsa.tilelang",
+        "xllm_kernel.ops.kv_cache.decode_metadata",
+        "xllm_kernel.ops.kv_cache.tilelang",
+        "xllm_kernel.ops.speculative.tilelang",
+        "xllm_kernel.ops.sampling.npu",
     )
     for name in modules:
         monkeypatch.delitem(sys.modules, name, raising=False)
     try:
         for name in modules:
             importlib.import_module(name)
+        compile_kernel.assert_not_called()
         assert not registry.specs()
-        assert "torch_npu" not in sys.modules
+        assert blocked_imports.isdisjoint(sys.modules)
     finally:
         for name in modules:
             sys.modules.pop(name, None)
-            vars(importlib.import_module(name.rsplit(".", 1)[0])).pop("torch", None)
+            parent, attr = name.rsplit(".", 1)
+            vars(importlib.import_module(parent)).pop(attr, None)
+
+
+def test_npu_quantization_registers_only_its_two_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
+    module_name = "xllm_kernel.ops.quantization.npu"
+    registry = KernelRegistry()
+    monkeypatch.setattr(KernelRegistry, "_instance", registry)
+    monkeypatch.setattr(xllm_kernel, "_npu_binding", object(), raising=False)
+    monkeypatch.setattr(
+        torch.ops,
+        "xllm_kernel",
+        SimpleNamespace(
+            quantize_per_tensor=SimpleNamespace(default=Mock()), dynamic_quant=SimpleNamespace(default=Mock())
+        ),
+    )
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
+    try:
+        importlib.import_module(module_name)
+        assert {spec.name for spec in registry.specs()} == {"npu.aclnn.quantize_per_tensor", "npu.aclnn.dynamic_quant"}
+    finally:
+        sys.modules.pop(module_name, None)

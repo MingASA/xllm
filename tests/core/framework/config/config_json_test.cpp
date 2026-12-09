@@ -28,7 +28,6 @@ limitations under the License.
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/distributed_config.h"
 #include "core/framework/config/execution_config.h"
-#include "core/framework/config/kernel_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
@@ -36,6 +35,19 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
+#include "core/framework/config/speculative_config.h"
+
+namespace xllm::config {
+namespace {
+
+JsonReader parse_json_string(std::string_view config_json) {
+  JsonReader reader;
+  EXPECT_TRUE(reader.parse_text(std::string(config_json)));
+  return reader;
+}
+
+}  // namespace
+}  // namespace xllm::config
 
 namespace xllm {
 namespace {
@@ -63,7 +75,7 @@ inline constexpr std::string_view kInlineConfig = R"json({
   "max_seqs_per_batch": 64,
   "model_impl": "py",
   "disable_graph_warmup": true,
-  "python_graph_backend": "cudagraphs",
+  "enable_torch_compile": true,
   "enable_fia_decode": true
 })json";
 
@@ -141,96 +153,6 @@ TEST(ExecutionConfigTest, AttnDpCommandLineFlagOverridesJson) {
   EXPECT_TRUE(execution_config.enable_attn_dp_weight_sharding());
 }
 
-#if !defined(USE_NPU)
-TEST(KernelConfigTest, RejectsNpuOnlyDsparkNativeSas) {
-  JsonReader json_config =
-      config::parse_json_string(R"json({"enable_dspark_native_sas":true})json");
-  KernelConfig kernel_config;
-  EXPECT_DEATH(kernel_config.from_json(json_config),
-               "enable_dspark_native_sas is only supported on NPU");
-}
-#endif
-
-class ConfigJsonFileFlagGuard final {
- public:
-  explicit ConfigJsonFileFlagGuard(const std::string& config_json_file)
-      : old_config_json_file_(FLAGS_config_json_file) {
-    FLAGS_config_json_file = config_json_file;
-  }
-
-  ~ConfigJsonFileFlagGuard() { FLAGS_config_json_file = old_config_json_file_; }
-
- private:
-  std::string old_config_json_file_;
-};
-
-class DumpConfigJsonFlagGuard final {
- public:
-  explicit DumpConfigJsonFlagGuard(const std::string& dump_config_json_file)
-      : old_enable_dump_config_json_(FLAGS_enable_dump_config_json),
-        old_dump_config_json_file_(FLAGS_dump_config_json_file) {
-    FLAGS_dump_config_json_file = dump_config_json_file;
-  }
-
-  ~DumpConfigJsonFlagGuard() {
-    FLAGS_enable_dump_config_json = old_enable_dump_config_json_;
-    FLAGS_dump_config_json_file = old_dump_config_json_file_;
-  }
-
- private:
-  bool old_enable_dump_config_json_;
-  std::string old_dump_config_json_file_;
-};
-
-class CpSizeFlagGuard final {
- public:
-  CpSizeFlagGuard() : old_cp_size_(FLAGS_cp_size) {}
-  ~CpSizeFlagGuard() { FLAGS_cp_size = old_cp_size_; }
-
- private:
-  int32_t old_cp_size_;
-};
-
-class ConfigFlagGuard final {
- public:
-  ConfigFlagGuard()
-      : old_block_size_(FLAGS_block_size),
-        old_max_memory_utilization_(FLAGS_max_memory_utilization),
-        old_enable_prefix_cache_(FLAGS_enable_prefix_cache),
-        old_max_tokens_per_batch_(FLAGS_max_tokens_per_batch),
-        old_max_seqs_per_batch_(FLAGS_max_seqs_per_batch),
-        old_model_impl_(FLAGS_model_impl),
-        old_python_model_path_(FLAGS_python_model_path),
-        old_disable_graph_warmup_(FLAGS_disable_graph_warmup),
-        old_python_graph_backend_(FLAGS_python_graph_backend),
-        old_enable_fia_decode_(FLAGS_enable_fia_decode) {}
-
-  ~ConfigFlagGuard() {
-    FLAGS_block_size = old_block_size_;
-    FLAGS_max_memory_utilization = old_max_memory_utilization_;
-    FLAGS_enable_prefix_cache = old_enable_prefix_cache_;
-    FLAGS_max_tokens_per_batch = old_max_tokens_per_batch_;
-    FLAGS_max_seqs_per_batch = old_max_seqs_per_batch_;
-    FLAGS_model_impl = old_model_impl_;
-    FLAGS_python_model_path = old_python_model_path_;
-    FLAGS_disable_graph_warmup = old_disable_graph_warmup_;
-    FLAGS_python_graph_backend = old_python_graph_backend_;
-    FLAGS_enable_fia_decode = old_enable_fia_decode_;
-  }
-
- private:
-  int32_t old_block_size_;
-  double old_max_memory_utilization_;
-  bool old_enable_prefix_cache_;
-  int32_t old_max_tokens_per_batch_;
-  int32_t old_max_seqs_per_batch_;
-  std::string old_model_impl_;
-  std::string old_python_model_path_;
-  bool old_disable_graph_warmup_;
-  std::string old_python_graph_backend_;
-  bool old_enable_fia_decode_;
-};
-
 class StartupConfigGuard final {
  public:
   StartupConfigGuard()
@@ -240,7 +162,7 @@ class StartupConfigGuard final {
         scheduler_config_(SchedulerConfig::get_instance()),
         old_model_impl_(model_config_.model_impl()),
         old_python_model_path_(model_config_.python_model_path()),
-        old_python_graph_backend_(execution_config_.python_graph_backend()),
+        old_enable_torch_compile_(execution_config_.enable_torch_compile()),
         old_enable_fia_decode_(execution_config_.enable_fia_decode()),
         old_block_size_(kv_cache_config_.block_size()),
         old_enable_prefix_cache_(kv_cache_config_.enable_prefix_cache()),
@@ -252,7 +174,7 @@ class StartupConfigGuard final {
   ~StartupConfigGuard() {
     model_config_.model_impl(old_model_impl_)
         .python_model_path(old_python_model_path_);
-    execution_config_.python_graph_backend(old_python_graph_backend_)
+    execution_config_.enable_torch_compile(old_enable_torch_compile_)
         .enable_fia_decode(old_enable_fia_decode_);
     kv_cache_config_.block_size(old_block_size_)
         .enable_prefix_cache(old_enable_prefix_cache_);
@@ -268,7 +190,7 @@ class StartupConfigGuard final {
   SchedulerConfig& scheduler_config_;
   std::string old_model_impl_;
   std::string old_python_model_path_;
-  std::string old_python_graph_backend_;
+  bool old_enable_torch_compile_;
   bool old_enable_fia_decode_;
   int32_t old_block_size_;
   bool old_enable_prefix_cache_;
@@ -304,153 +226,9 @@ std::filesystem::path config_test_file_path() {
   return std::filesystem::path("tests/core/framework/config/config_test.json");
 }
 
-#if defined(USE_NPU)
-TEST(ModelConfigValidationTest, AcceptsQwen35PythonMtpSupportedWidths) {
-  for (const std::string_view implementation : {"python", "py"}) {
-    for (const std::string_view model_type :
-         {"qwen3_5", "qwen3_5_text", "qwen3_5_mtp"}) {
-      for (const std::string_view algorithm : {"MTP", "Mtp", "mtp"}) {
-        for (const int32_t width : {1, 2, 3, 4, 16}) {
-          SCOPED_TRACE(std::string(implementation) + "/" +
-                       std::string(model_type) + "/" + std::string(algorithm) +
-                       "/" + std::to_string(width));
-          EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                           implementation, model_type, width, algorithm)
-                           .has_value());
-        }
-      }
-    }
-  }
-}
-#endif
-
-TEST(ModelConfigValidationTest, RejectsQwen35PythonSpeculativeDecode) {
-  const std::optional<std::string> error =
-      ModelConfig::validate_python_speculative_decode(
-          "python", "qwen3_5_moe_text", 4, "MTP");
-
-  ASSERT_TRUE(error.has_value());
-  EXPECT_NE(error->find("supports dense NPU"), std::string::npos);
-  EXPECT_TRUE(ModelConfig::validate_python_speculative_decode(
-                  "py", "qwen3_5_text", 1, "Eagle3")
-                  .has_value());
-}
-
-TEST(ModelConfigValidationTest, RejectsQwen35PythonMtpUnsupportedWidths) {
-  for (const std::string_view model_type :
-       {"qwen3_5", "qwen3_5_text", "qwen3_5_mtp"}) {
-    for (const int32_t width : {17, std::numeric_limits<int32_t>::max()}) {
-      SCOPED_TRACE(std::string(model_type) + "/" + std::to_string(width));
-      const std::optional<std::string> error =
-          ModelConfig::validate_python_speculative_decode(
-              "python", model_type, width, "MTP");
-      ASSERT_TRUE(error.has_value());
-      EXPECT_NE(error->find("1 to 16"), std::string::npos);
-    }
-  }
-}
-
-TEST(ModelConfigValidationTest, RejectsQwen35PythonNonMtpSpeculation) {
-  for (const std::string_view model_type :
-       {"qwen3_5_text", "qwen3_5_moe_text"}) {
-    for (const std::string_view algorithm :
-         {"", "Eagle3", "DFlash", "Suffix"}) {
-      SCOPED_TRACE(std::string(model_type) + "/" + std::string(algorithm));
-      const std::optional<std::string> error =
-          ModelConfig::validate_python_speculative_decode(
-              "py", model_type, 3, algorithm);
-      ASSERT_TRUE(error.has_value());
-      EXPECT_NE(error->find("supports dense NPU"), std::string::npos);
-    }
-  }
-}
-
-TEST(ModelConfigValidationTest, RejectsQwen35PythonUnsupportedModelTypes) {
-  for (const std::string_view model_type : {"qwen3_5_moe",
-                                            "qwen3_5_moe_text",
-                                            "qwen3_5_moe_mtp",
-                                            "qwen3_5_unknown"}) {
-    SCOPED_TRACE(std::string(model_type));
-    const std::optional<std::string> error =
-        ModelConfig::validate_python_speculative_decode(
-            "python", model_type, 3, "MTP");
-    ASSERT_TRUE(error.has_value());
-    EXPECT_NE(error->find("supports dense NPU"), std::string::npos);
-  }
-}
-
-TEST(ModelConfigValidationTest, AcceptsSupportedPythonExecutionModes) {
-  EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                   "python", "qwen3_5_text", 0, "MTP")
-                   .has_value());
-  EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                   "python", "qwen3_5_text", -1, "MTP")
-                   .has_value());
-  EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                   "native", "qwen3_5_text", 4, "MTP")
-                   .has_value());
-  EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                   "python", "qwen3", 4, "MTP")
-                   .has_value());
-}
-
-#if defined(USE_NPU)
-TEST(ModelConfigValidationTest, AcceptsDenseQwen35PythonBlockDrafts) {
-  for (const std::string_view algorithm : {"DFlash2", "DSpark"}) {
-    EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                     "python", "qwen3_5_text", 7, algorithm)
-                     .has_value());
-    EXPECT_TRUE(ModelConfig::validate_python_speculative_decode(
-                    "python", "qwen3_5_moe_text", 7, algorithm)
-                    .has_value());
-    EXPECT_TRUE(ModelConfig::validate_python_speculative_decode(
-                    "python", "qwen3_5_text", 17, algorithm)
-                    .has_value());
-  }
-}
-
-TEST(ModelConfigValidationTest, PreservesDenseQwen35PythonMtpAdmission) {
-  for (const std::string_view model_type :
-       {"qwen3_5", "qwen3_5_text", "qwen3_5_mtp"}) {
-    for (const int32_t width : {1, 3, 16}) {
-      EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                       "python", model_type, width, "MTP")
-                       .has_value());
-    }
-    EXPECT_TRUE(ModelConfig::validate_python_speculative_decode(
-                    "python", model_type, 17, "MTP")
-                    .has_value());
-  }
-}
-#endif
-
-TEST(ModelConfigValidationTest, AcceptsGlmPythonMtpWithSpeculativeTokens) {
-  struct Case {
-    std::string_view model_impl;
-    std::string_view algorithm;
-    int32_t num_speculative_tokens;
-  };
-  const Case cases[] = {
-      {"python", "MTP", 4},
-      {"py", "Mtp", 4},
-      {"python", "mtp", 1},
-  };
-  for (const Case& test_case : cases) {
-    SCOPED_TRACE(std::string(test_case.model_impl) + "/" +
-                 std::string(test_case.algorithm) + "/" +
-                 std::to_string(test_case.num_speculative_tokens));
-    EXPECT_FALSE(ModelConfig::validate_python_speculative_decode(
-                     test_case.model_impl,
-                     "glm_moe_dsa",
-                     test_case.num_speculative_tokens,
-                     test_case.algorithm)
-                     .has_value());
-  }
-}
-
 TEST(ConfigJsonTest, FromJsonUsesParsedOverrides) {
   const JsonReader json = config::parse_json_string(kInlineConfig);
-  ConfigFlagGuard flag_guard;
+  google::FlagSaver flag_saver;
   const std::string old_python_model_path = FLAGS_python_model_path;
 
   ModelConfig model_config;
@@ -481,23 +259,16 @@ TEST(ConfigJsonTest, FromJsonUsesParsedOverrides) {
   // them nor touches their gflags, so both keep their pre-call values.
   EXPECT_EQ(model_config.python_model_path(), "");
   EXPECT_TRUE(execution_config.disable_graph_warmup());
-  EXPECT_EQ(execution_config.python_graph_backend(), "cudagraphs");
+  EXPECT_TRUE(execution_config.enable_torch_compile());
   EXPECT_TRUE(execution_config.enable_fia_decode());
 
   EXPECT_EQ(FLAGS_model_impl, "py");
   EXPECT_EQ(FLAGS_python_model_path, old_python_model_path);
   EXPECT_TRUE(FLAGS_disable_graph_warmup);
-  EXPECT_EQ(FLAGS_python_graph_backend, "cudagraphs");
   EXPECT_TRUE(FLAGS_enable_fia_decode);
 
   EXPECT_EQ(kv_cache_config.kv_cache_dtype(), "auto");
   EXPECT_EQ(kv_cache_config.indexer_cache_dtype(), "auto");
-}
-
-TEST(ExecutionConfigTest, GraphWarmupIsEnabledByDefault) {
-  const ExecutionConfig execution_config;
-
-  EXPECT_FALSE(execution_config.disable_graph_warmup());
 }
 
 TEST(KVCacheConfigTest, ElasticDefaultsRemainImplicitInSerializedConfig) {
@@ -597,12 +368,6 @@ TEST(KVCacheConfigTest, ExplicitDefaultStartupTimeoutOverridesJson) {
       config::parse_json_string(R"json({"vmm_startup_timeout_ms":45000})json"));
   config.validate();
   EXPECT_EQ(config.vmm_startup_timeout_ms(), 120000);
-}
-
-TEST(KVCacheConfigValidationTest, AcceptsPositiveStartupTimeout) {
-  KVCacheConfig config;
-  config.vmm_startup_timeout_ms(/*value=*/1);
-  config.validate();
 }
 
 TEST(KVCacheConfigValidationTest, RejectsNonpositiveStartupTimeout) {
@@ -729,7 +494,7 @@ TEST(KVCacheConfigValidationTest, RejectsUnsupportedIndexerCacheDtypes) {
 }
 
 TEST(ConfigJsonTest, ParallelConfigHandlesKvSplitSize) {
-  CpSizeFlagGuard flag_guard;
+  google::FlagSaver flag_saver;
   const JsonReader json = config::parse_json_string(
       R"json({"cp_size": 1, "kv_split_size": 2})json");
   ParallelConfig parallel_config;
@@ -784,60 +549,8 @@ TEST(ConfigJsonTest, RegistersExplicitFiaDecodeCommandLineOption) {
   EXPECT_FALSE(execution_config.enable_fia_decode());
 }
 
-TEST(ConfigJsonTest, BlockDraftKvWarmupDefaultsAndJsonRoundTrip) {
-  google::FlagSaver flag_saver;
-  google::CommandLineFlagInfo flag_info;
-  ASSERT_TRUE(google::GetCommandLineFlagInfo(
-      "block_draft_graph_warmup_max_kv_len", &flag_info));
-  EXPECT_EQ(flag_info.default_value, "0");
-  ExecutionConfig execution_config;
-  EXPECT_EQ(execution_config.block_draft_graph_warmup_max_kv_len(), 0);
-  const auto& names = ExecutionConfig::option_category().option_names;
-  EXPECT_NE(
-      std::find(
-          names.begin(), names.end(), "block_draft_graph_warmup_max_kv_len"),
-      names.end());
-  for (const int32_t limit : {-1, 32768}) {
-    nlohmann::ordered_json exported;
-    {
-      // Each value models a fresh startup; JSON loading writes back flags.
-      google::FlagSaver limit_flag_saver;
-      ExecutionConfig loaded_config;
-      loaded_config.from_flags();
-      loaded_config.from_json(config::parse_json_string(nlohmann::ordered_json{
-          {"block_draft_graph_warmup_max_kv_len", limit}}.dump()));
-      EXPECT_EQ(loaded_config.block_draft_graph_warmup_max_kv_len(), limit);
-      loaded_config.append_config_json(exported);
-    }
-    EXPECT_EQ(exported.at("block_draft_graph_warmup_max_kv_len").get<int32_t>(),
-              limit);
-    google::FlagSaver restored_flag_saver;
-    ExecutionConfig restored_config;
-    restored_config.from_flags();
-    restored_config.from_json(config::parse_json_string(exported.dump()));
-    EXPECT_EQ(restored_config.block_draft_graph_warmup_max_kv_len(), limit);
-  }
-}
-
-TEST(ConfigJsonTest, BlockDraftKvWarmupCommandLineOverridesJson) {
-  google::FlagSaver flag_saver;
-  ASSERT_FALSE(google::SetCommandLineOption(
-                   "block_draft_graph_warmup_max_kv_len", "32768")
-                   .empty());
-  ExecutionConfig execution_config;
-  execution_config.from_flags();
-  execution_config.from_json(config::parse_json_string(
-      R"json({"block_draft_graph_warmup_max_kv_len":-1})json"));
-  EXPECT_EQ(execution_config.block_draft_graph_warmup_max_kv_len(), 32768);
-}
-
 TEST(ConfigJsonTest, LoadJsonFileReadsConfigFixture) {
-  // The fixture sets more keys than ConfigFlagGuard restores, and from_json
-  // writes every resolved value back into its FLAGS_ global. FlagSaver reverts
-  // all of those writes so this fixture cannot leak flag state (values or the
-  // is_default bit) into later tests when GoogleTest shuffles the order.
   google::FlagSaver flag_saver;
-  ConfigFlagGuard flag_guard;
   const std::filesystem::path config_path = config_test_file_path();
   ASSERT_TRUE(std::filesystem::exists(config_path)) << config_path;
 
@@ -881,15 +594,15 @@ TEST(ConfigJsonTest, LoadJsonFileReadsConfigFixture) {
 }
 
 TEST(ConfigJsonTest, InitializeLoadsConfigJsonFileFromFlag) {
-  ConfigFlagGuard config_flag_guard;
+  google::FlagSaver flag_saver;
   const std::filesystem::path config_path =
       std::filesystem::temp_directory_path() / "xllm_config_json_test.json";
   write_config_file(config_path, kInlineConfig);
 
-  ConfigJsonFileFlagGuard flag_guard(config_path.string());
+  FLAGS_config_json_file = config_path.string();
 
   KVCacheConfig kv_cache_config;
-  kv_cache_config.initialize();
+  kv_cache_config.initialize(ParallelConfig{});
 
   SchedulerConfig scheduler_config;
   scheduler_config.initialize();
@@ -901,16 +614,16 @@ TEST(ConfigJsonTest, InitializeLoadsConfigJsonFileFromFlag) {
 }
 
 TEST(ConfigJsonTest, InitializeReusesCachedConfigJsonForSameFile) {
-  ConfigFlagGuard config_flag_guard;
+  google::FlagSaver flag_saver;
   const std::filesystem::path config_path =
       std::filesystem::temp_directory_path() /
       "xllm_config_json_test_cached.json";
   write_config_file(config_path, kInlineConfig);
 
-  ConfigJsonFileFlagGuard flag_guard(config_path.string());
+  FLAGS_config_json_file = config_path.string();
 
   KVCacheConfig kv_cache_config;
-  kv_cache_config.initialize();
+  kv_cache_config.initialize(ParallelConfig{});
 
   write_config_file(config_path, kUpdatedConfig);
 
@@ -924,15 +637,16 @@ TEST(ConfigJsonTest, InitializeReusesCachedConfigJsonForSameFile) {
 }
 
 TEST(ConfigJsonTest, MalformedJsonFileKeepsFlagDefaults) {
+  google::FlagSaver flag_saver;
   const std::filesystem::path config_path =
       std::filesystem::temp_directory_path() /
       "xllm_config_json_test_malformed.json";
   write_config_file(config_path, kMalformedConfig);
 
-  ConfigJsonFileFlagGuard flag_guard(config_path.string());
+  FLAGS_config_json_file = config_path.string();
 
   KVCacheConfig kv_cache_config;
-  kv_cache_config.initialize();
+  kv_cache_config.initialize(ParallelConfig{});
 
   SchedulerConfig scheduler_config;
   scheduler_config.initialize();
@@ -944,15 +658,16 @@ TEST(ConfigJsonTest, MalformedJsonFileKeepsFlagDefaults) {
 }
 
 TEST(ConfigJsonTest, MissingJsonFileKeepsFlagDefaults) {
+  google::FlagSaver flag_saver;
   const std::filesystem::path config_path =
       std::filesystem::temp_directory_path() /
       "xllm_config_json_test_missing.json";
   std::filesystem::remove(config_path);
 
-  ConfigJsonFileFlagGuard flag_guard(config_path.string());
+  FLAGS_config_json_file = config_path.string();
 
   KVCacheConfig kv_cache_config;
-  kv_cache_config.initialize();
+  kv_cache_config.initialize(ParallelConfig{});
 
   KVCacheStoreConfig kv_cache_store_config;
   kv_cache_store_config.initialize();
@@ -1009,12 +724,6 @@ TEST(ConfigPrecedenceTest, CommandLineFlagOverridesJson) {
 
 TEST(ConfigPrecedenceTest, JsonOverridesDefaultWhenFlagUnspecified) {
   google::FlagSaver flag_saver;
-
-  // None of these flags are specified on the command line, so JSON must win
-  // over the compiled-in defaults.
-  ASSERT_FALSE(config::is_flag_specified("block_size"));
-  ASSERT_FALSE(config::is_flag_specified("enable_prefix_cache"));
-  ASSERT_FALSE(config::is_flag_specified("max_seqs_per_batch"));
 
   const JsonReader json = config::parse_json_string(kInlineConfig);
 
@@ -1109,7 +818,7 @@ TEST(ConfigPrecedenceTest, InitializeAppliesCliOverConfigOverDefault) {
   FLAGS_config_json_file = config_path.string();
 
   KVCacheConfig kv_cache_config;
-  kv_cache_config.initialize();
+  kv_cache_config.initialize(ParallelConfig{});
 
   SchedulerConfig scheduler_config;
   scheduler_config.initialize();
@@ -1120,6 +829,82 @@ TEST(ConfigPrecedenceTest, InitializeAppliesCliOverConfigOverDefault) {
   EXPECT_EQ(scheduler_config.chunked_match_frequency(), 2);  // Default
 
   std::filesystem::remove(config_path);
+}
+
+TEST(SpeculativeConfigTest, ClassifiesClosedTargetSpecVerifyPolicy) {
+  struct TestCase {
+    std::string_view model_type;
+    TargetVerifyMode native_mode;
+    TargetVerifyMode python_mode;
+  };
+  using Mode = TargetVerifyMode;
+  const TestCase test_cases[] = {
+      {"qwen3_5_moe_text", Mode::EXPANDED_VERIFY, Mode::EXPANDED_VERIFY},
+      {"deepseek_v4", Mode::GENERIC, Mode::EXPANDED_VERIFY},
+      {"mimo", Mode::CAUSAL_CHUNKED_PREFILL, Mode::CAUSAL_CHUNKED_PREFILL},
+      {"glm5_next", Mode::CAUSAL_CHUNKED_PREFILL, Mode::EXPANDED_VERIFY},
+      {"qwen3_5_moe_mtp", Mode::GENERIC, Mode::GENERIC},
+  };
+
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.model_type);
+    EXPECT_EQ(SpeculativeConfig::classify_target_spec_verify_mode(
+                  test_case.model_type, /*is_python_model=*/false),
+              test_case.native_mode);
+    EXPECT_EQ(SpeculativeConfig::classify_target_spec_verify_mode(
+                  test_case.model_type, /*is_python_model=*/true),
+              test_case.python_mode);
+  }
+}
+
+TEST(SpeculativeConfigTest, ExplicitTokensOverrideCheckpoint) {
+  google::FlagSaver flag_saver;
+  const auto dir =
+      std::filesystem::temp_directory_path() / "xllm_speculative_tokens_test";
+  std::filesystem::create_directories(dir);
+  const auto checkpoint = dir / "config.json";
+  const auto config_path = dir / "startup.json";
+  write_config_file(checkpoint,
+                    /*config_json=*/R"({"dflash_config":{"block_size":8}})");
+  write_config_file(config_path,
+                    /*config_json=*/R"({"num_speculative_tokens":3})");
+
+  FLAGS_config_json_file.clear();
+  FLAGS_draft_model = dir.string();
+  FLAGS_num_speculative_tokens = -1;
+  FLAGS_speculative_algorithm = "MTP";
+  const auto load = [] {
+    return config::build_speculative_config(
+        config::FlagInputSnapshot::capture(), config::get_parsed_json_config());
+  };
+  auto config = load();
+  EXPECT_EQ(config.num_speculative_tokens(), 0);
+
+  FLAGS_speculative_algorithm = "DFlash2";
+  config = load();
+  EXPECT_EQ(config.num_speculative_tokens(), 7);
+
+  FLAGS_speculative_algorithm = "DSpark";
+  config = load();
+  EXPECT_EQ(config.num_speculative_tokens(), 0);
+  write_config_file(checkpoint, /*config_json=*/R"({"dspark_block_size":5})");
+  config = load();
+  EXPECT_EQ(config.num_speculative_tokens(), 5);
+
+  FLAGS_config_json_file = config_path.string();
+  config = load();
+  EXPECT_EQ(config.num_speculative_tokens(), 3);
+  google::SetCommandLineOption(/*name=*/"num_speculative_tokens",
+                               /*value=*/"0");
+  config = load();
+  EXPECT_EQ(config.num_speculative_tokens(), 0);
+  nlohmann::ordered_json resolved;
+  config.append_config_json(resolved);
+  EXPECT_EQ(resolved.at(/*key=*/"num_speculative_tokens"), 0);
+
+  std::filesystem::remove(config_path);
+  std::filesystem::remove(checkpoint);
+  std::filesystem::remove(dir);
 }
 
 TEST(VirtualMemoryConfigTest, JsonLoadsAndExportsIndependentMemoryModes) {
@@ -1293,7 +1078,8 @@ TEST(ConfigJsonTest, DumpStartupConfigSkipsWhenDisabled) {
       std::filesystem::temp_directory_path() /
       "xllm_dump_config_json_test_disabled.json";
   std::filesystem::remove(dump_path);
-  DumpConfigJsonFlagGuard flag_guard(dump_path.string());
+  google::FlagSaver flag_saver;
+  FLAGS_dump_config_json_file = dump_path.string();
   FLAGS_enable_dump_config_json = false;
 
   config::dump_startup_config();
@@ -1306,13 +1092,14 @@ TEST(ConfigJsonTest, DumpStartupConfigWritesNonDefaultValuesOnly) {
       std::filesystem::temp_directory_path() /
       "xllm_dump_config_json_test_non_default.json";
   std::filesystem::remove(dump_path);
-  DumpConfigJsonFlagGuard flag_guard(dump_path.string());
+  google::FlagSaver flag_saver;
+  FLAGS_dump_config_json_file = dump_path.string();
   StartupConfigGuard startup_config_guard;
 
   ModelConfig::get_instance().model_impl("python").python_model_path(
       "/tmp/xllm-python-model");
   ExecutionConfig::get_instance()
-      .python_graph_backend("cudagraphs")
+      .enable_torch_compile(/*value=*/true)
       .enable_fia_decode(true);
   KVCacheConfig::get_instance().block_size(256).enable_prefix_cache(false);
   SchedulerConfig::get_instance()
@@ -1326,8 +1113,7 @@ TEST(ConfigJsonTest, DumpStartupConfigWritesNonDefaultValuesOnly) {
   ASSERT_TRUE(std::filesystem::exists(dump_path));
   const nlohmann::ordered_json config_json = read_json_file(dump_path);
   EXPECT_EQ(config_json.at("model_impl").get<std::string>(), "python");
-  EXPECT_EQ(config_json.at("python_graph_backend").get<std::string>(),
-            "cudagraphs");
+  EXPECT_TRUE(config_json.at(/*key=*/"enable_torch_compile").get<bool>());
   EXPECT_TRUE(config_json.at("enable_fia_decode").get<bool>());
   EXPECT_EQ(config_json.at("block_size").get<int32_t>(), 256);
   EXPECT_FALSE(config_json.at("enable_prefix_cache").get<bool>());

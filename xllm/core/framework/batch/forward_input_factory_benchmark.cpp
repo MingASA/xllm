@@ -87,7 +87,12 @@ class NpuBenchmarkRuntime final {
 
   ~NpuBenchmarkRuntime() {
     PyEval_RestoreThread(saved_thread_state_);
-    const int shutdown_ret = PyRun_SimpleString("torch_npu._npu_shutdown()\n");
+    const int shutdown_ret = PyRun_SimpleString(
+        "_shutdown = getattr(torch_npu, '_npu_shutdown', None)\n"
+        "if _shutdown is None:\n"
+        "    from torch_npu._init.core.runtime_lifecycle import "
+        "_npu_shutdown as _shutdown\n"
+        "_shutdown()\n");
     CHECK_EQ(shutdown_ret, 0) << "torch_npu benchmark runtime shutdown failed";
     // Keep Python alive and retain the GIL for torch_npu's global destructors,
     // matching the NPU test environment's process-exit lifecycle.
@@ -141,7 +146,7 @@ class BatchGroupFixture final {
       managers_.emplace_back(std::make_unique<BlockManagerImpl>(
           make_block_options(sequences_per_rank, prompt_tokens)));
       Batch& batch = batches_[rank];
-      batch.reserve(sequences_per_rank, /*group_count=*/0);
+      batch.reserve(sequences_per_rank, /*input_embedding_count=*/0);
       const size_t prefill_count = workload == Workload::PREFILL
                                        ? sequences_per_rank
                                        : (workload == Workload::MIXED ? 1 : 0);
@@ -171,7 +176,7 @@ class BatchGroupFixture final {
     }
   }
 
-  void validate(const std::vector<LlmForwardInput>& inputs,
+  void validate(const std::vector<ForwardInput>& inputs,
                 bool is_graph_warmup,
                 Workload workload) const {
     CHECK(!is_graph_warmup);
@@ -267,25 +272,25 @@ void benchmark_create_inputs(benchmark::State& state, Workload workload) {
   BatchGroupFixture fixture(
       dp_size, sequences_per_rank, prompt_tokens, workload);
   const ModelArgs model_args{};
-  std::vector<LlmForwardInput> inputs;
+  std::vector<ForwardInput> inputs;
   bool is_graph_warmup = false;
 
   // Warm the thread pool and validate the repeated-call fixture before timing.
   for (size_t i = 0; i < 2; ++i) {
     fixture.restore();
-    factory.create_inputs(
-        fixture.batches(), model_args, inputs, is_graph_warmup);
+    is_graph_warmup =
+        factory.create_inputs(fixture.batches(), model_args, inputs);
     fixture.validate(inputs, is_graph_warmup, workload);
   }
   for (auto _ : state) {
     state.PauseTiming();
     // Production passes a fresh output vector. Release reused storage while
     // timing is paused so allocator cleanup is excluded from the measurement.
-    std::vector<LlmForwardInput>().swap(inputs);
+    std::vector<ForwardInput>().swap(inputs);
     fixture.restore();
     state.ResumeTiming();
-    factory.create_inputs(
-        fixture.batches(), model_args, inputs, is_graph_warmup);
+    is_graph_warmup =
+        factory.create_inputs(fixture.batches(), model_args, inputs);
     benchmark::DoNotOptimize(inputs);
     benchmark::DoNotOptimize(is_graph_warmup);
   }

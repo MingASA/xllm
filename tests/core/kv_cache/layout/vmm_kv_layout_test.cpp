@@ -18,32 +18,39 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <memory>
 #include <utility>
 
 #include "core/framework/model/model_args.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 
 namespace xllm {
 namespace {
 
 constexpr size_t kPageSize = 2 * 1024 * 1024;
 
+void attach_model_layout(KVCacheCapacity& capacity, const ModelArgs& args) {
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  capacity.model_layout(
+      std::make_shared<const ModelCacheLayout>(args, options));
+}
+
 TEST(VmmKVLayoutTest, CombinesDifferentTargetAndDraftTensorWidths) {
   ModelArgs target_args;
   target_args.n_layers(8).head_dim(128).n_heads(4).n_kv_heads(4);
   KVCacheCapacity target_capacity;
   target_capacity.n_blocks(128).block_size(128).n_layers(8);
-  VmmKVLayout layout(
-      target_capacity, target_args, /*world_size=*/1, torch::kBFloat16);
+  attach_model_layout(target_capacity, target_args);
+  VmmKVLayout layout(target_capacity);
 
   ModelArgs draft_args;
   draft_args.n_layers(1).head_dim(128).n_heads(1).n_kv_heads(1);
   KVCacheCapacity draft_capacity;
   draft_capacity.n_blocks(128).block_size(128).n_layers(1);
-  VmmKVLayout draft_layout(draft_capacity,
-                           draft_args,
-                           /*world_size=*/1,
-                           torch::kBFloat16);
+  attach_model_layout(draft_capacity, draft_args);
+  VmmKVLayout draft_layout(draft_capacity);
   layout.append(std::move(draft_layout));
 
   // One group covers 64 shared block IDs: four pages per target tensor
@@ -57,7 +64,8 @@ TEST(VmmKVLayoutTest, CombinesDifferentTargetAndDraftTensorWidths) {
 
 TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
   ModelArgs target_args;
-  target_args.n_layers(8)
+  target_args.model_type("qwen3_5_text")
+      .n_layers(8)
       .head_dim(128)
       .n_heads(4)
       .n_kv_heads(4)
@@ -72,8 +80,8 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
       .block_size(128)
       .n_layers(8)
       .num_linear_state_blocks(8);
-  VmmKVLayout layout(
-      target_capacity, target_args, /*world_size=*/1, torch::kBFloat16);
+  attach_model_layout(target_capacity, target_args);
+  VmmKVLayout layout(target_capacity);
   EXPECT_EQ(layout.physical_pages(kPageSize), 4U);
 
   // MTP's sole layer uses paged attention despite the target's interval.
@@ -82,16 +90,44 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
       {"full_attention"});
   KVCacheCapacity draft_capacity;
   draft_capacity.n_blocks(128).block_size(128).n_layers(1);
-  VmmKVLayout draft_layout(draft_capacity,
-                           draft_args,
-                           /*world_size=*/1,
-                           torch::kBFloat16);
+  attach_model_layout(draft_capacity, draft_args);
+  VmmKVLayout draft_layout(draft_capacity);
   layout.append(std::move(draft_layout));
 
   EXPECT_EQ(layout.physical_pages(kPageSize), 18U);
   EXPECT_EQ(layout.block_capacity(17, kPageSize), 0U);
   EXPECT_EQ(layout.block_capacity(18, kPageSize), 64U);
 }
+
+#if defined(USE_NPU)
+TEST(VmmKVLayoutTest, SparseIndexerOwnershipChangesPagesWithoutChangingBlocks) {
+  ModelArgs args;
+  args.model_type("glm_moe_dsa")
+      .n_layers(4)
+      .n_heads(1)
+      .n_kv_heads(1)
+      .head_dim(128)
+      .enable_mla(true)
+      .kv_lora_rank(512)
+      .qk_rope_head_dim(64)
+      .index_n_heads(1)
+      .index_head_dim(128)
+      .index_topk(8)
+      .index_topk_pattern("FSFS");
+  KVCacheCapacity capacity;
+  capacity.n_blocks(128).block_size(128).n_layers(4);
+  attach_model_layout(capacity, args);
+  VmmKVLayout sparse(capacity);
+  // 128 blocks per group: 32 key pages + 4 rotary + 4 index pages.
+  EXPECT_EQ(sparse.physical_pages(kPageSize), 40u);
+  EXPECT_EQ(sparse.block_capacity(40, kPageSize), 128u);
+  args.index_topk_pattern("FFFF");
+  attach_model_layout(capacity, args);
+  VmmKVLayout dense(capacity);
+  EXPECT_EQ(dense.physical_pages(kPageSize), 44u);
+  EXPECT_EQ(dense.block_capacity(40, kPageSize), 0u);
+}
+#endif
 
 }  // namespace
 }  // namespace xllm

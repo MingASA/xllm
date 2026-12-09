@@ -28,20 +28,19 @@ limitations under the License.
 #include <vector>
 
 #include "api_service/call.h"
-#include "api_service/openai_json.h"
 #include "common/metrics.h"
 #include "core/disaggregation/pd_service_impl.h"
 #include "core/distributed_runtime/engine_dispatch.h"
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
 #include "core/distributed_runtime/model_residency_coordinator.h"
-#include "core/framework/config/eplb_config.h"
-#include "core/framework/config/execution_config.h"
+#include "core/distributed_runtime/runtime_options_creator.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "framework/chat_template/chat_template_factory.h"
@@ -66,8 +65,6 @@ namespace xllm {
 LLMMaster::LLMMaster(const Options& options)
     : Master(options), master_status_(options.master_status()) {
   const SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
-  const bool enable_dp_fair_token_budget =
-      scheduler_config.enable_dp_fair_token_budget();
 #if defined(USE_NPU)
   resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_lm");
 #endif
@@ -77,24 +74,12 @@ LLMMaster::LLMMaster(const Options& options)
   const std::string& model_type = model_args_.model_type();
   options_.validate(model_type);
   options_.enable_mla(model_args_.enable_mla());
-  const bool use_ssm_engine = SpeculativeConfig::uses_ssm_engine(
-      options_.draft_model_path().value_or(""),
-      options_.speculative_algorithm(),
-      options_.num_speculative_tokens());
+  const bool use_speculative_engine = options_.num_speculative_tokens() > 0;
   const EngineType engine_type =
-      use_ssm_engine ? EngineType::SSM : EngineType::LLM;
-  const std::optional<std::string> cp_error = validate_context_parallel_config(
-      options_, engine_type, model_type, options_.nnodes());
+      use_speculative_engine ? EngineType::SSM : EngineType::LLM;
+  const std::optional<std::string> cp_error =
+      validate_context_parallel_config(options_, engine_type, model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
-  const std::optional<std::string> speculative_error =
-      ModelConfig::validate_python_speculative_decode(
-          ModelConfig::get_instance().model_impl(),
-          model_type,
-          options_.num_speculative_tokens(),
-          options_.speculative_algorithm());
-  CHECK(!speculative_error.has_value()) << speculative_error.value();
-  validate_layerwise_split_size_startup_config(
-      options_, model_type, options_.nnodes());
 
   if (options_.host_blocks_factor() > 1.0) {
     const bool supports_host_offload =
@@ -106,95 +91,16 @@ LLMMaster::LLMMaster(const Options& options)
            "model-based speculative engines only.";
   }
 
-  if (!use_ssm_engine &&
+  if (!use_speculative_engine &&
       (options_.task_type() == "embed" || options_.task_type() == "mm_embed")) {
     options_.enable_schedule_overlap(false);
     LOG(WARNING) << "Force to disable schedule overlap for embedding model, "
                     "avoiding performance degradation.";
   }
 
-  // Master has already applied the existing NPU API overrides.
-  const EPLBConfig& eplb_config = EPLBConfig::get_instance();
-  EplbControllerConfig controller_config;
-  controller_config.enabled = eplb_config.enable_eplb();
-  controller_config.policy.redundant_experts_num =
-      eplb_config.redundant_experts_num();
-  controller_config.policy.eplb_update_interval =
-      eplb_config.eplb_update_interval();
-  controller_config.policy.eplb_min_peak_load_improvement =
-      eplb_config.eplb_min_peak_load_improvement();
-  controller_config.policy.eplb_prepare_timeout_seconds =
-      eplb_config.eplb_prepare_timeout_seconds();
-  controller_config.policy.eplb_policy_kind = eplb_config.eplb_policy_kind();
+  runtime::Options engine_options = create_runtime_options(options_, devices_);
 
-  runtime::Options engine_options;
-  engine_options.eplb_worker_config(EplbWorkerConfig{
-      .enabled = controller_config.enabled,
-      .redundant_experts_num = controller_config.policy.redundant_experts_num,
-      .use_decode_only_load = eplb_config.eplb_use_decode_only_load()});
-  engine_options.eplb_controller_config(std::move(controller_config));
-  engine_options.model_path(options_.model_path())
-      .model_id(options_.model_id())
-      .model_impl(ModelConfig::get_instance().model_impl())
-      .extension_impl(options_.extension_impl())
-      .devices(devices_)
-      .backend(options_.backend())
-      .max_memory_utilization(options_.max_memory_utilization())
-      .enable_prefix_cache(options_.enable_prefix_cache())
-      .task_type(options_.task_type())
-      .npu_kernel_backend(options_.npu_kernel_backend())
-      .master_node_addr(options_.master_node_addr())
-      .nnodes(options_.nnodes())
-      .node_rank(options_.node_rank())
-      .dp_size(options_.dp_size())
-      .ep_size(options_.ep_size())
-      .cp_size(options_.cp_size())
-      .enable_schedule_overlap(options_.enable_schedule_overlap())
-      .enable_chunked_prefill(options_.enable_chunked_prefill())
-      .enable_dp_fair_token_budget(enable_dp_fair_token_budget)
-      .enable_offline_inference(options_.enable_offline_inference())
-      .disable_log_stats(options_.disable_log_stats())
-      .spawn_worker_path(options_.spawn_worker_path())
-      .enable_shm(options_.enable_shm())
-      .input_shm_size(options_.input_shm_size() * 1024 * 1024)
-      .output_shm_size(options_.output_shm_size() * 1024 * 1024)
-      .is_local(options_.is_local())
-      .block_size(options_.block_size())
-      .max_cache_size(options_.max_cache_size())
-      .max_linear_state_cache_slots(options_.max_linear_state_cache_slots())
-      .enable_mla(options_.enable_mla())
-      .enable_flashcomm1(options_.enable_flashcomm1())
-      .flashcomm1_min_prefill_tokens(options_.flashcomm1_min_prefill_tokens())
-      .enable_mmrs_fusion(options_.enable_mmrs_fusion())
-      .mmrs_comm_mode(options_.mmrs_comm_mode())
-      .instance_role(options_.instance_role())
-      .enable_disagg_pd(options_.enable_disagg_pd())
-      .kv_cache_transfer_mode(options_.kv_cache_transfer_mode())
-      .transfer_listen_port(options_.transfer_listen_port())
-      .enable_service_routing(options_.enable_service_routing())
-      .server_idx(options_.server_idx())
-      .enable_graph(options_.enable_graph())
-      .enable_graph_mode_decode_no_padding(
-          options_.enable_graph_mode_decode_no_padding())
-      .enable_prefill_piecewise_graph(options_.enable_prefill_piecewise_graph())
-      .max_tokens_for_graph_mode(options_.max_tokens_for_graph_mode())
-      .max_seqs_per_batch(options_.max_seqs_per_batch())
-      .max_tokens_per_batch(options_.max_tokens_per_batch())
-      .max_tokens_per_chunk_for_prefill(
-          options_.max_tokens_per_chunk_for_prefill())
-      .host_blocks_factor(options_.host_blocks_factor())
-      .enable_kvcache_store(options_.enable_kvcache_store())
-      .store_protocol(options_.store_protocol())
-      .store_rdma_devices(options_.store_rdma_devices())
-      .store_master_server_address(options_.store_master_server_address())
-      .store_metadata_server(options_.store_metadata_server())
-      .store_local_hostname(options_.store_local_hostname())
-      .prefetch_batch_size(options_.prefetch_batch_size())
-      .prefetch_timeout(options_.prefetch_timeout())
-      .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
-      .kv_cache_dtype(options_.kv_cache_dtype());
-
-  if (!use_ssm_engine) {
+  if (!use_speculative_engine) {
     llm_engine_ = std::make_unique<LLMEngine>(engine_options);
   } else {
     engine_options.draft_model_path(options_.draft_model_path())
@@ -239,12 +145,18 @@ LLMMaster::LLMMaster(const Options& options)
         return model_residency_coordinator_->initialize_model(
             model_loader, num_layers, dp_size, tp_size, master_status);
       };
-  auto initialize_engine = [this, &prepare_model](auto* engine) {
+  auto initialize_engine = [this, &prepare_model, &engine_options](
+                               auto* engine) {
     CHECK(
         engine->init(master_status_, prepare_model, kv_transfer_coordinator_));
     if (llm_engine_ != nullptr) {
       CHECK(
           model_residency_coordinator_->finish_initialization(master_status_));
+    }
+    if (auto* manager = engine->kv_cache_manager();
+        manager && manager->has_storage_prefetch()) {
+      distributed_worker_manager_->connect_global_kv_store(*manager,
+                                                           engine_options);
     }
     model_args_ = engine->model_args();
     if (options_.enable_service_routing()) {
@@ -260,21 +172,29 @@ LLMMaster::LLMMaster(const Options& options)
   task_type_ = options_.task_type();
 
   SchedulerOptions scheduler_options;
-  scheduler_options.max_tokens_per_batch(options_.max_tokens_per_batch())
+  scheduler_options.model_id(engine_options.model_id())
+      .model_impl(engine_options.model_impl())
+      .enable_graph(options_.enable_graph())
+      .disable_graph_warmup(options_.disable_graph_warmup())
+      .enable_fia_decode(engine_options.enable_fia_decode())
+      .enable_prefix_cache(options_.enable_prefix_cache())
+      .enable_in_batch_prefix_cache(
+          KVCacheConfig::get_instance().enable_in_batch_prefix_cache())
+      .max_tokens_per_batch(options_.max_tokens_per_batch())
       .max_seqs_per_batch(options_.max_seqs_per_batch())
+      .max_concurrent_requests(options_.max_concurrent_requests())
+      .num_response_handling_threads(
+          ServiceConfig::get_instance().num_response_handling_threads())
       .request_queue_size(options_.request_queue_size())
       .max_tokens_per_chunk_for_prefill(
           options_.max_tokens_per_chunk_for_prefill())
       .num_speculative_tokens(options_.num_speculative_tokens())
-      .decode_graph_warmup_config(
-          ExecutionConfig::get_instance().decode_graph_warmup_config(
-              options_.num_speculative_tokens(),
-              options_.enable_graph_mode_decode_no_padding(),
-              options_.speculative_algorithm()))
+      .speculative_algorithm(options_.speculative_algorithm())
+      .decode_graph_warmup_config(options_.decode_graph_warmup_config())
       .nnodes(options_.nnodes())
       .dp_size(options_.dp_size())
       .cp_size(options_.cp_size())
-      .kv_split_size(ParallelConfig::get_instance().kv_split_size_effective())
+      .kv_split_size(options_.kv_split_size_effective())
       .enable_mix_batch(scheduler_config.enable_mix_batch())
       .prefill_scheduling_memory_usage_threshold(
           scheduler_config.prefill_scheduling_memory_usage_threshold())
@@ -285,7 +205,7 @@ LLMMaster::LLMMaster(const Options& options)
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_schedule_overlap(options_.enable_schedule_overlap())
       .enable_chunked_prefill(options_.enable_chunked_prefill())
-      .enable_dp_fair_token_budget(enable_dp_fair_token_budget)
+      .enable_dp_fair_token_budget(options_.enable_dp_fair_token_budget())
       .instance_name(options_.instance_name())
       .instance_role(options_.instance_role())
       .kv_cache_transfer_mode(options_.kv_cache_transfer_mode())
@@ -295,22 +215,16 @@ LLMMaster::LLMMaster(const Options& options)
       .enable_profile_step_time(options_.enable_profile_step_time())
       .enable_profile_token_budget(options_.enable_profile_token_budget())
       .enable_latency_aware_schedule(options_.enable_latency_aware_schedule())
+      .enable_control_h2d_block_num(
+          KVCacheStoreConfig::get_instance().enable_control_h2d_block_num())
       .profile_max_prompt_length(options_.profile_max_prompt_length())
       .enable_profile_kv_blocks(options_.enable_profile_kv_blocks())
       .disable_ttft_profiling(options_.disable_ttft_profiling())
       .max_global_ttft_ms(options_.max_global_ttft_ms())
       .max_global_tpot_ms(options_.max_global_tpot_ms())
       .server_idx(options_.server_idx());
-  PDServiceOptions response_options;
-  if (options_.enable_disagg_pd()) {
-    response_options.enable_response_formatting = true;
-    response_options.tool_parser_format =
-        options_.tool_call_parser().value_or("");
-    response_options.reasoning_parser_format =
-        options_.reasoning_parser().value_or("");
-    response_options.system_fingerprint =
-        api_service::openai_system_fingerprint(options_, &model_args_);
-  }
+  PDServiceOptions response_options =
+      make_pd_service_options(options_, model_args_);
   auto create_scheduler =
       [this, &scheduler_options, &response_options](auto* engine) {
         scheduler_ = create_continuous_scheduler(

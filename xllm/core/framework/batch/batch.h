@@ -25,11 +25,12 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/batch/batch_input_data.h"
 #include "core/framework/batch/batch_output_action.h"
 #include "core/framework/batch/batch_output_handler.h"
 #include "core/framework/batch/batch_state.h"
 #include "core/framework/request/request.h"
-#include "core/runtime/vlm_forward_params.h"
+#include "core/runtime/forward_params.h"
 
 namespace xllm {
 
@@ -41,11 +42,7 @@ class Batch final {
   Batch() = default;
 
   BatchInputType input_type() const;
-  void reserve(size_t sequence_count, size_t group_count);
-  // Reserve only the number of sequences that carry input embeddings.
-  void reserve(size_t sequence_count,
-               size_t group_count,
-               size_t input_embedding_count);
+  void reserve(size_t sequence_count, size_t input_embedding_count);
 
   explicit Batch(Sequence* sequence);
   explicit Batch(const std::vector<Sequence*>& sequences);
@@ -55,37 +52,27 @@ class Batch final {
 
   void add(const std::vector<Sequence*>& sequences);
 
-  void add(SequencesGroup* sequence_group);
-
-  const std::vector<SequencesGroup*>& sequence_groups() const {
-    return state_.sequence_groups();
-  }
-
-  void update_forward_type(Sequence* sequence);
-
-  void refresh_forward_type();
-
   void set_batch_id() { state_.set_batch_id(); }
 
   uint64_t batch_id() const { return state_.batch_id(); }
 
-  void require_host_restore() { state_.require_host_restore(); }
+  std::weak_ptr<BatchKVTransfers> bind_kv_transfers() {
+    return state_.bind_kv_transfers();
+  }
+  void retain_prefix_producer(std::shared_ptr<KVCacheBlockLease> lease) {
+    state_.retain_prefix_producer(std::move(lease));
+  }
 
   // Logical execution rows.
   size_t size() const;
   bool empty() const { return state_.empty(); }
-  size_t num_groups() const { return state_.sequence_groups().size(); }
-  const BatchSequencePlan& sequence_plan() const {
-    return state_.sequence_plan();
-  }
 
   Sequence* operator[](size_t index) const;
 
-  template <typename Input = LlmForwardInput>
-  Input prepare_forward_input(
+  ForwardInput prepare_forward_input(
       const ModelArgs& args,
       ThreadPool* thread_pool = nullptr,
-      int32_t cp_size = 1,
+      ForwardInputOptions options = {},
       SharedKVMappingTracker* mapping_tracker = nullptr);
 
   // Apply sampled tokens or reserve/commit a pending overlap result.
@@ -100,7 +87,6 @@ class Batch final {
   }
 
   // Return the current sequence view.
-  std::vector<Sequence*> get_sequences();
   std::vector<Sequence*> get_sequences() const;
 
  private:

@@ -136,7 +136,7 @@ def test_prefill_threshold(num_tokens: int, active: bool) -> None:
         assert context.local_num_tokens * context.tp_size >= num_tokens
 
 
-@pytest.mark.parametrize("excluded", ["is_mixed", "is_target_verify", "is_dummy"])
+@pytest.mark.parametrize("excluded", ["is_mixed", "is_dummy"])
 def test_excluded_batches_keep_replicated_rows(excluded: str) -> None:
     assert FlashComm1MetadataBuilder(2, 0, 0).build(*_flashcomm_inputs(33, **{excluded: True})) is None
 
@@ -269,7 +269,8 @@ def npu_tp() -> tuple[torch.device, int, int]:
     rank = int(os.environ["LOCAL_RANK"])
     device = torch.device("npu", rank)
     torch.npu.set_device(device)
-    group = distributed.init_tp_group(
+    group = distributed.init_process_group(
+        "tp",
         os.environ["MASTER_ADDR"],
         int(os.environ["MASTER_PORT"]) + 7,
         rank,
@@ -277,7 +278,6 @@ def npu_tp() -> tuple[torch.device, int, int]:
         str(device),
         rank,
         world_size,
-        0,
     )
     from xllm.python.distributed.npu.hccl import get_hccl_comm
 
