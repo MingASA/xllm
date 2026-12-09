@@ -79,6 +79,7 @@ class CSA2SharedRuntime:
     topk_idxs: torch.Tensor | None = None
     candidates: list[torch.Tensor | None] | None = None
     max_context_length: int | None = None
+    decode_masks: list[torch.Tensor | None] | None = None
 
 
 def apply_interleaved_rope(
@@ -669,6 +670,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             if rows.numel() > 0:
                 topk[seq, : rows.size(0), : rows.size(1)] = rows
         shared.topk_idxs = topk
+        # The following reuse layers consume the same index selection and window.
+        reuse_masks = s_max == 1 and q_idx.device.type == "npu" and current_platform.get_ascend_soc_generation() == "a3"
+        shared.decode_masks = [None] * seq_count if reuse_masks else None
         if candidates_per_seq is not None:
             shared.candidates = candidates_per_seq
         return topk
@@ -719,12 +723,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             # The gather owns this storage; masking does not change the cache.
             ring_rows.masked_fill_((ring_pos < 0).unsqueeze(-1), 0)
             kv_seq = torch.where(ctx_len > 0, kv_seq, 0)
-            n_w = ring_rows.size(0) + kv_seq.size(0)
-            positions_seq = prev_ctx + torch.arange(q_len, device=q.device)
-            col_pos = torch.cat((ring_pos, positions_seq), dim=0)
-            cols = torch.arange(n_w, device=q.device)
-            window_idxs = _window_visible_idxs(positions_seq, col_pos, cols, win)
-
             compress_kv = None
             if capacity > 0:
                 shared_key_cache = shared.key_cache
@@ -746,12 +744,21 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 compress_kv.masked_fill_(~valid_rows.unsqueeze(-1), 0)
             if compress_kv is not None:
                 kv_cat = torch.cat((ring_rows, kv_seq, compress_kv), dim=0)
-                idxs = torch.cat((window_idxs, topk[seq][:q_len]), dim=-1)
             else:
                 kv_cat = torch.cat((ring_rows, kv_seq), dim=0)
-                idxs = window_idxs
             kv_cat_f = kv_cat.to(torch.float32)
-            row_mask = _picked_row_mask(idxs, kv_cat.size(0))
+            masks = shared.decode_masks if topk is not None and topk is shared.topk_idxs else None
+            row_mask = masks[seq] if masks is not None else None
+            if row_mask is None or row_mask.shape != (q_len, kv_cat.size(0)):
+                n_w = ring_rows.size(0) + kv_seq.size(0)
+                positions_seq = prev_ctx + torch.arange(q_len, device=q.device)
+                col_pos = torch.cat((ring_pos, positions_seq), dim=0)
+                cols = torch.arange(n_w, device=q.device)
+                window_idxs = _window_visible_idxs(positions_seq, col_pos, cols, win)
+                idxs = torch.cat((window_idxs, topk[seq][:q_len]), dim=-1) if compress_kv is not None else window_idxs
+                row_mask = _picked_row_mask(idxs, kv_cat.size(0))
+                if masks is not None:
+                    masks[seq] = row_mask
 
             for tile_start in range(0, q_len, _ATTENTION_QUERY_TILE):
                 tile_end = min(tile_start + _ATTENTION_QUERY_TILE, q_len)
