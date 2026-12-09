@@ -135,7 +135,7 @@ NNODES=2
 --enable_chunked_prefill=true --enable_prefix_cache=true
 ```
 
-使用 `--enable_graph=false` 运行 Eager，或使用 `--enable_graph=true --python_graph_backend=aclgraph` 捕获 decode。初次对照可沿用 `--block_size=128`，将 `--kv_cache_dtype` 改成 `auto` 即可测量模型原始精度。K 和 V 分别为每个 token 的每个 KV head 保存一个 FP32 尺度。混合模型的卷积和递归状态沿用配置中的精度，并与 GQA 页共享缓存预算。
+使用 `--enable_graph=false` 运行 Eager，或使用 `--enable_graph=true` 捕获 decode。初次对照可沿用 `--block_size=128`，将 `--kv_cache_dtype` 改成 `auto` 即可测量模型原始精度。K 和 V 分别为每个 token 的每个 KV head 保存一个 FP32 尺度。混合模型的卷积和递归状态沿用配置中的精度，并与 GQA 页共享缓存预算。
 
 前缀命中时，K、V 和两份尺度共用已有页表。GDN 混合模型同时恢复匹配的递归状态检查点。将 `--max_tokens_per_chunk_for_prefill` 设为块大小的整数倍，可以控制检查点间距。
 
