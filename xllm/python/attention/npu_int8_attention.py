@@ -10,10 +10,15 @@ from xllm_kernel.ops.attention.fia.int8_prefix import PrefixRows, extend_prefix_
 from xllm_kernel.ops.kv_cache import write_int8_kv
 from xllm_kernel.ops.kv_cache.int8_npu import copy_quantized_kv, prepare_quantized_kv_runs
 from xllm_kernel.ops.quantization import dynamic_quant
+from xllm_kernel.platform import current_platform
 
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
-from xllm.python.model_executor.forward_context import borrow_acl_graph_tensor, get_forward_context_or_none
+from xllm.python.model_executor.forward_context import (
+    borrow_acl_graph_tensor,
+    get_forward_context_or_none,
+    in_acl_graph,
+)
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import AttentionMetadata
@@ -23,6 +28,7 @@ if TYPE_CHECKING:
 class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
+        self._a3_mrope = current_platform.get_ascend_soc_generation() == "a3"
         self._prefix_rows: PrefixRows | None = None
         self._bulk_indices: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor] | None = None
         for cache in kv_caches:
@@ -159,40 +165,88 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                     output,
                     lse,
                 )
+            return output.reshape(q.shape[0], self.num_heads * self.head_dim)
+        return self._decode_stored(query, cache, key_pages, value_pages)
+
+    def try_execute_qkv_mrope(
+        self,
+        qkvg: torch.Tensor,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        cos_sin: torch.Tensor,
+        gather_pattern: torch.Tensor,
+        eps: float,
+        layer: Attention,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        metadata = cast("AttentionMetadata | None", self._metadata)
+        if metadata is None or self._paged_prefill or not self._a3_mrope or not in_acl_graph():
+            return None
+        slots = self._full_slot_mapping(metadata)
+        # The standalone writer parallelizes more than two KV heads across
+        # subcores when a decode batch only uses one vector-core pair.
+        if slots.numel() <= 2 and self.num_kv_heads > 2:
+            return None
+
+        from xllm_kernel.ops.positional_encoding.tilelang import try_split_qkv_rmsnorm_mrope_to_int8_cache
+
+        cache = self._kv_caches[layer.layer_id]
+        key_pages = cache.key.transpose(1, 2)
+        value_pages = cache.value.transpose(1, 2)
+        projected = try_split_qkv_rmsnorm_mrope_to_int8_cache(
+            qkvg,
+            q_weight,
+            k_weight,
+            cos_sin,
+            gather_pattern,
+            eps,
+            self.num_heads,
+            slots=slots,
+            key_pages=key_pages,
+            value_pages=value_pages,
+            key_scales=cache.key_scale,
+            value_scales=cache.value_scale,
+        )
+        if projected is None:
+            return None
+        query, gate = projected
+        return self._decode_stored(query, cache, key_pages, value_pages), gate
+
+    def _decode_stored(
+        self, query: torch.Tensor, cache: LayerCache, key_pages: torch.Tensor, value_pages: torch.Tensor
+    ) -> torch.Tensor:
+        query = query.unsqueeze(2)
+        options = self._fia_options(cache)
+        context = get_forward_context_or_none()
+        if context is None or context.execution_state is None:
+            output, _ = self._fused_attention(
+                query,
+                key_pages,
+                value_pages,
+                block_table=self._block_table_i32,
+                actual_seq_lengths_kv=self._actual_seq_kv,
+                **options,
+            )
         else:
-            query = query.unsqueeze(2)
-            options = self._fia_options(cache)
-            context = get_forward_context_or_none()
-            if context is None or context.execution_state is None:
-                output, _ = self._fused_attention(
-                    query,
+            state = self._paged_graph_state
+            if state is None:
+                raise RuntimeError("INT8 decode graph requires prepared FIA workspace")
+            output = state.output.view_as(query) if state.output is not None else torch.empty_like(query)
+            capture = context.acl_graph
+            borrow = capture is not None and state.output is None
+            options.update(
+                block_table=state.block_table,
+                actual_seq_lengths_kv=state.kv,
+                workspace=state.workspace,
+                out=[borrow_acl_graph_tensor(output) if borrow else output, state.lse],
+            )
+            if capture is None:
+                self._fused_attention.out(query, key_pages, value_pages, **options)
+            else:
+                capture.capture_task(
+                    self._fused_attention.out,
+                    borrow_acl_graph_tensor(query) if borrow else query,
                     key_pages,
                     value_pages,
-                    block_table=self._block_table_i32,
-                    actual_seq_lengths_kv=self._actual_seq_kv,
                     **options,
                 )
-            else:
-                state = self._paged_graph_state
-                if state is None:
-                    raise RuntimeError("INT8 decode graph requires prepared FIA workspace")
-                output = state.output.view_as(query) if state.output is not None else torch.empty_like(query)
-                capture = context.acl_graph
-                borrow = capture is not None and state.output is None
-                options.update(
-                    block_table=state.block_table,
-                    actual_seq_lengths_kv=state.kv,
-                    workspace=state.workspace,
-                    out=[borrow_acl_graph_tensor(output) if borrow else output, state.lse],
-                )
-                if capture is None:
-                    self._fused_attention.out(query, key_pages, value_pages, **options)
-                else:
-                    capture.capture_task(
-                        self._fused_attention.out,
-                        borrow_acl_graph_tensor(query) if borrow else query,
-                        key_pages,
-                        value_pages,
-                        **options,
-                    )
-        return output.reshape(q.shape[0], self.num_heads * self.head_dim)
+        return output.reshape(query.size(0), self.num_heads * self.head_dim)
