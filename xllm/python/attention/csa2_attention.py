@@ -43,6 +43,7 @@ from xllm.python.models.deepseek_v41 import (
     fp4_act_qdq_e4m3_scale,
     fp4_act_qdq_e8m0,
 )
+from xllm.python.platform import current_platform
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import AttentionMetadata
@@ -80,6 +81,8 @@ class CSA2SharedRuntime:
     compress_ratio: int = 0
     topk_idxs: torch.Tensor | None = None
     candidates: list[torch.Tensor | None] | None = None
+    max_context_length: int | None = None
+    decode_masks: list[torch.Tensor | None] | None = None
 
 
 def apply_interleaved_rope(
@@ -136,7 +139,32 @@ def _select_candidate_blocks(
     )
     top = blocks.topk(min(topk_blocks, num_blocks), dim=-1)
     keep = torch.zeros_like(blocks, dtype=torch.bool).scatter_(-1, top.indices, top.values > float("-inf"))
+    if score.device.type == "npu" and current_platform.get_ascend_soc_generation() == "a3":
+        return keep.unsqueeze(-1).expand(*keep.shape, block_size).flatten(-2)[..., :width]
     return keep.repeat_interleave(block_size, dim=-1)[..., :width]
+
+
+def _indexer_topk(
+    score: torch.Tensor,
+    compress_lens: torch.Tensor,
+    index_topk: int,
+    offset: int,
+) -> torch.Tensor:
+    width = score.size(-1)
+    on_a3 = score.device.type == "npu" and current_platform.get_ascend_soc_generation() == "a3"
+    if on_a3 and index_topk >= width:
+        idxs = torch.arange(width, device=score.device).expand_as(score)
+        finite = torch.isfinite(score)
+    else:
+        order = torch.argsort(score, dim=-1, descending=True, stable=True)
+        selected = order[..., :index_topk]
+        # Integer sort runs on AI CPU on A3. Every column index in this range is exact in FP32.
+        if on_a3 and width <= 2**24:
+            selected = selected.float()
+        idxs = selected.sort(dim=-1).values.long()
+        finite = torch.isfinite(score.gather(-1, idxs))
+    visible = compress_lens.unsqueeze(-1)
+    return torch.where((idxs < visible) & finite, idxs + offset, -1).to(torch.int32)
 
 
 def _picked_row_mask(idxs: torch.Tensor, num_rows: int) -> torch.Tensor:
@@ -359,9 +387,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         q_lens = dsa.seq_lens_q_host
         ctx_lens = dsa.seq_lens
 
-        if self._v41_shared is None:
-            self._v41_shared = CSA2SharedRuntime()
-        shared = self._v41_shared
+        shared = self._shared_runtime()
         if mode.is_full:
             self._run_compressor(layer, ctx, dsa, layer_cache, mapping, q_lens, ctx_lens, shared)
         if mode.is_full or mode.is_reindex:
@@ -610,11 +636,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                             f"DeepSeek-V4.1 reindex layer {layer_id} has no candidate pool for sequence {seq}"
                         )
                     score.masked_fill_(~pool[tile_start:tile_end], float("-inf"))
-                topk = min(self.index_topk, score.size(-1))
-                order = torch.argsort(score, dim=-1, descending=True, stable=True)
-                idxs = order[..., :topk].sort(dim=-1).values
-                finite = torch.isfinite(score.gather(-1, idxs))
-                row_tiles.append(torch.where(finite, idxs + offset, -1).to(torch.int32))
+                row_tiles.append(_indexer_topk(score, num_visible_groups, self.index_topk, offset))
             if pool_tiles and candidates_per_seq is not None:
                 candidates_per_seq[seq] = torch.cat(pool_tiles, dim=0)
             if row_tiles:
@@ -631,6 +653,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             if rows.numel() > 0:
                 topk[seq, : rows.size(0), : rows.size(1)] = rows
         shared.topk_idxs = topk
+        # The following reuse layers consume the same index selection and window.
+        reuse_masks = s_max == 1 and q_idx.device.type == "npu" and current_platform.get_ascend_soc_generation() == "a3"
+        shared.decode_masks = [None] * seq_count if reuse_masks else None
         if candidates_per_seq is not None:
             shared.candidates = candidates_per_seq
         return topk
@@ -681,10 +706,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             # The gather owns this storage; masking does not change the cache.
             ring_rows.masked_fill_((ring_pos < 0).unsqueeze(-1), 0)
             kv_seq = torch.where(ctx_len > 0, kv_seq, 0)
-            positions_seq = prev_ctx + torch.arange(q_len, device=q.device)
-            col_pos = torch.cat((ring_pos, positions_seq), dim=0)
-            window_idxs = _window_visible_idxs(positions_seq, col_pos, self.sliding_window)
-
             compress_kv = None
             if compressed_rows is not None:
                 shared_key_cache = shared.key_cache
@@ -700,12 +721,19 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 compress_kv.masked_fill_(~valid_rows.unsqueeze(-1), 0)
             if compress_kv is not None:
                 kv_cat = torch.cat((ring_rows, kv_seq, compress_kv), dim=0)
-                idxs = torch.cat((window_idxs, topk[seq][:q_len]), dim=-1)
             else:
                 kv_cat = torch.cat((ring_rows, kv_seq), dim=0)
-                idxs = window_idxs
             kv_cat_f = kv_cat.to(torch.float32)
-            row_mask = _picked_row_mask(idxs, kv_cat.size(0))
+            masks = shared.decode_masks if topk is not None and topk is shared.topk_idxs else None
+            row_mask = masks[seq] if masks is not None else None
+            if row_mask is None or row_mask.shape != (q_len, kv_cat.size(0)):
+                positions_seq = prev_ctx + torch.arange(q_len, device=q.device)
+                col_pos = torch.cat((ring_pos, positions_seq), dim=0)
+                window_idxs = _window_visible_idxs(positions_seq, col_pos, self.sliding_window)
+                idxs = torch.cat((window_idxs, topk[seq][:q_len]), dim=-1) if compress_kv is not None else window_idxs
+                row_mask = _picked_row_mask(idxs, kv_cat.size(0))
+                if masks is not None:
+                    masks[seq] = row_mask
 
             for tile_start in range(0, q_len, _ATTENTION_QUERY_TILE):
                 tile_end = min(tile_start + _ATTENTION_QUERY_TILE, q_len)
@@ -723,6 +751,11 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 out[token_offset + tile_start : token_offset + tile_end] = tile_out.to(q.dtype)
             token_offset += q_len
         return out
+
+    def _shared_runtime(self) -> CSA2SharedRuntime:
+        if self._v41_shared is None:
+            self._v41_shared = CSA2SharedRuntime()
+        return self._v41_shared
 
     def _committed_capacity(
         self,
@@ -747,7 +780,13 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             )
         if ctx_lens.numel() == 0:
             return 0
-        return max(int(torch.div(ctx_lens.max(), ratio, rounding_mode="floor").item()), 0)
+        if ctx_lens.device.type != "npu" or current_platform.get_ascend_soc_generation() != "a3":
+            return max(int(torch.div(ctx_lens.max(), ratio, rounding_mode="floor").item()), 0)
+        shared = self._shared_runtime()
+        if shared.max_context_length is None:
+            # Eager layers share the same lengths for this forward.
+            shared.max_context_length = max(int(ctx_lens.max().item()), 0)
+        return shared.max_context_length // ratio
 
     @staticmethod
     def _gather_cache_rows(
