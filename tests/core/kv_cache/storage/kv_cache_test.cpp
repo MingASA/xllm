@@ -525,17 +525,18 @@ TEST_F(NpuKVCacheTest, VirtualHybridKeepsLinearStateResident) {
 }
 
 TEST_F(NpuKVCacheTest, Int8PagesMatchBudgetAndKeepLinearStateDtypes) {
+  constexpr int64_t heads = 4;
   ModelArgs args;
   args.model_type("qwen3_5_text")
       .n_layers(4)
       .n_heads(24)
-      .n_kv_heads(4)
+      .n_kv_heads(heads)
       .head_dim(128)
       .full_attention_interval(2)
       .linear_num_key_heads(2)
       .linear_num_value_heads(2)
       .linear_key_head_dim(4)
-      .linear_value_head_dim(8)
+      .linear_value_head_dim(4)
       .linear_conv_kernel_dim(3)
       .mamba_ssm_dtype("float32");
   KVCacheEstimateOptions estimate;
@@ -554,7 +555,6 @@ TEST_F(NpuKVCacheTest, Int8PagesMatchBudgetAndKeepLinearStateDtypes) {
   ASSERT_EQ(caches.size(), 4U);
   const int64_t blocks = capacity.n_blocks();
   const int64_t tokens = capacity.block_size();
-  const int64_t heads = args.n_kv_heads();
   const int64_t dim = args.head_dim();
   const std::vector<int64_t> pages{blocks, tokens, heads, dim};
   const std::vector<int64_t> strides{
