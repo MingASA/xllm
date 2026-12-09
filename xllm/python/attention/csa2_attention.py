@@ -78,6 +78,7 @@ class CSA2SharedRuntime:
     compress_ratio: int = 0
     topk_idxs: torch.Tensor | None = None
     candidates: list[torch.Tensor | None] | None = None
+    max_context_length: int | None = None
 
 
 def apply_interleaved_rope(
@@ -792,7 +793,13 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             )
         if ctx_lens.numel() == 0:
             return 0
-        return max(int(torch.div(ctx_lens.max(), ratio, rounding_mode="floor").item()), 0)
+        if ctx_lens.device.type != "npu" or current_platform.get_ascend_soc_generation() != "a3":
+            return max(int(torch.div(ctx_lens.max(), ratio, rounding_mode="floor").item()), 0)
+        shared = self._shared_runtime()
+        if shared.max_context_length is None:
+            # Eager layers share the same lengths for this forward.
+            shared.max_context_length = max(int(ctx_lens.max().item()), 0)
+        return shared.max_context_length // ratio
 
     def _gather_cache_rows(
         self,
