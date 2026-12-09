@@ -143,6 +143,8 @@ For ACL Graph, set `--acl_graph_decode_batch_size_limit` to cover the expected a
 
 CANN 9.3 and Triton-Ascend are required. When TileLang is installed, the registry can select its ACL Graph writer. The BF16 and FP16 cache paths use the existing writer. Supported page sizes are multiples of 32 up to 512. The INT8 path uses resident per-layer pages and supports ordinary autoregressive decoding. PD disaggregation, host offload, external KV Store, VMM, shared KV storage, and speculative decoding are outside this path.
 
+Bulk INT8 prefill on 910C uses CANN DynamicQuant and checks physical cache slots for continuity once per step. Full-attention layers write contiguous runs per KV head and scatter fragmented slots individually. [DeepInfer paged store design](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/layers/tilelang_ops/asc/store_kv_cache.py)
+
 ## Verify the service
 
 In another shell, wait for model loading to finish and query the rank-0 service (port `8010` in this example):

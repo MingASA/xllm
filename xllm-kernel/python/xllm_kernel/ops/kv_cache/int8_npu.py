@@ -66,8 +66,33 @@ def _write_int8_head(
 
 
 @triton.jit
-def _copy_quantized_rows(
-    indices,
+def _classify_runs(indices, runs, tokens, heads: tl.constexpr, tile_rows: tl.constexpr):
+    group = tl.program_id(0)
+    lane = tl.arange(0, tile_rows)
+    token = group * tile_rows + lane
+    first = tl.load(indices + group * tile_rows * heads).to(tl.int64)
+    actual = tl.load(indices + token * heads, token < tokens, 0).to(tl.int64)
+    fragmented = tl.max(((token < tokens) & (actual != first + lane)).to(tl.int32), 0)
+    tl.store(runs + group, tl.where(fragmented != 0, -1, first))
+
+
+def _tile_rows(channels: int) -> int:
+    # Limit the vector tile to 8 KiB per INT8 input for wide KV heads.
+    return min(32, max(1, 8192 // channels))
+
+
+def prepare_quantized_kv_runs(indices: torch.Tensor, heads: int, dim: int) -> torch.Tensor:
+    """Certify runs in head-major FIA indices with one page stride between heads."""
+    tokens = indices.numel() // heads
+    rows = _tile_rows(triton.next_power_of_2(dim))
+    runs = indices.new_empty((triton.cdiv(tokens, rows),))
+    if tokens:
+        _classify_runs[(runs.numel(),)](indices, runs, tokens, heads, rows)
+    return runs
+
+
+@triton.jit
+def _store_rows(
     key,
     value,
     key_scales,
@@ -76,17 +101,15 @@ def _copy_quantized_rows(
     value_pages,
     key_scale_pages,
     value_scale_pages,
-    num_rows,
+    row,
+    dest,
+    live,
     dim: tl.constexpr,
     channels: tl.constexpr,
-    tile_rows: tl.constexpr,
 ):
-    row = tl.program_id(0) * tile_rows + tl.arange(0, tile_rows)
     channel = tl.arange(0, channels)
-    live = row < num_rows
-    dest = tl.load(indices + row, live, 0).to(tl.int64)
     valid = live[:, None] & (channel[None, :] < dim)
-    src_offset = row[:, None].to(tl.int64) * dim + channel[None, :]
+    src_offset = row.to(tl.int64)[:, None] * dim + channel[None, :]
     dst_offset = dest[:, None] * dim + channel[None, :]
     k = tl.load(key + src_offset, valid, 0)
     v = tl.load(value + src_offset, valid, 0)
@@ -96,6 +119,43 @@ def _copy_quantized_rows(
     tl.store(value_pages + dst_offset, v, valid)
     tl.store(key_scale_pages + dest, ks, live)
     tl.store(value_scale_pages + dest, vs, live)
+
+
+@triton.jit
+def _copy_run_rows(
+    indices,
+    runs,
+    key,
+    value,
+    ks,
+    vs,
+    kp,
+    vp,
+    ksp,
+    vsp,
+    tokens,
+    heads: tl.constexpr,
+    dim: tl.constexpr,
+    page: tl.constexpr,
+    channels: tl.constexpr,
+    tile_rows: tl.constexpr,
+):
+    program = tl.program_id(0)
+    group = program // heads
+    lane = tl.arange(0, tile_rows)
+    first = tl.load(runs + group).to(tl.int64)
+    if first >= 0:
+        # Every head shares the certified run, at a fixed page-stride offset.
+        head = program % heads
+        token = group * tile_rows + lane
+        row = token * heads + head
+        dest = first + head * page + lane
+        _store_rows(key, value, ks, vs, kp, vp, ksp, vsp, row, dest, token < tokens, dim, channels)
+    else:
+        row = program * tile_rows + lane
+        live = row < tokens * heads
+        dest = tl.load(indices + row, live, 0).to(tl.int64)
+        _store_rows(key, value, ks, vs, kp, vp, ksp, vsp, row, dest, live, dim, channels)
 
 
 def copy_quantized_kv(
@@ -108,27 +168,16 @@ def copy_quantized_kv(
     value_pages: torch.Tensor,
     key_scale_pages: torch.Tensor,
     value_scale_pages: torch.Tensor,
+    *,
+    runs: torch.Tensor,
 ) -> None:
     """Scatter contiguous CANN DynamicQuant rows and FP32 scales to their physical FIA rows."""
-    dim = key.size(-1)
-    rows = indices.numel()
+    tokens, heads, dim = key.shape
     channels = triton.next_power_of_2(dim)
-    # Limit the vector tile to 8 KiB per INT8 input for wide KV heads.
-    tile_rows = min(32, max(1, 8192 // channels))
-    _copy_quantized_rows[(triton.cdiv(rows, tile_rows),)](
-        indices,
-        key,
-        value,
-        key_scales,
-        value_scales,
-        key_pages,
-        value_pages,
-        key_scale_pages,
-        value_scale_pages,
-        rows,
-        dim,
-        channels,
-        tile_rows,
+    tile_rows = _tile_rows(channels)
+    pages = (key, value, key_scales, value_scales, key_pages, value_pages, key_scale_pages, value_scale_pages)
+    _copy_run_rows[(runs.numel() * heads,)](
+        indices, runs, *pages, tokens, heads, dim, key_pages.size(2), channels, tile_rows
     )
 
 
