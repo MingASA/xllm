@@ -85,6 +85,7 @@ limitations under the License.
 #include "runtime/forward_params.h"
 #if defined(USE_NPU)
 #include "layers/npu/loader/rolling_weight_buffer.h"
+#include "models/py_model_helper.h"
 #endif
 #include "core/common/types.h"
 #include "core/framework/model/model_type.h"
@@ -391,9 +392,13 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
              create_options.enable_indexer_cache_quant())
         << "Indexer cache shape and worker quantization config must agree.";
   }
+#if defined(USE_NPU)
+  if (create_options.mla_packed_c8()) {
+#else
   if (create_options.enable_kv_cache_quant()) {
 #if !defined(USE_MLU)
     CHECK(create_options.mla_packed_c8()) << util::kNonMluKvCacheQuantRejectMsg;
+#endif
 #endif
     CHECK(!options_.enable_disagg_pd())
         << "KV Cache quantization is not supported in PD disaggregation mode.";
@@ -1406,6 +1411,13 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
   parallel_args_ = context_.get_parallel_args();
   dtype_ = context_.get_tensor_options().dtype().toScalarType();
   tokenizer_ = std::move(tokenizer);
+#if defined(USE_NPU)
+  if (options_.kv_cache_dtype() == "int8" &&
+      !util::supports_mla_kv_cache_quant(args.model_type())) {
+    // Select the optional writer before PyCausalLM imports its layers.
+    ensure_python_interpreter(options_.kv_cache_dtype());
+  }
+#endif
   // init model, create model executor
   bool status = this->init_model(context_);
   if (!status) {
