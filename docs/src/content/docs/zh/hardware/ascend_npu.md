@@ -143,6 +143,8 @@ NNODES=2
 
 需要 CANN 9.3 和 Triton-Ascend。安装 TileLang 后，算子注册表可为 ACL Graph 选择 TileLang 写入实现。BF16 和 FP16 缓存沿用原有写入算子。页大小支持 32 的整数倍，上限为 512。INT8 路径使用常驻的逐层页，支持普通自回归解码。当前范围不含 PD 分离、Host Offload、外部 KV Store、VMM、共享 KV 存储或推测解码。
 
+910C 上的批量 INT8 Prefill 使用 CANN DynamicQuant，每步检查一次物理缓存槽的连续性。各全注意力层按 KV 头连续写入有序区段，并逐个写入分散的缓存槽。[DeepInfer 分页写入设计](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/layers/tilelang_ops/asc/store_kv_cache.py)
+
 ## 验证服务
 
 在另一个 shell 中，等待模型加载完成后查询 rank 0 的服务（本例端口为 `8010`）：
