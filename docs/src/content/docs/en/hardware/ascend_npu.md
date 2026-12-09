@@ -126,6 +126,10 @@ NNODES=2
 
 Run `xllm serve` once. The launcher assigns ranks and per-rank ports, writes `log/node_0.log`, `log/node_1.log`, and so on, and stays in the foreground. Do not pass `--node_rank` or wrap the command in a per-device loop.
 
+### DeepSeek V4.1-Flash CSA2 on Ascend 910C
+
+On Ascend A3, CSA2 uses vector-core column ordering and arithmetic E2M1 rounding for large tensors. Eager execution computes compressed KV capacity from the current forward's exact context maximum on the host. Single-token decode layers reuse a visibility mask within the current index selection when their query positions and attention layout match.
+
 ## Verify the service
 
 In another shell, wait for model loading to finish and query the rank-0 service (port `8010` in this example):
