@@ -105,6 +105,23 @@ def _create_attention_backend(
         )
     if is_npu:
         dcp_group = distributed.dcp_group(device)
+        if config.get("kv_cache_dtype") == "int8" and not config.get("enable_mla", False):
+            from xllm.python.attention.npu_int8_attention import NpuInt8AttentionBackend
+
+            if not first_attention.causal or first_attention.sliding_window > 0:
+                raise ValueError("Dense INT8 KV requires causal full attention")
+            if dtype not in (torch.bfloat16, torch.float16):
+                raise ValueError("Dense INT8 KV requires BF16 or FP16 activations")
+            return NpuInt8AttentionBackend(
+                num_heads=first_attention.num_heads,
+                num_kv_heads=first_attention.num_kv_heads,
+                head_dim=first_attention.head_dim,
+                scale=first_attention.scale,
+                sliding_window=first_attention.sliding_window,
+                is_mla=False,
+                device=device,
+                dtype=dtype,
+            )
         if (
             dcp_group is not None
             and dcp_group.size() > 1

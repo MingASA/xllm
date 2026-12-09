@@ -49,8 +49,11 @@ std::unique_ptr<KVCacheImpl> create_kv_cache_impl(
   }
 
   const bool mla_packed_c8 = create_options.mla_packed_c8();
-#if !defined(USE_MLU)
-  // Packed SFA C8 is the supported NPU KV quantization path.
+#if defined(USE_NPU)
+  CHECK(!create_options.enable_kv_cache_quant() || mla_packed_c8 ||
+        !create_options.enable_indexer_cache())
+      << "NPU indexed KV quantization requires the packed SFA C8 layout.";
+#elif !defined(USE_MLU)
   CHECK(!create_options.enable_kv_cache_quant() || mla_packed_c8)
       << util::kNonMluKvCacheQuantRejectMsg;
 #endif
@@ -433,6 +436,10 @@ void allocate_kv_caches(std::vector<KVCache>& kv_caches,
   }
 
   if (create_options.grouped_cache()) {
+#if defined(USE_NPU)
+    CHECK(!create_options.enable_kv_cache_quant())
+        << "NPU grouped KV storage has no ordinary INT8 K/V pages.";
+#endif
     std::vector<int32_t> layer_compress_ratios;
     layer_compress_ratios.reserve(static_cast<size_t>(num_layers));
     std::map<std::pair<int32_t, BlockType>, std::string> ratio_shape_summaries;

@@ -126,6 +126,23 @@ NNODES=2
 
 只需执行一次 `xllm serve`。启动器自动分配 rank 和各 rank 的端口，将日志写入 `log/node_0.log`、`log/node_1.log` 等文件，并在前台运行。不要传入 `--node_rank` 或再套一层按设备启动的循环。
 
+### Ascend 910C 上的 INT8 KV Cache
+
+对于使用普通因果 GQA 的自回归模型，在上述启动命令中设置以下选项。Python 执行器将 K/V 常驻存为有符号 INT8。分块 prefill 时，每个查询读取已缓存的历史页，并在当前块内按因果顺序读取原始精度的 K/V。
+
+```bash
+--model_impl=python --npu_kernel_backend=TORCH --kv_cache_dtype=int8 \
+--enable_chunked_prefill=true --enable_prefix_cache=true
+```
+
+使用 `--enable_graph=false` 运行 Eager，或使用 `--enable_graph=true --python_graph_backend=aclgraph` 捕获 decode。初次对照可沿用 `--block_size=128`，将 `--kv_cache_dtype` 改成 `auto` 即可测量模型原始精度。K 和 V 分别为每个 token 的每个 KV head 保存一个 FP32 尺度。混合模型的卷积和递归状态沿用配置中的精度，并与 GQA 页共享缓存预算。
+
+前缀命中时，K、V 和两份尺度共用已有页表。GDN 混合模型同时恢复匹配的递归状态检查点。将 `--max_tokens_per_chunk_for_prefill` 设为块大小的整数倍，可以控制检查点间距。
+
+使用 ACL Graph 时，将 `--acl_graph_decode_batch_size_limit` 设到能够覆盖每个 rank 预期的解码并发。例如，使用 `--max_seqs_per_batch=64` 且显存充足时，可以设置 `--acl_graph_decode_batch_size_limit=64`。默认上限为 16。相同缓存预算下，INT8 可以同时容纳更多长请求，超过图上限的批次会回退到 Eager。
+
+需要 CANN 9.3 和 Triton-Ascend。安装 TileLang 后，算子注册表可为 ACL Graph 选择 TileLang 写入实现。BF16 和 FP16 缓存沿用原有写入算子。页大小支持 32 的整数倍，上限为 512。INT8 路径使用常驻的逐层页，支持普通自回归解码。当前范围不含 PD 分离、Host Offload、外部 KV Store、VMM、共享 KV 存储或推测解码。
+
 ## 验证服务
 
 在另一个 shell 中，等待模型加载完成后查询 rank 0 的服务（本例端口为 `8010`）：
