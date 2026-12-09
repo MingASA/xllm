@@ -45,11 +45,16 @@ def _load_kernel_package() -> ModuleType:
     return importlib.import_module("xllm_kernel")
 
 
-def initialize_runtime() -> None:
+def initialize_runtime(*, kv_cache_dtype: str = "auto") -> None:
     """Initialize and publish the active platform's Python kernel package."""
 
     global _runtime_kernels
     if _runtime_kernels is not None:
+        if kv_cache_dtype == "int8":
+            from xllm_kernel.ops.kv_cache import WRITE_INT8_KV_OPERATION
+
+            if WRITE_INT8_KV_OPERATION.prepared is None:
+                raise RuntimeError("restart the Python worker to select the INT8 KV cache writer")
         return
 
     from xllm.python.platform import current_platform
@@ -146,6 +151,7 @@ def initialize_runtime() -> None:
                 "mrope",
                 "vision_rotary_mul",
                 "reshape_paged_cache",
+                *(("write_int8_kv",) if kv_cache_dtype == "int8" else ()),
                 "update_decode_graph_metadata",
                 *(
                     (

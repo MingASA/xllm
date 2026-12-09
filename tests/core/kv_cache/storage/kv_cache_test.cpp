@@ -59,6 +59,9 @@ limitations under the License.
 #include "core/kv_cache/storage/static_kv_tensor_allocator.h"
 #include "core/util/scope_guard.h"
 #include "core/util/tensor_helper.h"
+#if defined(USE_NPU)
+#include "models/py_model_helper.h"
+#endif
 #include "platform/device.h"
 #include "platform/platform.h"
 #include "tests/core/kv_cache/dcp_indexer_test_fixture.h"
@@ -519,6 +522,106 @@ class NpuKVCacheTest : public ::testing::Test {
 
 TEST_F(NpuKVCacheTest, VirtualHybridKeepsLinearStateResident) {
   expect_virtual_hybrid_cache(device_);
+}
+
+TEST_F(NpuKVCacheTest, Int8PagesMatchBudgetAndKeepLinearStateDtypes) {
+  ModelArgs args;
+  args.model_type("qwen3_5_text")
+      .n_layers(4)
+      .n_heads(24)
+      .n_kv_heads(4)
+      .head_dim(128)
+      .full_attention_interval(2)
+      .linear_num_key_heads(2)
+      .linear_num_value_heads(2)
+      .linear_key_head_dim(4)
+      .linear_value_head_dim(8)
+      .linear_conv_kernel_dim(3)
+      .mamba_ssm_dtype("float32");
+  KVCacheEstimateOptions estimate;
+  estimate.kv_cache_dtype = "int8";
+  estimate.block_size = 128;
+  estimate.cache_size_in_bytes = 4 * 1024 * 1024;
+  estimate.max_seqs_per_batch = 4;
+  const KVCacheCapacity capacity = KVCacheEstimator(args).estimate(estimate);
+  ASSERT_GT(capacity.n_blocks(), 0);
+  const KVCacheShape shape(capacity, *capacity.model_layout());
+  KVCacheCreateOptions options(*capacity.model_layout());
+  options.device(device_);
+
+  std::vector<KVCache> caches;
+  allocate_kv_caches(caches, shape, options);
+  ASSERT_EQ(caches.size(), 4U);
+  const int64_t blocks = capacity.n_blocks();
+  const int64_t tokens = capacity.block_size();
+  const int64_t heads = args.n_kv_heads();
+  const int64_t dim = args.head_dim();
+  const std::vector<int64_t> pages{blocks, tokens, heads, dim};
+  const std::vector<int64_t> strides{
+      heads * tokens * dim, dim, tokens * dim, 1};
+  const std::vector<int64_t> scales{blocks, heads, tokens};
+
+  int64_t state_bytes = 0;
+  for (const int64_t layer : {0, 2}) {
+    const auto conv = caches[layer].get_conv_cache();
+    const auto ssm = caches[layer].get_ssm_cache();
+    EXPECT_EQ(conv.scalar_type(), torch::kBFloat16);
+    EXPECT_EQ(ssm.scalar_type(), torch::kFloat32);
+    EXPECT_FALSE(caches[layer].get_k_cache().defined());
+    EXPECT_FALSE(caches[layer].get_k_cache_scale().has_value());
+    state_bytes += conv.nbytes() + ssm.nbytes();
+  }
+  EXPECT_EQ(state_bytes, capacity.linear_cache_size_in_bytes());
+
+  pybind11::gil_scoped_acquire gil;
+  const pybind11::list python_caches = build_python_kv_caches(caches);
+  int64_t paged_bytes = 0;
+  for (const int64_t layer : {1, 3}) {
+    const auto& cache = caches[layer];
+    ASSERT_TRUE(cache.get_k_cache_scale().has_value());
+    ASSERT_TRUE(cache.get_v_cache_scale().has_value());
+    const auto key = cache.get_k_cache();
+    const auto value = cache.get_v_cache();
+    const auto key_scale = *cache.get_k_cache_scale();
+    const auto value_scale = *cache.get_v_cache_scale();
+    for (const auto& page : {key, value}) {
+      EXPECT_EQ(page.scalar_type(), torch::kInt8);
+      EXPECT_EQ(page.sizes().vec(), pages);
+      EXPECT_EQ(page.strides().vec(), strides);
+#ifdef TORCH_HIGHER_THAN_PTA6
+      EXPECT_EQ(at_npu::native::get_npu_format(page), ACL_FORMAT_ND);
+#else
+      EXPECT_EQ(at_npu::native::NPUNativeFunctions::get_npu_format(page),
+                ACL_FORMAT_ND);
+#endif
+    }
+    for (const auto& scale : {key_scale, value_scale}) {
+      EXPECT_EQ(scale.scalar_type(), torch::kFloat32);
+      EXPECT_EQ(scale.sizes().vec(), scales);
+      EXPECT_TRUE(scale.is_contiguous());
+    }
+    EXPECT_NE(key.data_ptr(), value.data_ptr());
+    EXPECT_NE(key_scale.data_ptr(), value_scale.data_ptr());
+    EXPECT_EQ(key.nbytes() + value.nbytes(),
+              blocks * tokens * capacity.slot_size());
+    EXPECT_EQ(key_scale.nbytes() + value_scale.nbytes(),
+              blocks * tokens * capacity.scale_slot_size());
+    paged_bytes += key.nbytes() + value.nbytes() + key_scale.nbytes() +
+                   value_scale.nbytes();
+    const auto python_cache = python_caches[layer].cast<pybind11::tuple>();
+    EXPECT_EQ(python_cache[0].attr("data_ptr")().cast<uintptr_t>(),
+              reinterpret_cast<uintptr_t>(key.data_ptr()));
+    EXPECT_EQ(python_cache[1].attr("data_ptr")().cast<uintptr_t>(),
+              reinterpret_cast<uintptr_t>(value.data_ptr()));
+    EXPECT_EQ(python_cache[20].attr("data_ptr")().cast<uintptr_t>(),
+              reinterpret_cast<uintptr_t>(key_scale.data_ptr()));
+    EXPECT_EQ(python_cache[21].attr("data_ptr")().cast<uintptr_t>(),
+              reinterpret_cast<uintptr_t>(value_scale.data_ptr()));
+  }
+  const int64_t unused =
+      capacity.cache_size_in_bytes() - state_bytes - paged_bytes;
+  EXPECT_GE(unused, 0);
+  EXPECT_LT(unused, paged_bytes / blocks);
 }
 
 TEST_F(NpuKVCacheTest, VirtualMemoryPreservesSharedIndexerOwnership) {

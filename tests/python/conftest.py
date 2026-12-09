@@ -15,6 +15,7 @@
 """Initialize the real native operators and Python kernels before collection."""
 
 import os
+from importlib.util import find_spec
 
 import pytest
 import torch
@@ -28,7 +29,16 @@ if current_platform.is_npu() and torch.npu.is_available():
     torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     torch.npu.init()
 
-initialize_runtime()
+initialize_runtime(
+    kv_cache_dtype="int8"
+    if (
+        os.environ.get("XLLM_TEST_NPU") == "1"
+        and current_platform.is_npu()
+        and current_platform.get_ascend_soc_generation() == "a3"
+        and find_spec("triton") is not None
+    )
+    else "auto"
+)
 
 
 @pytest.fixture

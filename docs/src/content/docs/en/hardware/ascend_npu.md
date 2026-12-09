@@ -126,6 +126,23 @@ NNODES=2
 
 Run `xllm serve` once. The launcher assigns ranks and per-rank ports, writes `log/node_0.log`, `log/node_1.log`, and so on, and stays in the foreground. Do not pass `--node_rank` or wrap the command in a per-device loop.
 
+### INT8 KV cache on Ascend 910C
+
+For autoregressive models with ordinary causal GQA, use these options in the launch command above. The Python executor stores K/V in signed INT8 pages. During chunked prefill, each query attends to the preceding pages and to its causal prefix within the current chunk. The current chunk uses the original K/V precision.
+
+```bash
+--model_impl=python --npu_kernel_backend=TORCH --kv_cache_dtype=int8 \
+--enable_chunked_prefill=true --enable_prefix_cache=true
+```
+
+Use `--enable_graph=false` for eager execution or `--enable_graph=true --python_graph_backend=aclgraph` for captured decode. Keep `--block_size=128` for the initial comparison and set `--kv_cache_dtype=auto` for the model-precision baseline. K and V each have one FP32 scale per token and KV head. On hybrid models, convolution and recurrent states retain their configured precision and share the cache budget with the GQA pages.
+
+Prefix hits reuse the existing page table for K, V and both scales. Hybrid GDN models also restore the matching recurrent checkpoint. Set `--max_tokens_per_chunk_for_prefill` to a multiple of the block size to control the interval between these checkpoints.
+
+For ACL Graph, set `--acl_graph_decode_batch_size_limit` to cover the expected active decode batch per rank. For example, with `--max_seqs_per_batch=64`, use `--acl_graph_decode_batch_size_limit=64` when memory allows. The default covers 16 sequences. An INT8 page pool can admit more long requests at the same cache budget, and batches above the graph limit fall back to eager execution.
+
+CANN 9.3 and Triton-Ascend are required. When TileLang is installed, the registry can select its ACL Graph writer. The BF16 and FP16 cache paths use the existing writer. Supported page sizes are multiples of 32 up to 512. The INT8 path uses resident per-layer pages and supports ordinary autoregressive decoding. PD disaggregation, host offload, external KV Store, VMM, shared KV storage, and speculative decoding are outside this path.
+
 ## Verify the service
 
 In another shell, wait for model loading to finish and query the rank-0 service (port `8010` in this example):
