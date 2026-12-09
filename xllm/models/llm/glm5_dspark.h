@@ -44,13 +44,11 @@ REGISTER_MODEL_ARGS(glm5_dspark, [&] {
   SET_ARG(rotary_dim, args->qk_rope_head_dim());
   SET_ARG(index_topk, 0);
   SET_ARG(num_nextn_predict_layers, 0);
-  SET_ARG(use_sliding_window, false);
-  SET_ARG(sliding_window, -1);
   SET_ARG(tie_word_embeddings, false);
   LOAD_ARG_OR(markov_rank, "markov_rank", 256);
-  LOAD_ARG_OR(enable_confidence_head, "enable_confidence_head", false);
-  LOAD_ARG_OR(
-      confidence_head_with_markov, "confidence_head_with_markov", false);
+  LOAD_SLIDING_WINDOW();
+  CHECK_EQ(args->sliding_window(), 0)
+      << "MLA DSpark only supports full attention";
 });
 
 }  // namespace xllm

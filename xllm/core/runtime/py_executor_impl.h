@@ -20,12 +20,14 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "common/macros.h"
+#include "core/kv_cache/layout/kv_shard_layout.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "executor_impl_factory.h"
 #include "framework/model/causal_lm.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "runtime/executor_impl.h"
 #include "runtime/options.h"
 
@@ -48,24 +50,28 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   ModelOutput run(const torch::Tensor& tokens,
                   const torch::Tensor& positions,
                   std::vector<KVCache>& kv_caches,
-                  const ModelParamsView& params) override;
+                  ModelParams& params) override;
+
+  std::optional<bool> write_context_kv(const torch::Tensor& target_hidden,
+                                       const torch::Tensor& positions,
+                                       const torch::Tensor& slots,
+                                       std::vector<KVCache>& kv_caches,
+                                       const ModelParams& params) override;
 
  private:
   // Caller holds the GIL.
-  void bind_kv_caches(std::vector<KVCache>& kv_caches);
+  void bind_kv_caches(const std::vector<KVCache>& kv_caches);
 
   PyCausalLM* py_causal_lm_;
-  ModelArgs args_;
   torch::Device device_;
-  runtime::Options options_;
   bool enable_mla_ = false;
+  std::optional<KVShardLayout> kv_shard_layout_;
 
   pybind11::object py_executor_;
   bool requires_input_batch_metadata_ = false;
   bool supports_layerwise_kv_load_ = false;
   std::unique_ptr<EncoderCache> encoder_cache_;
   bool kv_bound_ = false;
-  int64_t kv_layer_count_ = 0;
 };
 
 REGISTER_EXECUTOR("python", PyExecutorImpl);

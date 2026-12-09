@@ -15,8 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <utility>
-
 #include "runtime/dflash_worker_impl.h"
 
 namespace xllm {
@@ -30,11 +28,8 @@ class DFlash2WorkerImpl final : public DFlashWorkerImpl {
                   MasterStatus master_status) override;
 
  protected:
-  void apply_draft_model_overrides(ModelArgs& args) override;
-  std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
-      const LlmForwardInput& input,
-      LlmForwardInput& validate_input,
-      LlmForwardInput& draft_forward_input) override;
+  std::optional<ForwardOutput> run_draft_and_verify(
+      const ForwardInput& input) override;
 };
 
 }  // namespace xllm

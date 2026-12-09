@@ -26,8 +26,10 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "chat.pb.h"
 #include "common.pb.h"
 #include "core/framework/constrained/json_object_grammar.h"
+#include "core/framework/multimodal/embedding_output.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "request_output.h"
@@ -191,6 +193,9 @@ class RequestState final {
   // multimodal
   MMData mm_data;
 
+  EmbeddingOutputLayout embedding_output_layout =
+      EmbeddingOutputLayout::PER_SEQUENCE;
+
   double input_audio_duration_s = 0.0;
 
   // whether to return log probabilities for output token.
@@ -198,9 +203,10 @@ class RequestState final {
 
   bool enable_schedule_overlap = false;
 
-  bool is_graph_warmup = false;
+  // Retain the generated first token for disaggregated P/D handoff.
+  bool retain_first_token = false;
 
-  int32_t bos_token_id = 0;
+  bool is_graph_warmup = false;
 
   // The thread id of the thread pool in the response handler to ensure that
   // stream responses for the same request are executed sequentially during

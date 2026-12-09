@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "worker_impl.h"
+#include "core/runtime/worker_impl.h"
 
 #include <ATen/Parallel.h>
 #include <folly/Unit.h>
@@ -26,6 +26,7 @@ limitations under the License.
 
 #if defined(USE_NPU)
 #include "acl/acl.h"
+#include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUFunctions.h"
 #elif defined(USE_MLU)
 #include <framework/core/caching_allocator.h>
@@ -34,13 +35,10 @@ limitations under the License.
 #endif
 
 #include <future>
-#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <string>
-#include <type_traits>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -48,16 +46,16 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/common/constants.h"
 #include "core/common/flash_comm1_context.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config_validation.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/config/profile_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/seq_lens.h"
+#include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/platform/platform.h"
 #if defined(USE_NPU)
@@ -74,16 +72,16 @@ limitations under the License.
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
-#include "core/kv_cache/layout/layerwise_split_layout.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/linear_state_restore.h"
 #include "core/kv_cache/storage/linear_state_slot_table.h"
 #include "core/kv_cache/storage/static_kv_tensor_allocator.h"
 #include "core/kv_cache/storage/vmm_kv_tensor_allocator.h"
-#include "core/kv_cache/transfer/virtual_kv_transfer_memory_factory.h"
+#include "core/kv_cache/transfer/vmm_kv_transfer_factory.h"
+#include "core/runtime/worker_cache_layout_creator.h"
 #include "core/runtime/worker_memory_resources.h"
 #include "core/runtime/worker_rendezvous.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "runtime/forward_params.h"
 #if defined(USE_NPU)
 #include "layers/npu/loader/rolling_weight_buffer.h"
@@ -96,13 +94,7 @@ limitations under the License.
 #include "util/timer.h"
 #include "util/utils.h"
 
-#define USE_ASYNC true
-
 namespace xllm {
-
-constexpr uint32_t BATCH_COPY_MAX_SIZE = 4096;
-constexpr uint32_t TIMEOUT_S = 60;      // second
-constexpr uint32_t TIMEOUT_MS = 60000;  // millisecond
 
 namespace {
 
@@ -135,20 +127,44 @@ struct LinearStateInputRows {
   int64_t active_rows = 0;
   bool empty_shard = false;
 };
-#endif
 
-#if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MUSA)
-// NPU, CUDA, and MUSA workers carry the same host attention views, so they
-// derive linear-state rows identically. NPU and MUSA models also read back
-// parallel.query_start_loc.
-LinearStateInputRows get_host_linear_state_rows(
-    const ModelParamsView& input_params) {
-  // Early-return on dummy/empty-shard inputs. Under dp>1, an empty shard is
-  // padded with a fake token by worker_impl but its GDN-related tensors
-  // (attention.device.kv_cache_tokens_nums etc.) are left undefined. Reading
-  // them below would raise a c10::Error at gt_Scalar. The condition mirrors
-  // the is_dummy branch of AttentionMetadataBuilder::build in
-  // core/layers/common/attention_metadata_builder.cpp.
+LinearStateInputRows prepare_linear_state_mask_input(
+    ModelParams& input_params) {
+#if defined(USE_MLU)
+  const std::vector<int32_t>& cached_tokens =
+      input_params.attention.host.kv_cache_tokens_nums;
+  const std::vector<int32_t>& host_q_seq_lens =
+      input_params.attention.host.q_seq_lens;
+  const int64_t sequence_rows = static_cast<int64_t>(cached_tokens.size());
+  const int64_t active_rows =
+      input_params.attention.host.kpool_query_lens.empty()
+          ? static_cast<int64_t>(host_q_seq_lens.size())
+          : static_cast<int64_t>(
+                input_params.attention.host.kpool_query_lens.size());
+  const int64_t slot_rows =
+      static_cast<int64_t>(input_params.embedding.linear_state_ids.size());
+
+  // A data-parallel worker may receive an empty shard during graph warmup.
+  if (sequence_rows == 0 && active_rows == 0 && slot_rows == 0) {
+    input_params.embedding.linear_state_ids = {kPaddingLinearStateId};
+    return {{}, 0, /*empty_shard=*/true};
+  }
+
+  CHECK(sequence_rows > 0 && active_rows > 0 &&
+        active_rows % sequence_rows == 0)
+      << "invalid MLU linear-state input row counts: sequence_rows="
+      << sequence_rows << ", active_rows=" << active_rows
+      << ", slot_rows=" << slot_rows;
+  // Spec verification expands rows but keeps a sequence-scoped validity mask.
+  CHECK(slot_rows == active_rows ||
+        (slot_rows == sequence_rows &&
+         input_params.meta.batch_forward_type.is_decode() &&
+         input_params.meta.q_max_seq_len > 1))
+      << "invalid MLU linear-state slot layout: sequence_rows=" << sequence_rows
+      << ", active_rows=" << active_rows << ", slot_rows=" << slot_rows;
+  return {cached_tokens, active_rows, /*empty_shard=*/false};
+#else
+  // Dummy shards have no linear-state metadata.
   if (input_params.meta.q_max_seq_len == 0 ||
       input_params.meta.num_sequences == 0) {
     return {{}, 0, /*empty_shard=*/true};
@@ -181,68 +197,7 @@ LinearStateInputRows get_host_linear_state_rows(
   }
 #endif
   return {cached_tokens, active_rows, /*empty_shard=*/false};
-}
 #endif
-
-#if defined(USE_MLU)
-LinearStateInputRows get_mlu_linear_state_rows(
-    const ModelParamsView& input_params) {
-  const std::vector<int32_t>& cached_tokens =
-      input_params.attention.host.kv_cache_tokens_nums;
-  const std::vector<int32_t>& host_q_seq_lens =
-      input_params.attention.host.q_seq_lens;
-  const int64_t sequence_rows = static_cast<int64_t>(cached_tokens.size());
-  const int64_t active_rows =
-      input_params.attention.host.kpool_query_lens.empty()
-          ? static_cast<int64_t>(host_q_seq_lens.size())
-          : static_cast<int64_t>(
-                input_params.attention.host.kpool_query_lens.size());
-  const int64_t slot_rows =
-      static_cast<int64_t>(input_params.embedding.linear_state_ids.size());
-
-  // A data-parallel worker may receive an empty shard during graph warmup.
-  if (sequence_rows == 0 && active_rows == 0 && slot_rows == 0) {
-    input_params.embedding.linear_state_ids = {kPaddingLinearStateId};
-    return {{}, 0, /*empty_shard=*/true};
-  }
-
-  CHECK_GT(sequence_rows, 0)
-      << "invalid MLU linear-state input row counts: sequence_rows="
-      << sequence_rows << ", active_rows=" << active_rows
-      << ", slot_rows=" << slot_rows;
-  CHECK_GT(active_rows, 0)
-      << "invalid MLU linear-state input row counts: sequence_rows="
-      << sequence_rows << ", active_rows=" << active_rows
-      << ", slot_rows=" << slot_rows;
-  CHECK_EQ(active_rows % sequence_rows, 0)
-      << "invalid MLU linear-state input row counts: sequence_rows="
-      << sequence_rows << ", active_rows=" << active_rows
-      << ", slot_rows=" << slot_rows;
-  // Spec verification expands rows but keeps a sequence-scoped validity mask.
-  CHECK(slot_rows == active_rows ||
-        (input_params.meta.batch_forward_type.is_decode() &&
-         input_params.meta.q_max_seq_len > 1 && slot_rows == sequence_rows))
-      << "invalid MLU linear-state slot layout: sequence_rows=" << sequence_rows
-      << ", active_rows=" << active_rows << ", slot_rows=" << slot_rows;
-  return {cached_tokens, active_rows, /*empty_shard=*/false};
-}
-#endif
-
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
-    defined(USE_MUSA)
-void prepare_input_params_for_linear_attention(
-    const ModelParamsView& input_params) {
-#if defined(USE_MLU)
-  LinearStateInputRows rows = get_mlu_linear_state_rows(input_params);
-#else
-  LinearStateInputRows rows = get_host_linear_state_rows(input_params);
-#endif
-  if (rows.empty_shard) {
-    input_params.linear_state_validity_mask.clear();
-    return;
-  }
-  input_params.linear_state_validity_mask =
-      build_linear_state_mask(rows.cached_tokens, rows.active_rows);
 }
 #endif
 
@@ -281,10 +236,8 @@ WorkerImpl::WorkerImpl(const ParallelArgs& parallel_args,
     // Construct the memory owners before the shared transport so registered
     // regions remain alive until the transport stops during process shutdown.
     WorkerMemoryResources::get_instance();
-    if (!weight_transfer_) {
-      weight_transfer_ = std::make_unique<MooncakeWeightTransfer>(
-          options_.transfer_listen_port(), device_.unwrap());
-    }
+    weight_transfer_ = std::make_unique<MooncakeWeightTransfer>(
+        options_.transfer_listen_port(), device_.unwrap());
     if (!weight_transfer_->initialize()) {
       LOG(ERROR) << "Failed to initialize MooncakeWeightTransfer";
     }
@@ -307,6 +260,36 @@ WorkerImpl::~WorkerImpl() {
   }
   if (kv_transfer_ != nullptr) {
     kv_transfer_->drain();
+  }
+}
+
+void WorkerImpl::initialize_eplb(const ModelContext& context) {
+  if (options_.eplb_worker_config().enabled) {
+    const auto& args = context.get_model_args();
+    const auto& parallel_args = context.get_parallel_args();
+    const int32_t num_layers = args.n_layers() - args.first_k_dense_replace();
+    const int32_t eplb_device_num = eplb::effective_device_num(
+        parallel_args.world_size(), parallel_args.ep_size());
+    const int32_t num_device_experts = eplb::local_physical_experts_num(
+        args.n_routed_experts(),
+        eplb_device_num,
+        options_.eplb_worker_config().redundant_experts_num);
+    // TODO: support virtual memory.
+    expert_load_data_ = torch::zeros(
+        {num_layers, num_device_experts},
+        torch::TensorOptions().dtype(torch::kInt64).device(device_));
+    // MTP draft MoE layers still write to their own load buffer, but only
+    // the target reports loads and consumes EPLB prepare/update commands.
+    if (!options_.is_draft_engine()) {
+      eplb_executor_ = std::make_unique<EplbExecutor>(*model_, device_);
+    }
+  }
+}
+
+void WorkerImpl::prepare_expert_input(ExpertInput& input) const {
+  if (expert_load_data_.defined()) {
+    // Python/TORCH models also record loads without NPU mapping metadata.
+    input.expert_load_data = expert_load_data_;
   }
 }
 
@@ -377,128 +360,66 @@ void WorkerImpl::configure_shared_kv_allocation(
 void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
                                            bool use_huge_page_allocator,
                                            const KVCacheCreateOptions* layout) {
-  CHECK(model() != nullptr) << "Model is not initialized.";
+  CHECK(model_ != nullptr) << "Model is not initialized.";
   CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
 
-  auto tensor_allocator = layout ? layout->tensor_allocator() : nullptr;
-  const bool has_grouped_cache = kv_cache_shape.has_grouped_cache_layout();
-  if (has_grouped_cache) {
-    CHECK(!::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache())
-        << "Grouped KV cache layout does not support VirtualMemory cache.";
-  }
-  const auto& args = context_.get_model_args();
+  const ModelArgs& args = context_.get_model_args();
   const int64_t num_layers = args.n_layers();
-  KVCacheCreateOptions layout_options =
-      layout ? *layout : get_kv_cache_create_options(args);
-  if (layout == nullptr) {
-    layout_options.indexer_cache_enabled_layers(
-        resolve_indexer_cache_enabled_layers(args));
-  }
-  const bool enable_linear_attention = layout_options.enable_linear_attention();
-  const bool enable_lighting_indexer = args.index_n_heads() > 0;
-  // A model may be BOTH linear-attention (KDA layers) AND have a lighting
-  // indexer (DSA layers) — e.g. glm5_next. create_kv_cache_impl dispatches
-  // ONE impl per layer, each reading only its own shape, so coexistence is
-  // harmless. The prior exclusivity CHECK guarded a non-problem.
+  cache_layout_.emplace(create_worker_cache_layout(
+      args, options_, parallel_args_, kv_cache_shape, dtype_));
+  KVCacheCreateOptions create_options(*cache_layout_);
+  create_options.device(device_).model_id(options_.model_id());
 
+  const bool enable_vmm = KVCacheConfig::get_instance().enable_vmm_kvcache();
   const int32_t layerwise_split_size = parallel_args_.layerwise_split_size();
-  std::vector<bool> layer_cache_owned;
   if (layerwise_split_size > 1) {
-    const LayerwiseSplitLayout layout(
-        /*enabled=*/true,
-        layerwise_split_size,
-        parallel_args_.rank() % layerwise_split_size);
-    layer_cache_owned = build_layer_cache_owned(args, layout, num_layers);
+    const int32_t split_rank = parallel_args_.rank() % layerwise_split_size;
+    std::vector<bool> layer_cache_owned;
+    layer_cache_owned.reserve(static_cast<size_t>(num_layers));
+    for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
+      const bool full_layer =
+          std::binary_search(cache_layout_->full_layers().begin(),
+                             cache_layout_->full_layers().end(),
+                             layer_id);
+      layer_cache_owned.emplace_back(
+          !full_layer || layer_id % layerwise_split_size == split_rank);
+    }
+    create_options.layer_cache_owned(std::move(layer_cache_owned));
   }
-  auto indexer_cache_enabled_layers =
-      std::move(layout_options).indexer_cache_enabled_layers();
-
-  // Check if KV cache quantization is enabled
-  // "auto" (default): cache dtype aligns with model dtype (no quantization)
-  // "int8": enables INT8 quantization
-  const bool enable_kv_cache_quant = options_.kv_cache_dtype() == "int8";
-
-  const bool enable_indexer_cache_quant =
-      ::xllm::KVCacheConfig::get_instance().indexer_cache_dtype() == "int8";
-  if (enable_lighting_indexer) {
+  if (create_options.enable_indexer_cache()) {
     CHECK_EQ(kv_cache_shape.has_index_cache_scale_shape(),
-             enable_indexer_cache_quant)
+             create_options.enable_indexer_cache_quant())
         << "Indexer cache shape and worker quantization config must agree.";
   }
-
-  if (enable_kv_cache_quant) {
+  if (create_options.enable_kv_cache_quant()) {
 #if !defined(USE_MLU)
-    // GLM-5.2 SFA C8 is the only MLA path plumbed for packed int8 KV cache on
-    // non-MLU backends. Anything else on non-MLU still hard-fails.
-    if (!util::enable_mla_packed_c8(enable_kv_cache_quant, args.model_type())) {
-      LOG(FATAL) << util::kNonMluKvCacheQuantRejectMsg << " got \""
-                 << args.model_type() << "\".";
-    }
+    CHECK(create_options.mla_packed_c8()) << util::kNonMluKvCacheQuantRejectMsg;
 #endif
-    // Check for unsupported scenarios
-    if (options_.backend() == "vlm") {
-      LOG(FATAL) << "KV Cache quantization is not supported for VLM "
-                    "(Vision-Language Model) backend.";
-    }
-    if (options_.enable_disagg_pd()) {
-      LOG(FATAL) << "KV Cache quantization is not supported in PD "
-                    "disaggregation mode.";
-    }
+    CHECK(!options_.enable_disagg_pd())
+        << "KV Cache quantization is not supported in PD disaggregation mode.";
   }
-
-  // Parse mamba_ssm_dtype if specified for linear attention layers.
-  torch::ScalarType ssm_dtype = dtype_;
-  if (enable_linear_attention) {
-    ssm_dtype = resolve_ssm_dtype(args.mamba_ssm_dtype(), dtype_);
-  }
-
-  if (::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache()) {
+  auto tensor_allocator = layout ? layout->tensor_allocator() : nullptr;
+  if (enable_vmm) {
+    CHECK(!cache_layout_->is_grouped())
+        << "Grouped KV cache layout does not support VirtualMemory cache.";
     CHECK(tensor_allocator == nullptr)
         << "Virtual memory KV cache cannot use another tensor allocator.";
     std::vector<bool> kv_layer_owned;
-    if (enable_linear_attention) {
-      kv_layer_owned.reserve(static_cast<size_t>(num_layers));
-      for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
-        kv_layer_owned.emplace_back(
-            !is_linear_attention_layer(layer_id,
-                                       layout_options.full_attention_interval(),
-                                       layout_options.layer_types()));
+    if (create_options.enable_linear_attention()) {
+      kv_layer_owned.resize(static_cast<size_t>(num_layers), false);
+      for (const int32_t layer_id : cache_layout_->full_layers()) {
+        kv_layer_owned[static_cast<size_t>(layer_id)] = true;
       }
     }
     tensor_allocator = create_vmm_kv_tensor_allocator(
         WorkerMemoryResources::get_instance().kv_cache_memory(),
         options_.model_id(),
         num_layers,
-        indexer_cache_enabled_layers,
+        create_options.indexer_cache_enabled_layers(),
         std::move(kv_layer_owned));
   }
-
-  KVCacheCreateOptions create_options;
-  create_options.device(device_)
-      .dtype(options_.kv_cache_dtype() == "fp8_e4m3" ? torch::kFloat8_e4m3fn
-                                                     : dtype_)
-      .conv_dtype(dtype_)
-      .ssm_dtype(ssm_dtype)
-      .num_layers(num_layers)
-      .full_attention_interval(layout_options.full_attention_interval())
-      .layer_types(std::move(layout_options).layer_types())
-      .model_id(options_.model_id())
-      .model_type(args.model_type())
-      .enable_vmm_kvcache(
-          ::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache())
-      .enable_linear_attention(enable_linear_attention)
-      .enable_lighting_indexer(enable_lighting_indexer)
-      .layer_cache_owned(std::move(layer_cache_owned))
-      .indexer_cache_enabled_layers(std::move(indexer_cache_enabled_layers))
-      .enable_kv_cache_quant(enable_kv_cache_quant)
-      .enable_indexer_cache_quant(enable_indexer_cache_quant)
-      .tensor_allocator(std::move(tensor_allocator))
-      .block_size(options_.block_size())
-      .head_dim(args.head_dim())
-      .index_head_dim(std::max(args.index_head_dim(), 1))
-      .window_size(std::max(args.window_size(), 1))
-      .compress_ratios(args.compress_ratios())
-      .kv_source_layer_ids(args.kv_source_layer_ids());
+  create_options.enable_vmm_kvcache(enable_vmm)
+      .tensor_allocator(std::move(tensor_allocator));
 #if defined(USE_NPU)
   create_options.enable_kv_cache_huge_page_allocator(use_huge_page_allocator);
 #endif
@@ -533,20 +454,20 @@ void WorkerImpl::allocate_kv_cache(const KVCacheShape& shape,
 
 void WorkerImpl::register_kv_transfer(const KVCacheShape& kv_cache_shape) {
   kv_transfer_->configure_cache_layout(
-      parallel_args_, context_.get_model_args(), options_.block_size(), false);
+      parallel_args_, *cache_layout_, options_.block_size(), false);
   kv_transfer_->register_kv_cache(kv_caches_, kv_cache_shape, dtype_);
 }
 
 bool WorkerImpl::allocate_kv_cache_with_transfer(
     const KVCacheShape& kv_cache_shape) {
-  CHECK(model() != nullptr) << "Model is not initialized.";
+  CHECK(model_ != nullptr) << "Model is not initialized.";
   CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
 
   const ModelArgs& model_args = context_.get_model_args();
-  std::unique_ptr<VirtualKVTransferMemoryProvider> memory_provider;
+  std::unique_ptr<VmmKVTransferProvider> memory_provider;
 #if defined(USE_NPU)
   if (::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache()) {
-    memory_provider = create_virtual_kv_transfer_memory_provider(
+    memory_provider = create_vmm_kv_transfer_provider(
         WorkerMemoryResources::get_instance().kv_cache_memory(),
         GlobalVirtualMemoryRegion::get_instance());
   }
@@ -578,7 +499,7 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
 bool WorkerImpl::allocate_kv_cache_with_transfer(
     std::shared_ptr<KVTransfer> kv_transfer,
     const KVCacheShape& kv_cache_shape) {
-  CHECK(model() != nullptr) << "Model is not initialized.";
+  CHECK(model_ != nullptr) << "Model is not initialized.";
   CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
 
   kv_transfer_ = kv_transfer;
@@ -626,7 +547,7 @@ bool WorkerImpl::unlink_p2p(const std::string& remote_addr) {
 }
 
 std::tuple<int64_t, int64_t> WorkerImpl::estimate_kv_cache_capacity() {
-  CHECK(model() != nullptr) << "Model is not initialized.";
+  CHECK(model_ != nullptr) << "Model is not initialized.";
   size_t torch_cache = 0;
   size_t torch_largest_block = 0;
   int32_t device_id = device_.index();
@@ -663,8 +584,7 @@ bool WorkerImpl::can_prepare_npu_graph_decode_input(
 
 bool WorkerImpl::can_prepare_without_compute_stream_wait() const {
 #if defined(USE_NPU)
-  const auto& config = ExecutionConfig::get_instance();
-  return config.enable_graph() && config.enable_graph_double_buffer() &&
+  return options_.enable_graph() && options_.enable_graph_double_buffer() &&
          (options_.backend() == "llm" || options_.backend() == "vlm");
 #else
   return false;
@@ -698,61 +618,60 @@ torch::Tensor WorkerImpl::remap_logits_indices(
     const torch::Tensor& logits_indices,
     const ParallelInput& parallel_input,
     const torch::Tensor& hidden_states) const {
-  const auto& mapping = context_.get_parallel_args().mapping_data();
-  const int64_t hidden_num_rows = hidden_states.size(0);
-  if (!logits_indices.defined() || logits_indices.numel() == 0 ||
-      mapping.empty() || !mapping.contains("attnDp") ||
-      !mapping["attnDp"].contains("rank") ||
-      parallel_input.dp_global_token_nums.size() <= 1 || hidden_num_rows <= 0) {
+  const auto& dp_token_counts = parallel_input.dp_global_token_nums;
+  const int64_t hidden_num_rows = hidden_states.size(/*dim=*/0);
+  if (dp_token_counts.size() <= 1 || hidden_num_rows == 0) {
     return logits_indices;
   }
 
-  const int64_t dp_rank = mapping["attnDp"]["rank"].get<int64_t>();
+  const auto& mapping = context_.get_parallel_args().mapping_data();
+  const auto attn_dp = mapping.find(/*key=*/"attnDp");
+  if (attn_dp == mapping.end()) {
+    return logits_indices;
+  }
+  const auto rank = attn_dp->find(/*key=*/"rank");
+  if (rank == attn_dp->end()) {
+    return logits_indices;
+  }
+
+  const int64_t dp_rank = rank->get<int64_t>();
   CHECK_GE(dp_rank, 0) << "invalid attnDp rank";
-  CHECK_LT(dp_rank,
-           static_cast<int64_t>(parallel_input.dp_global_token_nums.size()))
+  CHECK_LT(dp_rank, static_cast<int64_t>(dp_token_counts.size()))
       << "attnDp rank exceeds dp_global_token_nums";
 
   const int64_t local_selected_rows = logits_indices.numel();
-  const int64_t local_token_count =
-      parallel_input.dp_global_token_nums.at(dp_rank);
+  const int64_t local_token_count = dp_token_counts[dp_rank];
   if (hidden_num_rows == local_token_count ||
       hidden_num_rows == local_selected_rows) {
     return logits_indices;
   }
 
-  int64_t dp_offset = 0;
-  for (int64_t i = 0; i < dp_rank; ++i) {
-    dp_offset += parallel_input.dp_global_token_nums[i];
-  }
-
-  torch::Tensor selected_cpu =
-      logits_indices.to(torch::dtype(torch::kLong).device(torch::kCPU));
-  torch::Tensor logical_selected_cpu = selected_cpu + dp_offset;
+  const int64_t dp_offset = std::accumulate(
+      dp_token_counts.begin(), dp_token_counts.begin() + dp_rank, int64_t{0});
 
   const auto& padding_idx =
       parallel_input.dp_ep_padding_data.lm_head_skip_padding_token_indices();
-  if (padding_idx.defined() && padding_idx.numel() > 0 &&
-      hidden_num_rows > padding_idx.numel()) {
-    torch::Tensor padding_cpu =
-        padding_idx.to(torch::dtype(torch::kLong).device(torch::kCPU));
-    const int64_t max_logical_selected =
-        logical_selected_cpu.max().item<int64_t>();
-    if (max_logical_selected < padding_cpu.numel()) {
-      return padding_cpu.index_select(/*dim=*/0, logical_selected_cpu)
-          .to(torch::dtype(logits_indices.scalar_type())
-                  .device(hidden_states.device()),
-              /*non_blocking=*/false)
-          .contiguous();
-    }
-  }
-
-  if (dp_offset == 0) {
+  const int64_t padding_size = padding_idx.defined() ? padding_idx.numel() : 0;
+  const bool remap_padding = padding_size > 0 && hidden_num_rows > padding_size;
+  if (dp_offset == 0 && !remap_padding) {
     return logits_indices;
   }
 
-  const int64_t max_selected_idx = selected_cpu.max().item<int64_t>();
-  if (max_selected_idx + dp_offset >= hidden_num_rows) {
+  const auto cpu_index_options =
+      torch::dtype(/*dtype=*/torch::kLong).device(/*device=*/torch::kCPU);
+  const auto selected_cpu = logits_indices.to(cpu_index_options);
+  const int64_t max_logical_selected =
+      selected_cpu.max().item<int64_t>() + dp_offset;
+  if (remap_padding && max_logical_selected < padding_size) {
+    return padding_idx.to(cpu_index_options)
+        .index_select(/*dim=*/0, selected_cpu + dp_offset)
+        .to(torch::dtype(logits_indices.scalar_type())
+                .device(hidden_states.device()),
+            /*non_blocking=*/false)
+        .contiguous();
+  }
+
+  if (dp_offset == 0 || max_logical_selected >= hidden_num_rows) {
     return logits_indices;
   }
 
@@ -762,19 +681,41 @@ torch::Tensor WorkerImpl::remap_logits_indices(
   return (remapped + dp_offset).to(remapped.scalar_type()).contiguous();
 }
 
-void WorkerImpl::prepare_linear_state_cache(const ModelParamsView& params) {
+ModelOutput WorkerImpl::forward_model(const torch::Tensor& tokens,
+                                      const torch::Tensor& positions,
+                                      ModelParams& params) {
+#if defined(USE_NPU)
+  if (!params.meta.host_writeback.empty()) {
+    CHECK(hierarchy_kv_transfer_ != nullptr);
+    auto producer = device_.current_stream();
+    auto writeback = hierarchy_kv_transfer_->start_prefill_writeback(
+        hierarchy_kv_cache_role_.value_or(
+            HierarchyKVTransfer::CacheRole::TARGET),
+        params,
+        *producer);
+    if (writeback) {
+      auto prior = std::exchange(params.parallel.layer_synchronizer, writeback);
+      auto output =
+          model_executor_->forward(tokens, positions, kv_caches_, params);
+      CHECK(output.hidden_states.defined())
+          << "Prefill failed during Host writeback";
+      writeback->finish();
+      params.parallel.layer_synchronizer = std::move(prior);
+      return output;
+    }
+  }
+#endif
+  return model_executor_->forward(tokens, positions, kv_caches_, params);
+}
+
+void WorkerImpl::prepare_linear_state_cache(ModelParams& params) {
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
     defined(USE_MUSA)
-  // Composite speculative workers restore through their cache-owning workers.
-  if (!has_request_state_cache()) {
-    return;
-  }
-
   bool reads_distinct_state = false;
 #if defined(USE_NPU)
   const ModelArgs& args = context_.get_model_args();
-  const bool is_python_model = ModelConfig::is_python_model_impl(
-      ModelConfig::get_instance().model_impl());
+  const bool is_python_model =
+      ModelConfig::is_python_model_impl(context_.get_model_impl());
   reads_distinct_state =
       (is_python_model && is_glm5_next_target_model_type(args.model_type()) &&
        params.meta.batch_forward_type.no_decode()) ||
@@ -788,9 +729,35 @@ void WorkerImpl::prepare_linear_state_cache(const ModelParamsView& params) {
 #endif
 }
 
-template <typename Input>
+void WorkerImpl::prepare_schedule_overlap(const ForwardInput& input) {
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
+    defined(USE_MUSA)
+  if (has_request_state_cache()) {
+    c10::StreamGuard compute_guard = compute_stream_->set_stream_guard();
+    CHECK(compute_stream_->wait_event(input.runtime.metadata_ready_event))
+        << "failed to wait input metadata ready event on compute stream";
+    prepare_linear_state_cache(input.input_params);
+  }
+#else
+  (void)input;
+#endif
+}
+
+void WorkerImpl::finalize_no_sync_output(ForwardOutput& output,
+                                         const ForwardInput& input,
+                                         ForwardCompletion completion) {
+  if (completion == ForwardCompletion::CALLER_RETAINS_INPUT) {
+    return;
+  }
+  output.retained_inputs.emplace_back(
+      std::make_shared<ForwardInput>(input.clone()));
+  if (completion == ForwardCompletion::RECORD_EVENT) {
+    output.ready_event = device_.current_stream()->record_event_or_sync();
+  }
+}
+
 std::optional<ForwardOutput> WorkerImpl::step_for_schedule_overlap_impl(
-    const Input& input,
+    const ForwardInput& input,
     const std::function<void()>& prepare_sampling) {
   prepare_schedule_overlap(input);
   // Composite workers own their phase dispatch in step(). Leaf workers
@@ -802,7 +769,7 @@ std::optional<ForwardOutput> WorkerImpl::step_for_schedule_overlap_impl(
 }
 
 std::optional<ForwardOutput> WorkerImpl::step_for_schedule_overlap(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     const std::function<void()>& prepare_sampling) {
   return step_for_schedule_overlap_impl(input, prepare_sampling);
 }
@@ -831,42 +798,15 @@ DpEpPaddingData WorkerImpl::build_dp_ep_padding_data(
   return padding.build();
 }
 
-bool WorkerImpl::use_chunked_decode_attention(
-    const BatchInputMeta& meta) const {
-  if (!options_.is_draft_engine()) {
-    return meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1;
-  }
-  return meta.batch_forward_type.is_decode() &&
-         SpeculativeConfig::chunked_block_diffusion(
-             options_.speculative_algorithm(),
-             context_.get_model_args().model_type())
-             .value_or(/*default_value=*/false);
+void WorkerImpl::prepare_dp_ep_padding(ModelParams& params) const {
+  const auto& meta = params.meta;
+  params.parallel.dp_ep_padding_data = build_dp_ep_padding_data(
+      params.parallel.dp_global_token_nums,
+      params.parallel.raw_dp_global_token_nums,
+      meta.batch_forward_type.no_decode() ||
+          (meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1));
 }
 
-bool WorkerImpl::use_prefill_dp_ep_padding(const BatchInputMeta& meta) const {
-  return meta.batch_forward_type.no_decode() ||
-         use_chunked_decode_attention(meta);
-}
-
-void WorkerImpl::prepare_dp_ep_padding(const ModelParamsView& params) const {
-  params.parallel.dp_ep_padding_data =
-      build_dp_ep_padding_data(params.parallel.dp_global_token_nums,
-                               params.parallel.raw_dp_global_token_nums,
-                               use_prefill_dp_ep_padding(params.meta));
-}
-
-void WorkerImpl::prepare_dp_ep_padding_on_stream(const ModelParamsView& params,
-                                                 Stream& prepare_stream) const {
-  std::optional<std::unique_lock<std::mutex>> lock_guard;
-  if (::xllm::ExecutionConfig::get_instance().enable_graph()) {
-    auto& capture_lock =
-        ::xllm::npu::DeviceCaptureLock::get_instance().get_lock(
-            device_.index());
-    lock_guard.emplace(capture_lock);
-  }
-  c10::StreamGuard stream_guard = prepare_stream.set_stream_guard();
-  prepare_dp_ep_padding(params);
-}
 #endif
 
 void WorkerImpl::initialize_shared_full_blocks(
@@ -881,36 +821,12 @@ void WorkerImpl::initialize_shared_full_blocks(
   c10::StreamGuard stream_guard = prepare_stream.set_stream_guard();
   // Reused rows may still be read by the preceding batch. A caller on the
   // compute stream already orders those reads before initialization.
-  if (compute_stream_ != nullptr &&
-      prepare_stream.get_stream()->unwrap() !=
-          compute_stream_->get_stream()->unwrap()) {
+  if (prepare_stream.get_stream()->unwrap() !=
+      compute_stream_->get_stream()->unwrap()) {
     prepare_stream.wait_stream(*compute_stream_);
   }
   static_kv_cache_allocator_->initialize_full_blocks(full_block_rows,
                                                      full_block_lease_epochs);
-}
-
-void WorkerImpl::prepare_shared_kv_cache(
-    const std::vector<int32_t>& full_block_rows,
-    const std::vector<uint64_t>& full_block_lease_epochs,
-    const std::vector<int32_t>& linear_state_rows,
-    Stream& prepare_stream) {
-  if (static_kv_cache_allocator_ == nullptr ||
-      (full_block_rows.empty() && linear_state_rows.empty())) {
-    return;
-  }
-  c10::StreamGuard stream_guard = prepare_stream.set_stream_guard();
-  const auto shared_cache = std::find_if(
-      kv_caches_.begin(), kv_caches_.end(), [](const KVCache& cache) {
-        return cache.is_static_shared();
-      });
-  CHECK(shared_cache != kv_caches_.end());
-  if (!full_block_rows.empty()) {
-    initialize_shared_full_blocks(
-        full_block_rows, full_block_lease_epochs, prepare_stream);
-    shared_cache->update_full_block_rows(full_block_rows);
-  }
-  shared_cache->update_linear_state_slots(linear_state_rows);
 }
 
 std::optional<ForwardOutput> WorkerImpl::step(
@@ -926,7 +842,7 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
 }
 
 std::optional<ForwardOutput> WorkerImpl::execute_no_sync_on_stream(
-    const LlmForwardInput& /*input*/,
+    const ForwardInput& /*input*/,
     Stream& /*compute_stream*/,
     ForwardCompletion /*completion*/,
     const std::function<void()>& /*prepare_sampling*/) {
@@ -934,46 +850,41 @@ std::optional<ForwardOutput> WorkerImpl::execute_no_sync_on_stream(
   return std::nullopt;
 }
 
-template <typename Input>
-void WorkerImpl::prepare_dummy_input(Input& input) {
+void build_dummy_forward_input(ForwardInput& input,
+                               int32_t query_width,
+                               const ModelContext& context) {
+  const torch::Device device = context.get_tensor_options().device();
+  auto token_options = input.token_ids.defined()
+                           ? input.token_ids.options()
+                           : torch::TensorOptions().dtype(torch::kInt32);
+  auto position_options = input.positions.defined()
+                              ? input.positions.options()
+                              : torch::TensorOptions().dtype(torch::kInt32);
+  input.token_ids = torch::ones({query_width}, token_options.device(device));
+  input.positions = torch::arange(query_width, position_options.device(device));
+  input.input_params.embedding.linear_state_indices = torch::zeros(
+      {query_width}, token_options.dtype(torch::kInt32).device(device));
+  if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
+    auto& execution_batch = input.input_params.meta.execution_batch;
+    execution_batch.num_reqs = 0;
+    execution_batch.num_tokens = query_width;
+    execution_batch.num_scheduled_tokens.clear();
+    execution_batch.num_computed_tokens.clear();
+    execution_batch.is_prefilling.clear();
+    execution_batch.query_start_loc = {0};
+  }
+}
+
+void WorkerImpl::prepare_dummy_input(ForwardInput& input) {
   const auto& params = input.input_params;
   if (params.meta.num_sequences == 0 &&
       (!input.token_ids.defined() || input.token_ids.numel() == 0) &&
       !params.meta.batch_forward_type.is_empty() &&
       (parallel_args_.dp_size() > 1 || parallel_args_.ep_size() > 1 ||
        !parallel_args_.mapping_data().empty())) {
-    build_dummy_forward_input(input, /*num_speculative_tokens=*/0, device_);
+    build_dummy_forward_input(input, /*query_width=*/1, context_);
   }
 }
-
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
-    defined(USE_MUSA)
-void WorkerImpl::prepare_execution_metadata(
-    const ModelParamsView& input_params) {
-#if defined(USE_NPU)
-  if (context_.get_model_args().enable_mla() &&
-      (input_params.meta.batch_forward_type.is_chunked_prefill() ||
-       use_chunked_decode_attention(input_params.meta))) {
-    prepare_mla_prefixcache_inputs(input_params);
-  }
-
-  if (owns_npu_parallel_input_prepare() && uses_npu_dp_ep_padding()) {
-    prepare_dp_ep_padding(input_params);
-  }
-  prepare_expert_input(input_params.expert);
-#endif
-
-  // The inner target worker owns the recurrent cache.
-  if (has_request_state_cache()) {
-    prepare_input_params_for_linear_attention(input_params);
-    // Overlap restores in the worker thread on compute_stream_, after the
-    // preceding chunk finishes writing its live slots.
-    if (!enable_schedule_overlap()) {
-      prepare_linear_state_cache(input_params);
-    }
-  }
-}
-#endif
 
 std::shared_ptr<const JsonObjectGrammar> WorkerImpl::ensure_json_object_grammar(
     bool reasoning_enabled) {
@@ -1000,6 +911,139 @@ std::shared_ptr<const JsonObjectGrammar> WorkerImpl::ensure_json_object_grammar(
   return *grammar;
 }
 
+void WorkerImpl::restore_json_object_states(ForwardInput& input) {
+  std::vector<JsonObjectGrammarState> states;
+  states.reserve(input.json_object_state_snapshots.size());
+  for (const auto& snapshot : input.json_object_state_snapshots) {
+    if (!snapshot.enabled) {
+      states.emplace_back();
+      continue;
+    }
+
+    std::shared_ptr<const JsonObjectGrammar> grammar =
+        ensure_json_object_grammar(snapshot.reasoning_enabled);
+    CHECK(grammar != nullptr) << "Failed to restore JSON object grammar";
+
+    JsonObjectGrammarState state = grammar->restore_state(snapshot);
+    CHECK(state.is_valid())
+        << "Serialized JSON object grammar state is invalid";
+    states.emplace_back(std::move(state));
+  }
+  input.json_object_states = std::move(states);
+  input.json_object_state_snapshots.clear();
+}
+
+void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
+                                             ForwardInput& processed_input,
+                                             Stream* prepare_stream,
+                                             bool record_ready_event) {
+  if (!input.json_object_state_snapshots.empty()) {
+    auto restored_input = input.clone();
+    restore_json_object_states(restored_input);
+    prepare_work_before_execute(
+        restored_input, processed_input, prepare_stream, record_ready_event);
+    return;
+  }
+  Stream& stream =
+      prepare_stream == nullptr ? *prepare_stream_ : *prepare_stream;
+#if defined(USE_NPU)
+  // Serialize prepare-stream H2D copies with ACL graph capture.
+  std::optional<std::unique_lock<std::mutex>> lock_guard;
+  if (options_.enable_graph()) {
+    lock_guard.emplace(
+        npu::DeviceCaptureLock::get_instance().get_lock(device_.index()));
+  }
+#endif
+  c10::StreamGuard stream_guard = stream.set_stream_guard();
+  if (enable_schedule_overlap() && !can_prepare_without_compute_stream_wait()) {
+    stream.wait_stream(*compute_stream_);
+  }
+  CHECK(stream.wait_event(input.runtime.metadata_ready_event))
+      << "failed to wait input metadata ready event on worker prepare stream";
+
+  processed_input = input.to(device_, dtype_);
+  if (options_.is_draft_engine() &&
+      ModelConfig::is_python_model_impl(options_.model_impl())) {
+    processed_input.input_params.parallel.dp_global_kv_max_seq_lens.clear();
+  }
+  // Packed RPC/SHM inputs may deserialize JSON snapshots during
+  // ForwardInput::to.
+  if (processed_input.json_object_states.empty() &&
+      !processed_input.json_object_state_snapshots.empty()) {
+    restore_json_object_states(processed_input);
+  }
+  move_tensor_to_device_if_needed(processed_input.token_ids, device_);
+  move_tensor_to_device_if_needed(processed_input.positions, device_);
+  move_tensor_to_device_if_needed(
+      processed_input.sampling_params.logits_indices(), device_);
+
+  auto& params = processed_input.input_params;
+  params.meta.num_speculative_tokens = options_.num_speculative_tokens();
+  prepare_model_input(processed_input);
+  if (params.meta.num_sequences != 0 ||
+      (processed_input.token_ids.defined() &&
+       processed_input.token_ids.numel() != 0)) {
+    const auto& full_block_rows = params.embedding.full_block_slot_rows;
+    const auto& linear_state_rows = params.embedding.linear_state_slot_rows;
+    if (static_kv_cache_allocator_ != nullptr &&
+        (!full_block_rows.empty() || !linear_state_rows.empty())) {
+      const auto shared_cache = std::find_if(
+          kv_caches_.begin(), kv_caches_.end(), [](const KVCache& cache) {
+            return cache.is_static_shared();
+          });
+      CHECK(shared_cache != kv_caches_.end());
+      if (!full_block_rows.empty()) {
+        initialize_shared_full_blocks(
+            full_block_rows, params.embedding.full_block_lease_epochs, stream);
+        shared_cache->update_full_block_rows(full_block_rows);
+      }
+      shared_cache->update_linear_state_slots(linear_state_rows);
+    }
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_CUDA) || \
+    defined(USE_MUSA)
+#if defined(USE_NPU)
+    const auto& meta = params.meta;
+    if (context_.get_model_args().enable_mla() &&
+        (meta.batch_forward_type.is_chunked_prefill() ||
+         (meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1))) {
+      prepare_mla_prefixcache_inputs(params);
+    }
+
+    if (owns_npu_parallel_input_prepare() && uses_npu_dp_ep_padding()) {
+      prepare_dp_ep_padding(params);
+    }
+    prepare_expert_input(params.expert);
+#endif
+
+    if (has_request_state_cache()) {
+      const auto rows = prepare_linear_state_mask_input(params);
+      if (rows.empty_shard) {
+        params.linear_state_validity_mask.clear();
+      } else {
+        params.linear_state_validity_mask =
+            build_linear_state_mask(rows.cached_tokens, rows.active_rows);
+      }
+      // Overlap restores in the worker thread on compute_stream_, after the
+      // preceding chunk finishes writing its live slots.
+      if (!enable_schedule_overlap()) {
+        prepare_linear_state_cache(params);
+      }
+    }
+#if defined(USE_NPU)
+    if (can_prepare_npu_graph_decode_input(params.meta)) {
+      model_executor_->prepare_graph_input(processed_input.token_ids,
+                                           processed_input.positions,
+                                           kv_caches_,
+                                           params);
+    }
+#endif
+#endif
+  }
+
+  processed_input.runtime.metadata_ready_event =
+      record_ready_event ? stream.record_event_or_sync() : nullptr;
+}
+
 void WorkerImpl::observe_execution_memory(bool is_warmup) {
   const auto& cache_config = KVCacheConfig::get_instance();
   if ((!cache_config.enable_vmm_kvcache() &&
@@ -1015,10 +1059,9 @@ void WorkerImpl::observe_execution_memory(bool is_warmup) {
   PhysicalPagePool::get_instance().observe_execution_memory();
 }
 
-template <typename Input>
 folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async_impl(
-    const Input& input) {
-  Input input_on_device;
+    const ForwardInput& input) {
+  ForwardInput input_on_device;
 
   prepare_work_before_execute(input, input_on_device);
 
@@ -1029,15 +1072,25 @@ folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async_impl(
                         promise = std::move(promise)]() mutable {
     set_hierarchy_layer_synchronizer(input.input_params);
 
+    std::optional<ForwardOutput> output;
     if (enable_schedule_overlap()) {
-      promise.setValue(schedule_overlap_.execute(*this, input));
-      return;
+      output = schedule_overlap_.execute(*this, input);
+    } else {
+      output = this->step(input);
+      observe_execution_memory(input.input_params.meta.is_graph_warmup);
+      if (output.has_value()) {
+        output->is_graph_warmup = input.input_params.meta.is_graph_warmup;
+      }
     }
-    auto output = this->step(input);
-    observe_execution_memory(input.input_params.meta.is_graph_warmup);
-    if (output.has_value()) {
-      output->is_graph_warmup = input.input_params.meta.is_graph_warmup;
+#if defined(USE_NPU)
+    if (!input.input_params.meta.host_writeback.empty() &&
+        !hierarchy_kv_cache_role_.has_value()) {
+      // The enclosing step has enqueued target and draft copies on the same
+      // Fabric stream. This event certifies the worker's full share.
+      hierarchy_kv_transfer_->record_writeback_completion(
+          input.input_params.meta.batch_id);
     }
+#endif
     promise.setValue(std::move(output));
   });
   return future;
@@ -1076,24 +1129,17 @@ folly::SemiFuture<bool> WorkerImpl::init_model_async(
   return future;
 }
 
-std::unique_ptr<ModelLoader> WorkerImpl::create_model_loader(
-    const std::string& model_weights_path) const {
-  if (options_.backend() == "vlm") {
-    return ModelLoader::create(model_weights_path, options_.backend());
-  }
-  return ModelLoader::create(model_weights_path);
-}
-
 bool WorkerImpl::virtual_memory_sleep(MasterStatus master_status) {
   // The memory for kvcache and model weights from hbm is released by the
   // virtual memory manager;
   if (master_status == MasterStatus::LIGHT_SLEEP) {
     // only load model weights to host memory.
-    auto model_loader = create_model_loader(model_weights_path_);
-    model()->lazy_load_model(std::move(model_loader));
+    auto model_loader =
+        ModelLoader::create(context_.get_model_path(), options_.backend());
+    model_->lazy_load_model(std::move(model_loader));
   } else if (master_status == MasterStatus::DEEP_SLEEP) {
     // only release model weights from host memory.
-    model()->free_model_weights();
+    model_->free_model_weights();
   }
   return true;
 }
@@ -1106,15 +1152,15 @@ bool WorkerImpl::sleep(MasterStatus master_status, uint64_t transition_id) {
 }
 
 bool WorkerImpl::start_profile() {
-  const auto& cfg = ProfileConfig::get_instance();
-  LOG(INFO) << "Starting profiling with backend: " << cfg.profile_backend();
+  const std::string& profile_backend = options_.profile_backend();
+  LOG(INFO) << "Starting profiling with backend: " << profile_backend;
 #if defined(USE_NPU)
-  if (cfg.profile_backend() != "ascend" && cfg.profile_backend() != "torch") {
+  if (profile_backend != "ascend" && profile_backend != "torch") {
     LOG(ERROR) << "NPU profiling requires --profile_backend=torch or ascend.";
     return false;
   }
-  const std::string profile_dir = cfg.profile_dir();
-  const bool use_torch = cfg.profile_backend() == "torch";
+  const std::string profile_dir = options_.profile_dir();
+  const bool use_torch = profile_backend == "torch";
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule(
@@ -1132,11 +1178,11 @@ bool WorkerImpl::start_profile() {
       });
   return std::move(future).get();
 #elif defined(USE_CUDA)
-  if (cfg.profile_backend() == "cuda") {
+  if (profile_backend == "cuda") {
     // Capture-range only; requires the server to run under nsys.
     return CudaProfiler::get_instance().start();
   }
-  LOG(ERROR) << "Unsupported CUDA profiling backend: " << cfg.profile_backend();
+  LOG(ERROR) << "Unsupported CUDA profiling backend: " << profile_backend;
   return false;
 #elif defined(USE_DCU) || defined(USE_MUSA)
   // Default "torch" backend records in-process via Kineto. CPU-op capture uses
@@ -1155,14 +1201,14 @@ bool WorkerImpl::start_profile() {
 }
 
 bool WorkerImpl::stop_profile() {
-  const auto& cfg = ProfileConfig::get_instance();
-  LOG(INFO) << "Stopping profiling with backend: " << cfg.profile_backend();
+  const std::string& profile_backend = options_.profile_backend();
+  LOG(INFO) << "Stopping profiling with backend: " << profile_backend;
 #if defined(USE_NPU)
-  if (cfg.profile_backend() != "ascend" && cfg.profile_backend() != "torch") {
+  if (profile_backend != "ascend" && profile_backend != "torch") {
     LOG(ERROR) << "NPU profiling requires --profile_backend=torch or ascend.";
     return false;
   }
-  const bool use_torch = cfg.profile_backend() == "torch";
+  const bool use_torch = profile_backend == "torch";
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule(
@@ -1177,13 +1223,13 @@ bool WorkerImpl::stop_profile() {
       });
   return std::move(future).get();
 #elif defined(USE_CUDA)
-  if (cfg.profile_backend() == "cuda") {
+  if (profile_backend == "cuda") {
     return CudaProfiler::get_instance().stop();
   }
-  LOG(ERROR) << "Unsupported CUDA profiling backend: " << cfg.profile_backend();
+  LOG(ERROR) << "Unsupported CUDA profiling backend: " << profile_backend;
   return false;
 #elif defined(USE_DCU) || defined(USE_MUSA)
-  const std::string profile_dir = cfg.profile_dir();
+  const std::string profile_dir = options_.profile_dir();
   const int32_t rank = parallel_args_.rank();
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
@@ -1209,40 +1255,23 @@ bool WorkerImpl::wakeup(const WakeupOptions& options) {
 #endif
     }
 
-    return wakeup_local(options);
+    if (options.master_status == MasterStatus::LIGHT_SLEEP) {
+      model_->reload_model_weights();
+    } else if (options.master_status == MasterStatus::DEEP_SLEEP) {
+      load_model(
+          ModelLoader::create(context_.get_model_path(), options_.backend()));
+    }
+    return true;
   });
-}
-
-bool WorkerImpl::wakeup_local(const WakeupOptions& options) {
-  if (options.master_status == MasterStatus::LIGHT_SLEEP) {
-    model()->reload_model_weights();
-
-  } else if (options.master_status == MasterStatus::DEEP_SLEEP) {
-    auto model_loader = create_model_loader(model_weights_path_);
-    this->load_model(std::move(model_loader));
-  }
-  return true;
 }
 
 #if defined(USE_NPU)
 bool WorkerImpl::wakeup_from_remote_weights(const WakeupOptions& options) {
-  // Prefer segment-based transfer if available, fallback to legacy offsets.
-
-  bool use_segments = !options.src_weight_segments.empty();
-  if (use_segments) {
-    if (options.src_weight_segments.size() != options.remote_addrs.size()) {
-      LOG(ERROR) << "remote_addrs and src_weight_segments size mismatch: "
-                 << options.remote_addrs.size() << " vs "
-                 << options.src_weight_segments.size();
-      return false;
-    }
-  } else {
-    // Legacy single-offset mode (backward compatibility).
-    if (options.src_weight_segments.empty() &&
-        options.remote_addrs.size() > 0) {
-      LOG(ERROR) << "No weight segments provided for remote wakeup";
-      return false;
-    }
+  if (options.src_weight_segments.size() != options.remote_addrs.size()) {
+    LOG(ERROR) << "remote_addrs and src_weight_segments size mismatch: "
+               << options.remote_addrs.size() << " vs "
+               << options.src_weight_segments.size();
+    return false;
   }
 
   auto& memory_resources = WorkerMemoryResources::get_instance();
@@ -1287,7 +1316,7 @@ bool WorkerImpl::wakeup_from_remote_weights(const WakeupOptions& options) {
     }
   }
 
-  model()->reload_model_weights_from_device();
+  model_->reload_model_weights_from_device();
   return true;
 }
 #endif
@@ -1296,55 +1325,32 @@ bool WorkerImpl::wakeup_from_remote_weights(const WakeupOptions& options) {
 bool WorkerImpl::init_model(const std::string& model_weights_path,
                             int32_t random_seed,
                             MasterStatus master_status) {
-  return residency_state_.initialize(
-      master_status, [this, &model_weights_path, random_seed, master_status]() {
-        ::xllm::ExecutionConfig::get_instance().random_seed(random_seed);
-        device_.set_seed(random_seed);
-        auto loader = create_model_loader(model_weights_path);
-        auto tokenizer = load_tokenizer(*loader);
-        auto context = load_model_config(loader->model_args(),
-                                         loader->quant_args(),
-                                         options_.num_speculative_tokens(),
-                                         tokenizer.get());
-        return init_model_impl(std::move(loader),
-                               std::move(context),
-                               std::move(tokenizer),
-                               master_status);
-      });
-}
-
-bool WorkerImpl::init_model(std::unique_ptr<ModelLoader> loader,
-                            ModelContext context,
-                            std::unique_ptr<Tokenizer> tokenizer,
-                            int32_t random_seed,
-                            MasterStatus master_status) {
-  return residency_state_.initialize(master_status, [&]() {
-    ::xllm::ExecutionConfig::get_instance().random_seed(random_seed);
-    device_.set_seed(random_seed);
-    return init_model_impl(std::move(loader),
-                           std::move(context),
-                           std::move(tokenizer),
-                           master_status);
+  return residency_state_.initialize(master_status, [&] {
+    return init_model_impl(model_weights_path, random_seed, master_status);
   });
 }
 
-std::unique_ptr<Tokenizer> WorkerImpl::load_tokenizer(
-    const ModelLoader& loader) {
-  auto tokenizer = loader.tokenizer();
-  CHECK(tokenizer != nullptr);
-  return tokenizer;
-}
-
-ModelContext WorkerImpl::load_model_config(ModelArgs args,
-                                           const QuantArgs& quant_args,
-                                           int32_t num_speculative_tokens,
-                                           Tokenizer* tokenizer) {
+bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
+                                 int32_t random_seed,
+                                 MasterStatus master_status) {
+  const bool is_draft = options_.is_draft_engine();
+  ModelArgsAdapter adapt_args;
+  if (is_draft) {
+    adapt_args = build_draft_model_args_adapter(
+        options_.speculative_algorithm(), options_.model_impl());
+  } else if (options_.num_speculative_tokens() > 0) {
+    adapt_args = build_target_model_args_adapter(
+        options_.speculative_algorithm(), options_.draft_model_path());
+  }
+  auto model_loader = ModelLoader::create(
+      model_weights_path, options_.backend(), std::move(adapt_args));
+  ModelArgs args = model_loader->model_args();
+  options_.validate(args.model_type(), parallel_args_);
   validate_shared_kv_cache_config(args, options_, parallel_args_);
+  device_.set_seed(random_seed);
+  auto tokenizer = is_draft ? nullptr : model_loader->tokenizer();
   const bool embedding_mode = options_.task_type() == "embed";
   args.embedding_mode(embedding_mode);
-  if (embedding_mode && !args.layers_to_capture().empty()) {
-    options_.enable_graph_aux_hidden_states(true);
-  }
   torch::ScalarType dtype = util::parse_dtype(args.dtype(), device_);
 
   if (tokenizer) {
@@ -1361,11 +1367,31 @@ ModelContext WorkerImpl::load_model_config(ModelArgs args,
                    << tokenizer_vocab_size << ", model: " << model_vocab_size;
     }
   }
+  if (options_.num_speculative_tokens() > 0 && !is_draft &&
+      SpeculativeConfig::is_block_diffusion_algorithm(
+          options_.speculative_algorithm())) {
+    apply_block_diffusion_target_config(args,
+                                        options_.draft_model_path().value());
+  }
+  if (embedding_mode && !args.layers_to_capture().empty()) {
+    options_.enable_graph_aux_hidden_states(/*value=*/true);
+  }
   // create model context
   auto tensor_options = torch::dtype(dtype).device(device_);
   ModelContext context(
-      parallel_args_, args, quant_args, tensor_options, num_speculative_tokens);
-  context.set_model_impl(ModelConfig::get_instance().model_impl());
+      parallel_args_,
+      args,
+      model_loader->quant_args(),
+      tensor_options,
+      options_.num_speculative_tokens(),
+      options_.enable_chunked_prefill(),
+      ModelBatchLimits{.max_tokens_per_batch = options_.max_tokens_per_batch(),
+                       .max_seqs_per_batch = options_.max_seqs_per_batch()},
+      options_.enable_fia_decode(),
+      is_draft,
+      options_.speculative_algorithm());
+  context.set_model_impl(options_.model_impl());
+  context.set_enable_dsa_multi_stream(options_.enable_dsa_multi_stream());
   context.set_extension_impl(options_.extension_impl());
   context.set_model_id(options_.model_id());
   FlashComm1Options flash_comm1_options;
@@ -1375,15 +1401,7 @@ ModelContext WorkerImpl::load_model_config(ModelArgs args,
   flash_comm1_options.enable_mmrs_fusion = options_.enable_mmrs_fusion();
   flash_comm1_options.mmrs_comm_mode = options_.mmrs_comm_mode();
   context.set_flash_comm1_options(flash_comm1_options);
-
-  return context;
-}
-
-bool WorkerImpl::init_model_impl(std::unique_ptr<ModelLoader> model_loader,
-                                 ModelContext context,
-                                 std::unique_ptr<Tokenizer> tokenizer,
-                                 MasterStatus master_status) {
-  model_weights_path_ = model_loader->model_weights_path();
+  context.set_model_path(model_loader->model_weights_path());
   context_ = std::move(context);
   parallel_args_ = context_.get_parallel_args();
   dtype_ = context_.get_tensor_options().dtype().toScalarType();
@@ -1430,6 +1448,73 @@ bool WorkerImpl::init_model_impl(std::unique_ptr<ModelLoader> model_loader,
   return true;
 }
 
+torch::Tensor WorkerImpl::compute_logits(
+    const ModelOutput& model_output,
+    const SamplingParameters& sampling_params,
+    const ParallelInput& parallel,
+    bool return_selected_hidden,
+    torch::Tensor& indices,
+    torch::Tensor& selected_hidden) {
+  if (sampling_params.num_sample_seqs() == 0) {
+    return {};
+  }
+  const auto& hidden_states = model_output.hidden_states;
+  indices = remap_logits_indices(
+      sampling_params.logits_indices(), parallel, hidden_states);
+  if (indices.device() != hidden_states.device()) {
+    indices =
+        indices.to(hidden_states.device(), /*non_blocking=*/false).contiguous();
+  }
+  const bool reuse_lm_head_hidden = options_.num_speculative_tokens() > 0 &&
+                                    !model_output.aux_hidden_states.defined();
+  if (return_selected_hidden || reuse_lm_head_hidden) {
+    torch::Tensor logits =
+        model_->logits(hidden_states, indices, selected_hidden);
+    if (!selected_hidden.defined()) {
+      // The model may implement only the two-argument logits overload.
+      // Gather in selection order, including permutations with equal counts.
+      selected_hidden = hidden_states.index_select(
+          /*dim=*/0, indices.to(torch::kLong));
+    }
+    return logits;
+  }
+  return model_->logits(hidden_states, indices);
+}
+
+void WorkerImpl::set_hidden_states_for_drafter(
+    SampleOutput& sample_output,
+    const ModelOutput& model_output,
+    const torch::Tensor& logits_indices,
+    const torch::Tensor& lm_head_hidden,
+    const BatchInputMeta& meta) const {
+  const bool is_target_prefill_or_verify =
+      !options_.is_draft_engine() &&
+      (!meta.batch_forward_type.is_decode() || meta.q_max_seq_len > 1);
+  const bool has_aux = model_output.aux_hidden_states.defined();
+  const auto& target_hidden_states =
+      has_aux ? model_output.aux_hidden_states : model_output.hidden_states;
+  torch::Tensor sample_hidden_states;
+  if (logits_indices.defined()) {
+    if (!has_aux) {
+      sample_hidden_states = lm_head_hidden;
+    } else {
+      sample_hidden_states = target_hidden_states.index_select(
+          /*dim=*/0,
+          logits_indices.to(torch::dtype(/*dtype=*/torch::kLong)
+                                .device(target_hidden_states.device())));
+    }
+    CHECK_EQ(sample_hidden_states.dim(), 2);
+    CHECK_EQ(sample_hidden_states.size(/*dim=*/0), logits_indices.numel())
+        << "selected speculative hidden must match logits_indices rows";
+  }
+  if (is_target_prefill_or_verify) {
+    sample_output.embeddings = target_hidden_states;
+    sample_output.selected_embeddings = sample_hidden_states;
+  } else {
+    sample_output.embeddings = sample_hidden_states;
+  }
+}
+
 torch::Tensor WorkerImpl::select_hidden_states_for_embedding(
     const ModelOutput& model_output) const {
   if (context_.get_model_args().layers_to_capture().empty()) {
@@ -1442,14 +1527,14 @@ torch::Tensor WorkerImpl::select_hidden_states_for_embedding(
 }
 
 void WorkerImpl::load_model(std::unique_ptr<ModelLoader> loader) {
-  CHECK(model() != nullptr) << "Model is not initialized.";
+  CHECK(model_ != nullptr) << "Model is not initialized.";
 
-  model()->load_model(std::move(loader));
+  model_->load_model(std::move(loader));
 }
 
 void WorkerImpl::lazy_load_model(std::unique_ptr<ModelLoader> loader) {
-  CHECK(model() != nullptr) << "Model is not initialized.";
-  model()->lazy_load_model(std::move(loader));
+  CHECK(model_ != nullptr) << "Model is not initialized.";
+  model_->lazy_load_model(std::move(loader));
 }
 
 folly::SemiFuture<bool> WorkerImpl::allocate_kv_cache_async(
@@ -1499,7 +1584,7 @@ uint32_t WorkerImpl::transfer_kv_blocks(
     const std::vector<BlockTransferInfo>& block_transfer_info) {
   if (hierarchy_kv_transfer_ != nullptr) {
     if (!block_transfer_info.empty() &&
-        block_transfer_info.front().transfer_type == TransferType::D2H2G) {
+        block_transfer_info.front().transfer_type == TransferType::D2H) {
       // Schedule-overlap can deliver the D2H RPC before the preceding forward
       // task has enqueued its kernels. Queue D2H on the same single-threaded
       // worker executor so it runs after that forward; the hierarchy transfer
@@ -1524,9 +1609,13 @@ uint32_t WorkerImpl::transfer_kv_blocks(
   return 0;
 }
 
-bool WorkerImpl::wait_for_kv_blocks_transfer(uint64_t batch_id) {
-  return hierarchy_kv_transfer_ != nullptr &&
-         hierarchy_kv_transfer_->wait_for_load(batch_id);
+bool WorkerImpl::wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                             bool writeback) {
+  if (!hierarchy_kv_transfer_) {
+    return false;
+  }
+  return writeback ? hierarchy_kv_transfer_->wait_for_writeback(batch_id)
+                   : hierarchy_kv_transfer_->wait_for_load(batch_id);
 }
 
 uint32_t WorkerImpl::transfer_kv_blocks(
@@ -1539,8 +1628,8 @@ uint32_t WorkerImpl::transfer_kv_blocks(
   return 0;
 }
 
-std::shared_ptr<HierarchyKVTransfer>
-WorkerImpl::create_hierarchy_kv_transfer() {
+std::shared_ptr<HierarchyKVTransfer> WorkerImpl::create_hierarchy_kv_transfer(
+    const Stream& producer_stream) {
   CHECK_GT(options_.host_blocks_factor(), 1.0)
       << "Hierarchy KV cache transfer requires Host cache blocks.";
   CHECK_GT(options_.dp_size(), 0u);
@@ -1568,17 +1657,19 @@ WorkerImpl::create_hierarchy_kv_transfer() {
       options_.cp_size() == 1 ? dp_local_rank / kv_split_size
                               : dp_local_rank % (dp_local_size / kv_split_size);
   HierarchyKVTransfer::Options transfer_options;
-  transfer_options.tp_rank(worker_id % tp_size)
+  transfer_options.world_group = parallel_args.process_group_;
+  transfer_options.workers_per_dp(dp_local_size)
+      .tp_rank(worker_id % tp_size)
       .tp_size(tp_size)
       .kv_split_size(kv_split_size)
       .kv_split_rank(parallel_args.kv_split_rank())
       .dp_local_rank(dp_local_rank)
       .kv_replica_rank(kv_replica_rank)
-      .layers(context_.get_model_args().n_layers())
       .host_blocks_factor(options_.host_blocks_factor())
+      .enable_fabric_host_kv(options_.enable_fabric_host_kv())
       .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
-      .enable_mla(options_.enable_mla())
       .enable_kvcache_store(options_.enable_kvcache_store())
+      .store_backend(options_.store_backend())
       .store_protocol(options_.store_protocol())
       .store_rdma_devices(options_.store_rdma_devices())
       .store_master_server_address(options_.store_master_server_address())
@@ -1586,37 +1677,33 @@ WorkerImpl::create_hierarchy_kv_transfer() {
       .store_local_hostname(options_.store_local_hostname())
       .store_namespace(options_.model_id())
       .store_worker_id(worker_id);
-  return std::make_shared<HierarchyKVTransfer>(transfer_options, device_);
+  return std::make_shared<HierarchyKVTransfer>(
+      transfer_options, device_, producer_stream);
 }
 
 void WorkerImpl::bind_hierarchy_kv_transfer(
     std::shared_ptr<HierarchyKVTransfer> transfer,
     HierarchyKVTransfer::CacheRole role,
-    const Stream* producer_stream,
     std::string store_key_component) {
-  CHECK(producer_stream != nullptr) << "Producer stream must not be null.";
   set_hierarchy_kv_transfer(std::move(transfer));
   hierarchy_kv_cache_role_ = role;
-  hierarchy_kv_cache_producer_stream_ = producer_stream;
   hierarchy_kv_cache_store_key_component_ = std::move(store_key_component);
 }
 
-void WorkerImpl::register_hierarchy_kv_cache(
-    HierarchyKVTransfer& transfer,
-    HierarchyKVTransfer::CacheRole role,
-    const Stream* producer_stream) {
+void WorkerImpl::register_hierarchy_kv_cache(HierarchyKVTransfer& transfer) {
   CHECK(hierarchy_kv_transfer_context_.has_value())
       << "Hierarchy KV cache transfer context is not initialized.";
-  CHECK(producer_stream != nullptr) << "Producer stream must not be null.";
-  CHECK(!kv_caches_.empty()) << "kv_caches is not initialized.";
-
   HierarchyKVTransfer::CacheRegistration registration;
-  registration.role = role;
-  registration.enable_mla = context_.get_model_args().enable_mla();
+  registration.role =
+      hierarchy_kv_cache_role_.value_or(HierarchyKVTransfer::CacheRole::TARGET);
   registration.device_kv_caches = &kv_caches_;
   registration.kv_cache_shape = hierarchy_kv_transfer_context_->kv_cache_shape;
   registration.create_options = hierarchy_kv_transfer_context_->create_options;
-  registration.producer_stream = producer_stream;
+  const auto& parallel = context_.get_parallel_args();
+  const int32_t tp_size =
+      parallel.world_size() / parallel.dp_size() / parallel.cp_size();
+  registration.tensor_layout =
+      cache_layout_->tensor_layout_context(parallel.rank() % tp_size, tp_size);
   registration.store_key_component = hierarchy_kv_cache_store_key_component_;
 
   transfer.register_cache(std::move(registration));
@@ -1638,51 +1725,32 @@ std::shared_ptr<HierarchyKVTransfer> WorkerImpl::get_hierarchy_kv_transfer()
 void WorkerImpl::clear_hierarchy_kv_transfer() {
   hierarchy_kv_transfer_.reset();
   hierarchy_kv_cache_role_.reset();
-  hierarchy_kv_cache_producer_stream_ = nullptr;
   hierarchy_kv_cache_store_key_component_.clear();
 }
 
-void WorkerImpl::set_hierarchy_layer_synchronizer(
-    LlmModelParams& input_params) {
+template <typename Params>
+void WorkerImpl::set_hierarchy_layer_synchronizer(Params& input_params) {
   CHECK(!input_params.meta.requires_host_restore ||
         hierarchy_kv_transfer_ != nullptr)
       << "Missing Host restore manager at batch_id="
       << input_params.meta.batch_id;
   if (hierarchy_kv_transfer_ != nullptr) {
-    ModelParamsView execution_params(input_params);
-    hierarchy_kv_transfer_->set_layer_synchronizer(execution_params);
+    hierarchy_kv_transfer_->bind_load_synchronizer(
+        input_params,
+        hierarchy_kv_cache_role_.value_or(
+            HierarchyKVTransfer::CacheRole::TARGET));
   }
 }
 
-std::vector<uint8_t> WorkerImpl::prefetch_kv_blocks(
+StoreKeyHits WorkerImpl::prefetch_kv_blocks(
     Slice<BlockTransferInfo>& block_transfer_info) {
   if (hierarchy_kv_transfer_ == nullptr) {
-    return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/0);
+    return folly::makeUnexpected(
+        std::string("Store prefetch has no Host cache"));
   }
   return hierarchy_kv_transfer_->prefetch_kv_blocks(block_transfer_info);
 }
 
-// hierarchy temporarily disabled during the block-manager refactor
-// void WorkerImpl::init_hierarchy_kv_transfer() {
-//   if (options_.host_blocks_factor() > 1 || options_.enable_kvcache_store()) {
-//     HierarchyKVTransfer::Options transfer_options;
-//     transfer_options
-//         .tp_rank(options_.dp_size() > 1
-//                      ? options_.node_rank() % options_.dp_size()
-//                      : options_.node_rank())
-//         .layers(context_.get_model_args().n_layers())
-//         .host_blocks_factor(options_.host_blocks_factor())
-//         .layers_wise_copy_batchs(options_.layers_wise_copy_batchs())
-//         .enable_kvcache_store(options_.enable_kvcache_store())
-//         .store_protocol(options_.store_protocol())
-//         .store_master_server_address(options_.store_master_server_address())
-//         .store_metadata_server(options_.store_metadata_server())
-//         .store_local_hostname(options_.store_local_hostname());
-//     hierarchy_kv_transfer_ =
-//     std::make_unique<HierarchyKVTransfer>(
-//         transfer_options, device_, &kv_caches_);
-//   }
-// }
 void WorkerImpl::init_hierarchy_kv_transfer(
     const KVCacheShape& kv_cache_shape,
     const KVCacheCreateOptions& kv_cache_create_options) {
@@ -1690,36 +1758,25 @@ void WorkerImpl::init_hierarchy_kv_transfer(
       << "Hierarchy KV cache transfer context is already initialized.";
   hierarchy_kv_transfer_context_.emplace(
       HierarchyKVTransferContext{kv_cache_shape, kv_cache_create_options});
-  if (options_.enable_kvcache_store()) {
-    CHECK_GT(options_.host_blocks_factor(), 1.0)
-        << "KV cache Store requires Host cache blocks.";
-  }
   if (options_.host_blocks_factor() <= 1.0) {
     return;
   }
 
   if (hierarchy_kv_transfer_ == nullptr) {
     std::shared_ptr<HierarchyKVTransfer> transfer =
-        create_hierarchy_kv_transfer();
-    register_hierarchy_kv_cache(*transfer,
-                                HierarchyKVTransfer::CacheRole::TARGET,
-                                compute_stream_.get());
-    CHECK(transfer->finalize_registration());
+        create_hierarchy_kv_transfer(*compute_stream_);
+    register_hierarchy_kv_cache(*transfer);
+    transfer->finalize_registration();
     set_hierarchy_kv_transfer(std::move(transfer));
     return;
   }
 
   CHECK(hierarchy_kv_cache_role_.has_value())
       << "Pre-bound hierarchy KV cache transfer is missing a cache role.";
-  CHECK(hierarchy_kv_cache_producer_stream_ != nullptr)
-      << "Pre-bound hierarchy KV cache transfer is missing a producer stream.";
-  register_hierarchy_kv_cache(*hierarchy_kv_transfer_,
-                              hierarchy_kv_cache_role_.value(),
-                              hierarchy_kv_cache_producer_stream_);
+  register_hierarchy_kv_cache(*hierarchy_kv_transfer_);
 }
 #if defined(USE_NPU)
-void WorkerImpl::prepare_mla_prefixcache_inputs(
-    const ModelParamsView& input_params) {
+void WorkerImpl::prepare_mla_prefixcache_inputs(ModelParams& input_params) {
   const bool has_prefixcache_metadata =
       input_params.meta.num_sequences > 0 &&
       input_params.attention.device.kv_cache_tokens_nums.defined() &&
@@ -1766,52 +1823,15 @@ void WorkerImpl::prepare_mla_prefixcache_inputs(
 #endif
 
 folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
-    const LlmForwardInput& input) {
+    const ForwardInput& input) {
   return step_async_impl(input);
 }
 
-folly::SemiFuture<std::optional<ForwardOutput>> WorkerImpl::step_async(
-    const VlmForwardInput& input) {
-  return step_async_impl(input);
-}
-
-std::optional<ForwardOutput> WorkerImpl::step(
-    const LlmForwardInput& /*input*/) {
-  LOG(FATAL) << "LLM input requires an LLM worker";
+std::optional<ForwardOutput> WorkerImpl::step(const ForwardInput& /*input*/) {
+  LOG(FATAL) << "ForwardInput is not supported by this worker";
   return std::nullopt;
 }
 
-std::optional<ForwardOutput> WorkerImpl::step(
-    const VlmForwardInput& /*input*/) {
-  LOG(FATAL) << "VLM input requires a VLM worker";
-  return std::nullopt;
-}
-
-std::optional<ForwardOutput> WorkerImpl::execute_no_sync_on_stream(
-    const VlmForwardInput& /*input*/,
-    Stream& /*compute_stream*/,
-    ForwardCompletion /*completion*/,
-    const std::function<void()>& /*prepare_sampling*/) {
-  LOG(FATAL) << "execute_no_sync_on_stream is not supported by this worker";
-  return std::nullopt;
-}
-
-std::optional<ForwardOutput> WorkerImpl::step_for_schedule_overlap(
-    const VlmForwardInput& input,
-    const std::function<void()>& prepare_sampling) {
-  return step_for_schedule_overlap_impl(input, prepare_sampling);
-}
-
-void WorkerImpl::set_hierarchy_layer_synchronizer(
-    VlmModelParams& input_params) {
-  CHECK(!input_params.meta.requires_host_restore ||
-        hierarchy_kv_transfer_ != nullptr)
-      << "Missing Host restore manager at batch_id="
-      << input_params.meta.batch_id;
-  if (hierarchy_kv_transfer_ != nullptr) {
-    ModelParamsView execution_params(input_params);
-    hierarchy_kv_transfer_->set_layer_synchronizer(execution_params);
-  }
-}
+template void WorkerImpl::set_hierarchy_layer_synchronizer(ModelParams&);
 
 }  // namespace xllm

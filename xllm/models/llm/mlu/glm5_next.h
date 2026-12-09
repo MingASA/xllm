@@ -27,7 +27,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/model/model_output.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/kernels/mlu/chunk_kda.h"
 #include "core/kernels/mlu/mlu_ops_api.h"
@@ -78,7 +78,7 @@ class Glm5NextModelImpl final
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) override {
+                      const ModelParams& input_params) override {
     torch::NoGradGuard no_grad;
     CHECK_EQ(kv_caches.size(), layers_.size())
         << "GLM5-Next requires one layer-specific cache object per layer.";
@@ -101,7 +101,7 @@ class Glm5NextModelImpl final
     CHECK(hidden_states.dim() == 3 && hidden_states.size(1) == hc_mult_)
         << "GLM5-Next expects [tokens, hc_mult, hidden] input embeddings.";
 
-    auto modified_input_params = input_params.clone().view();
+    auto modified_input_params = input_params.clone();
     std::vector<int32_t>& dp_token_nums =
         modified_input_params.parallel.dp_global_token_nums;
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
@@ -134,7 +134,7 @@ class Glm5NextModelImpl final
     std::optional<torch::Tensor> residual;
     layer::DsaTopkRelay topk_relay;
     for (size_t layer_id = 0; layer_id < layers_.size(); ++layer_id) {
-      if (!modified_input_params.synchronize_layer(
+      if (!modified_input_params.parallel.synchronize_layer(
               static_cast<uint32_t>(layer_id))) {
         return ModelOutput();
       }
@@ -191,7 +191,7 @@ class Glm5NextForCausalLMImpl final
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
-                                      ModelParamsView& params) override {
+                                      ModelParams& params) override {
     auto* graph_state = dynamic_cast<Glm5NextGraphMetadataState*>(state);
     CHECK(graph_state != nullptr) << "GLM5 requires per-graph metadata state";
     graph_state->prepare(positions, params);

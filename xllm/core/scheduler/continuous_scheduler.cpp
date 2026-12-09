@@ -24,16 +24,17 @@ limitations under the License.
 #include <chrono>
 #include <cstdint>
 #include <iterator>
-#include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
+#include "core/common/metrics.h"
+#include "core/common/scheduler_task_queue.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
 #include "core/distributed_runtime/engine.h"
 #include "core/distributed_runtime/model_residency_coordinator.h"
 #include "core/framework/batch/batch_factory.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/request/priority_comparator.h"
@@ -80,8 +81,21 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
   CHECK(step_callback_);
   CHECK(result_callback_);
 
-  kv_cache_manager_ = resource_engine_->block_manager_pool();
+  int64_t reserved_tokens = options_.num_speculative_tokens();
+  if (options_.enable_schedule_overlap()) {
+    const bool reserve_bonus_token =
+        reserved_tokens > 0 &&
+        SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm());
+    reserved_tokens = reserved_tokens * 2 + reserve_bonus_token;
+    CHECK(std::in_range<int32_t>(reserved_tokens))
+        << "Speculative token budget overflows with schedule overlap.";
+  }
+  min_speculative_tokens_required_ = static_cast<int32_t>(reserved_tokens);
+
+  kv_cache_manager_ = resource_engine_->kv_cache_manager();
   CHECK(kv_cache_manager_ != nullptr);
+  scheduler_tasks_ = kv_cache_manager_->scheduler_tasks();
+  scheduler_tasks_->set_wakeup([notifier = notifier_] { notifier->notify(); });
   if (kv_cache_manager_->has_storage_prefetch()) {
     kv_cache_prefetcher_ = std::make_unique<KVCachePrefetcher>(
         *kv_cache_manager_,
@@ -97,14 +111,14 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
                                          options_.num_speculative_tokens(),
                                          options_.enable_disagg_pd());
 
-  enable_prefix_cache_ =
-      ::xllm::KVCacheConfig::get_instance().enable_prefix_cache();
-  enable_in_batch_prefix_cache_ =
-      enable_prefix_cache_ &&
-      ::xllm::KVCacheConfig::get_instance().enable_in_batch_prefix_cache();
-
   ProfileManager::Options profile_manager_options;
-  profile_manager_options.dp_size(options.dp_size())
+  profile_manager_options.model_id(options.model_id())
+      .model_impl(options.model_impl())
+      .enable_graph(options.enable_graph())
+      .disable_graph_warmup(options.disable_graph_warmup())
+      .enable_fia_decode(options.enable_fia_decode())
+      .enable_disagg_pd(options.enable_disagg_pd())
+      .dp_size(options.dp_size())
       .enable_dp_fair_token_budget(options.enable_dp_fair_token_budget())
       .enable_chunked_prefill(options.enable_chunked_prefill())
       .max_tokens_per_chunk_for_prefill(
@@ -116,9 +130,10 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
       .enable_profile_kv_blocks(options.enable_profile_kv_blocks())
       .max_tokens_per_batch(options.max_tokens_per_batch())
       .max_seqs_per_batch(options.max_seqs_per_batch())
+      .max_concurrent_requests(options.max_concurrent_requests())
       .max_global_tpot_ms(options.max_global_tpot_ms())
       .max_global_ttft_ms(options.max_global_ttft_ms())
-      .instance_role(options.instance_role().value_or(InstanceRole::DEFAULT))
+      .instance_role(options.instance_role())
       .enable_profile_token_budget(options.enable_profile_token_budget());
   profile_manager_ = std::unique_ptr<ProfileManager>(
       new ProfileManager(resource_engine_,
@@ -133,6 +148,7 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
   cancel_request_queue_ = std::make_shared<CancelRequestQueue>();
   output_dispatcher_ = std::make_unique<RequestOutputDispatcher>(
       resource_engine_->tokenizer(),
+      options_.num_response_handling_threads(),
       options_.enable_service_routing(),
       options_.disable_log_stats(),
       [cancel_request_queue = cancel_request_queue_,
@@ -152,7 +168,7 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
         [this](xllm_service::proto::HeartbeatRequest& request) {
           populate_heartbeat_request(request, !options_.enable_disagg_pd());
         });
-    if (::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache() &&
+    if (kv_cache_manager_->uses_virtual_memory() &&
         !options_.enable_disagg_pd()) {
       CHECK(distributed_worker_manager_ != nullptr);
       distributed_worker_manager_->get_cache_info(instance_info_.cluster_ids,
@@ -162,33 +178,16 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
   }
 
   instance_info_.name = options_.instance_name().value_or("");
-  instance_info_.type = options_.instance_role().value().to_string();
+  instance_info_.type = options_.instance_role().to_string();
   instance_info_.dp_size = options.dp_size();
   instance_info_.kv_split_size = options_.kv_split_size();
-
-  const int32_t num_speculative_tokens = options_.num_speculative_tokens();
-  if (options_.enable_schedule_overlap()) {
-    const bool reserve_bonus_token =
-        num_speculative_tokens > 0 &&
-        SpeculativeConfig::is_mtp_algorithm(
-            SpeculativeConfig::get_instance().speculative_algorithm());
-    if (reserve_bonus_token) {
-      CHECK_LE(num_speculative_tokens,
-               (std::numeric_limits<int32_t>::max() - 1) / 2);
-    }
-    // MTP needs N pending tokens and N+1 next-draft tokens for the bonus.
-    min_speculative_tokens_required_ =
-        num_speculative_tokens * 2 + static_cast<int32_t>(reserve_bonus_token);
-  } else {
-    min_speculative_tokens_required_ = num_speculative_tokens;
-  }
 }
 
 void ContinuousSchedulerBase::populate_heartbeat_request(
     xllm_service::proto::HeartbeatRequest& request,
     bool include_virtual_memory_info) {
   request.mutable_load_metrics()->set_gpu_cache_usage_perc(
-      resource_engine_->block_manager_pool()->get_gpu_cache_usage_perc());
+      kv_cache_manager_->average_cache_utilization());
   request.mutable_load_metrics()->set_waiting_requests_num(
       get_waiting_requests_num());
 
@@ -205,7 +204,7 @@ void ContinuousSchedulerBase::populate_heartbeat_request(
   }
 
   if (include_virtual_memory_info && model_residency_coordinator_ != nullptr &&
-      ::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache()) {
+      kv_cache_manager_->uses_virtual_memory()) {
     std::vector<size_t> worker_free_phy_pages;
     std::unordered_map<std::string, std::vector<WeightSegment>>
         model_weight_segments;
@@ -230,6 +229,7 @@ void ContinuousSchedulerBase::populate_heartbeat_request(
 
 ContinuousSchedulerBase::~ContinuousSchedulerBase() {
   notifier_->request_stop();
+  scheduler_tasks_->set_wakeup({});
 
   if (xservice_client_ != nullptr) {
     xservice_client_->clear_heartbeat_callback(
@@ -238,8 +238,21 @@ ContinuousSchedulerBase::~ContinuousSchedulerBase() {
 
   if (kv_cache_prefetcher_ != nullptr) {
     kv_cache_prefetcher_->shutdown();
+  } else if (kv_cache_manager_->supports_host_cache_restore()) {
+    kv_cache_manager_->shutdown_storage_prefetch();
+    scheduler_tasks_->run_ready();
   }
+  drain_pending_forward();
   running_requests_.clear();
+}
+
+void ContinuousSchedulerBase::drain_pending_forward() {
+  if (pending_step_.has_value()) {
+    // Worker acceptance precedes device completion under schedule overlap.
+    // Drain the result before releasing the pending batch's cache leases.
+    result_callback_(pending_step_->batches);
+    pending_step_.reset();
+  }
 }
 
 bool ContinuousSchedulerBase::add_request(std::shared_ptr<Request>& request) {
@@ -302,28 +315,15 @@ void ContinuousSchedulerBase::create_queues(const Options& options) {
   }
 }
 
-void ContinuousSchedulerBase::clear_mtp_bootstrap(Request* request) {
-  if (!options_.enable_disagg_pd() || options_.num_speculative_tokens() <= 0 ||
-      request == nullptr || request->sequences().empty()) {
-    return;
-  }
-  Sequence* sequence = request->sequences()[0].get();
-  if (sequence == nullptr) {
-    return;
-  }
-  sequence->clear_mtp_bootstrap_embedding();
-}
-
 void ContinuousSchedulerBase::drain_decode_restore_waiting(
     std::vector<std::shared_ptr<Request>>& finished) {
   const absl::Time now = absl::Now();
   for (auto it = decode_restore_waiting_.begin();
        it != decode_restore_waiting_.end();) {
     std::shared_ptr<Request>& request = it->request;
-    CHECK(request != nullptr);
     request->update_connection_status();
     if (request->finished() || request->cancelled()) {
-      clear_mtp_bootstrap(request.get());
+      clear_mtp_bootstrap(*request, options_);
       kv_cache_manager_->deallocate(request.get());
       finished.emplace_back(request);
       it = decode_restore_waiting_.erase(it);
@@ -334,7 +334,7 @@ void ContinuousSchedulerBase::drain_decode_restore_waiting(
       continue;
     }
 
-    clear_mtp_bootstrap(request.get());
+    clear_mtp_bootstrap(*request, options_);
     kv_cache_manager_->deallocate(request.get());
     output_dispatcher_->process_failed_request(
         request,
@@ -345,10 +345,11 @@ void ContinuousSchedulerBase::drain_decode_restore_waiting(
 
 BatchGroup ContinuousSchedulerBase::prepare_batch() {
   Timer timer;
-  drain_request_releases();
+  scheduler_tasks_->run_ready();
   if (kv_cache_prefetcher_ != nullptr) {
     kv_cache_prefetcher_->drain();
   }
+  kv_cache_manager_->begin_prefix_batch();
   auto state = make_state();
 
   // Common phases (strategy-independent)
@@ -366,11 +367,10 @@ BatchGroup ContinuousSchedulerBase::prepare_batch() {
   budget.latency_budget = options_.max_global_tpot_ms();
   budget.num_preempted_requests = 0;
   if (options_.enable_dp_fair_token_budget() && options_.dp_size() > 1 &&
-      options_.instance_role().has_value() &&
-      options_.instance_role().value() == InstanceRole::PREFILL) {
+      options_.instance_role() == InstanceRole::PREFILL) {
     const int32_t dp_size = options_.dp_size();
     int64_t per_group_cap = prefill_policy_.per_dp_group(
-        options_.dp_size(), options_.instance_role().value());
+        options_.dp_size(), options_.instance_role());
     per_group_cap =
         std::min(std::max<int64_t>(1, per_group_cap),
                  static_cast<int64_t>(budget.remaining_token_budget));
@@ -394,11 +394,9 @@ BatchGroup ContinuousSchedulerBase::prepare_batch() {
       batches.begin(), batches.end(), [](const Batch& b) { return b.empty(); });
   if (!is_batches_empty) {
     COUNTER_ADD(scheduling_latency_seconds, timer.elapsed_seconds());
-    kv_cache_manager_->transfer_blocks(batches);
-  } else {
-    kv_cache_manager_->transfer_blocks();
   }
 
+  kv_cache_manager_->bind_prefix_batch(batches);
   policy_->report_metrics(
       state, timer.elapsed_seconds(), budget.num_preempted_requests);
   return batches;
@@ -421,14 +419,13 @@ SchedulerState ContinuousSchedulerBase::make_state() {
       .last_step_prefill = last_step_prefill_,
       .options = options_,
       .min_speculative_tokens_required = min_speculative_tokens_required_,
-      .enable_prefix_cache = enable_prefix_cache_,
+      .enable_prefix_cache = options_.enable_prefix_cache(),
       .release_failed_request =
           [this](const std::shared_ptr<Request>& request) {
             release_failed_request(request);
           },
       .has_pending_vmm_batch =
-          KVCacheConfig::get_instance().enable_vmm_kvcache() &&
-          pending_step_.has_value(),
+          kv_cache_manager_->uses_virtual_memory() && pending_step_.has_value(),
   };
 }
 

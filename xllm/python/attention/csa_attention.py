@@ -48,10 +48,7 @@ from xllm.python.attention.dsa_metadata import (
     DsaMetadataBuilder,
     build_cache_specs,
 )
-from xllm.python.model_executor.forward_context import (
-    get_forward_context,
-    get_forward_context_or_none,
-)
+from xllm.python.model_executor.forward_context import get_forward_context
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import AttentionMetadata
@@ -64,9 +61,6 @@ SLIDING_ATTENTION = "sliding_attention"
 COMPRESSED_SPARSE_ATTENTION = "compressed_sparse_attention"
 HEAVILY_COMPRESSED_ATTENTION = "heavily_compressed_attention"
 
-# Sparse mask modes used by C++ DSAttentionImpl (rightDownCausal variants).
-_MASK_MODE_RIGHT_DOWN_CAUSAL = 3
-_MASK_MODE_COMPRESS = 4
 _ATTENTION_TYPE_BY_COMPRESS_RATIO = {
     1: SLIDING_ATTENTION,
     4: COMPRESSED_SPARSE_ATTENTION,
@@ -106,60 +100,30 @@ class DsaAttentionBackend(AttentionBackend):
     def __init__(
         self,
         compress_ratios: list[int],
-        window_size: int,
+        sliding_window: int,
         n_layers: int,
         num_heads: int,
-        attn_head_dim: int,
         index_topk: int,
         index_n_heads: int,
         index_head_dim: int,
         rope_head_dim: int,
         device: torch.device,
         dtype: torch.dtype,
-        num_speculative_tokens: int = 0,
-        dspark_use_native_sas: bool = False,
+        max_swa_kv_len: int | None = None,
     ) -> None:
-        self.caches_info, self.group_infos = build_cache_specs(compress_ratios, window_size, n_layers)
+        self.caches_info, self.group_infos = build_cache_specs(compress_ratios, sliding_window, n_layers)
         self._builder = DsaMetadataBuilder(self.caches_info, self.group_infos)
-        self.window_size = window_size
+        self.sliding_window = sliding_window
         self.index_topk = index_topk
         self.index_n_heads = index_n_heads
         self.index_head_dim = index_head_dim
         self.rope_head_dim = rope_head_dim
         self.num_heads = num_heads
-        self.head_dim = attn_head_dim
         self.device = device
         self.dtype = dtype
-        self.scale = attn_head_dim**-0.5
-        self._dspark_swa_location: tuple[int, int, int] | None = None
-        for layer_id, layer_caches in enumerate(self.caches_info):
-            for cache_id, cache_info in enumerate(layer_caches):
-                if cache_info.cache_type == DSA_CACHE_SLIDING_WINDOW:
-                    self._dspark_swa_location = (layer_id, cache_id, cache_info.block_size)
-                    break
-            if self._dspark_swa_location is not None:
-                break
-
         self._kv_caches: list[LayerCache] = []
         self._metadata: AttentionMetadata | None = None
-        # The geometry below is fixed after __init__; resolve the shared C++
-        # gate once per variant so hot paths do not pay a torch.ops dispatch
-        # per layer per step.
-        self._num_speculative_tokens = num_speculative_tokens
-        self._native_sas_by_prefill = {
-            use_prefill: bool(
-                torch.ops.xllm_ops.deepseek_v4_use_native_sas(
-                    num_speculative_tokens, dspark_use_native_sas, use_prefill
-                )
-            )
-            for use_prefill in (False, True)
-        }
-        self._ori_win_left_by_prefill = {
-            use_prefill: int(
-                torch.ops.xllm_ops.deepseek_v4_ori_window_left(window_size, num_speculative_tokens, enabled)
-            )
-            for use_prefill, enabled in self._native_sas_by_prefill.items()
-        }
+        self._max_swa_kv_len = max_swa_kv_len
 
     # -- AttentionBackend interface -----------------------------------------
 
@@ -205,18 +169,18 @@ class DsaAttentionBackend(AttentionBackend):
 
     def prepare_graph_replay(self, metadata: AttentionMetadata) -> None:
         self.prepare(metadata, graph_mode=True)
-        self.refresh_dsa_metadata_for_graph_replay(metadata)
+        persistent = cast("DsaMetadata | None", metadata.dsa_metadata)
+        if persistent is None:
+            raise RuntimeError("ACL graph DSA metadata must be captured before replay")
+        self._copy_graph_dsa_metadata(persistent, self._build_dsa_metadata_for_forward(metadata))
 
-    def reset_forward(self, metadata: AttentionMetadata | None = None) -> None:
+    def reset_forward(self, metadata: AttentionMetadata) -> None:
         """Drop request-owned DSA state before attaching the next request.
 
         The model calls this immediately before attaching its current RoPE
         tables.  Keeping reset separate from :meth:`prepare` preserves the
         required attach-then-build ordering for compressed positions.
         """
-        metadata = self._metadata if metadata is None else metadata
-        if metadata is None:
-            return
         metadata.dsa_metadata = None
         metadata.dsa_positions = None
         metadata.dsa_cos_sin = None
@@ -234,15 +198,8 @@ class DsaAttentionBackend(AttentionBackend):
             if hasattr(self, name):
                 delattr(self, name)
 
-    def prepare_dsa_metadata_for_forward(
-        self,
-        metadata: AttentionMetadata | None = None,
-    ) -> None:
-        """Build compressed-attention metadata in the current model forward."""
-        metadata = self._metadata if metadata is None else metadata
-        assert metadata is not None
-        compressed_metadata = self._build_dsa_metadata_for_forward(metadata)
-        metadata.dsa_metadata = compressed_metadata
+    def prepare_dsa_metadata_for_forward(self, metadata: AttentionMetadata) -> None:
+        metadata.dsa_metadata = self._build_dsa_metadata_for_forward(metadata)
 
     def _build_dsa_metadata_for_forward(
         self,
@@ -286,7 +243,7 @@ class DsaAttentionBackend(AttentionBackend):
                 int(positions.numel()),
                 1,
             )
-            dummy_kv_len = max(self.index_topk, self.window_size, 1)
+            dummy_kv_len = max(self.index_topk, self.sliding_window, 1)
             kv_seq_lens = [dummy_kv_len] * row_count
             q_seq_lens = [1] * row_count
             host_device = kv_seq_lens_host.device if kv_seq_lens_host is not None else torch.device("cpu")
@@ -374,18 +331,6 @@ class DsaAttentionBackend(AttentionBackend):
             )
         return normalized
 
-    def refresh_dsa_metadata_for_graph_replay(
-        self,
-        metadata: AttentionMetadata | None = None,
-    ) -> None:
-        """Refresh dynamic DSA values while preserving graph-captured storage."""
-        metadata = self._metadata if metadata is None else metadata
-        if metadata is None or metadata.dsa_metadata is None:
-            raise RuntimeError("ACL graph DSA metadata must be captured before replay")
-        persistent = metadata.dsa_metadata
-        refreshed = self._build_dsa_metadata_for_forward(metadata)
-        self._copy_graph_dsa_metadata(persistent, refreshed)
-
     @classmethod
     def _copy_graph_dsa_metadata(
         cls,
@@ -438,12 +383,16 @@ class DsaAttentionBackend(AttentionBackend):
                     if copied.get(target_id) != source_id:
                         cls._copy_graph_tensor(target, source, f"{name}[{index}]", pad_value=-1)
                         copied[target_id] = source_id
-        cls._copy_graph_tensor(
-            persistent.explicit_swa_indices,
-            refreshed.explicit_swa_indices,
-            "explicit_swa_indices",
-            pad_value=-1,
-        )
+        for field_name, pad_value in (
+            ("ori_sparse_indices", -1),
+            ("ori_topk_length", 0),
+        ):
+            cls._copy_graph_tensor(
+                getattr(persistent, field_name),
+                getattr(refreshed, field_name),
+                field_name,
+                pad_value=pad_value,
+            )
 
         if persistent.input_rope_by_ratio.keys() != refreshed.input_rope_by_ratio.keys():
             raise RuntimeError("ACL graph DSA RoPE ratio set changed")
@@ -455,7 +404,6 @@ class DsaAttentionBackend(AttentionBackend):
         persistent.seq_lens_q_host = refreshed.seq_lens_q_host
         persistent.max_query_len = refreshed.max_query_len
         persistent.max_seq_len = refreshed.max_seq_len
-        persistent.sparse_metadata_ori_win_left = refreshed.sparse_metadata_ori_win_left
         persistent.is_acl_graph = refreshed.is_acl_graph
         persistent.graph_token_capacity = int(getattr(refreshed, "graph_token_capacity", 0) or 0)
         persistent.precomputed_metadata_inputs = refreshed.precomputed_metadata_inputs
@@ -536,23 +484,16 @@ class DsaAttentionBackend(AttentionBackend):
         # The CP context retains global RoPE pairs before this map is rebuilt for local queries.
         dsa.input_rope_by_ratio = self._build_dsa_rope_metadata(dsa, metadata)
 
-        self._build_precomputed_metadata(
-            dsa,
-            metadata,
-            cu_seqlens_ori_kv_override=cp_context.local_kv_cu_seq_lens.to(device),
-            max_query_len_override=local_q_max,
-            max_seq_len_override=local_kv_max,
-        )
+        self._build_precomputed_metadata(dsa, metadata)
 
     def select_dsa_layer_rope(
         self,
         layer_id: int,
         cos_sin_cache: torch.Tensor,
-        metadata: AttentionMetadata | None = None,
+        metadata: AttentionMetadata,
     ) -> None:
         """Select request-shaped layer RoPE; clear missing ratios to avoid stale tables."""
-        metadata = self._metadata if metadata is None else metadata
-        if metadata is None or metadata.dsa_metadata is None:
+        if metadata.dsa_metadata is None:
             raise RuntimeError("compressed-attention metadata must be prepared before selecting layer RoPE")
         compressed_metadata = metadata.dsa_metadata
         compress_ratio = self._layer_compress_ratio(layer_id)
@@ -568,10 +509,9 @@ class DsaAttentionBackend(AttentionBackend):
     def _populate_compressed_attention_rope(
         self,
         compressed_metadata: DsaMetadata,
-        metadata: AttentionMetadata | None = None,
+        metadata: AttentionMetadata,
     ) -> None:
         """Build request-shaped RoPE tensors for the current forward."""
-        metadata = self._metadata if metadata is None else metadata
         css = getattr(metadata, "dsa_cos_sin", None)
         if compressed_metadata.cos_table is None and css is not None and css.numel() > 0:
             compressed_metadata.cos_table, compressed_metadata.sin_table = self._slice_cos_sin_cache(css)
@@ -694,7 +634,7 @@ class DsaAttentionBackend(AttentionBackend):
                 k,
                 cp_ctx.global_q_cu_seq_lens if cp_enabled else compressed_metadata.actual_seq_lengths_query,
                 ori_block_table,
-                self.window_size,
+                self.sliding_window,
                 cp_ctx.local_kv_cu_seq_lens if cp_enabled else None,
             )
         else:
@@ -740,8 +680,7 @@ class DsaAttentionBackend(AttentionBackend):
         # chunked prefill pass query cu-seqlens, while decode leaves
         # cu_seqlens_ori_kv as std::nullopt. A defined empty tensor selects a
         # different ACL optional-input path and causes small decode drift.
-        use_prefill_attn = is_prefill
-        if use_prefill_attn:
+        if is_prefill:
             # C++ uses the local KV window cumsum under prefill CP, and the
             # query cumsum otherwise. This must match the value baked into the
             # precomputed sparse metadata by build_precomputed_metadata.
@@ -751,22 +690,25 @@ class DsaAttentionBackend(AttentionBackend):
         sinks = getattr(layer, "attn_sink", None) if getattr(layer, "attn_sink_loaded", False) else None
         if sinks is not None:
             sinks = sinks.to(q.device, dtype=torch.float32).contiguous()
-        use_native_sas = self._native_sas_by_prefill[use_prefill_attn]
-        ori_win_left = self._ori_win_left_by_prefill[use_prefill_attn]
-        if compressed_metadata.sparse_metadata_ori_win_left != ori_win_left:
-            raise RuntimeError("DeepSeek-V4 sparse metadata belongs to incompatible model geometry")
-        ori_sparse_indices = None
-        if use_native_sas and compress_ratio == 1:
-            ori_sparse_indices = compressed_metadata.explicit_swa_indices
-            if ori_sparse_indices is None:
-                raise RuntimeError("Native DeepSeek-V4 DSpark requires precomputed SWA indices")
         from xllm.python import kernels
 
+        if compress_ratio == 1 and compressed_metadata.ori_topk_length is not None:
+            return kernels.sparse_flash_mla_swa(
+                q,
+                ori_kv_for_attn,
+                ori_block_table_for_attn,
+                seq_q,
+                seq_kv,
+                compressed_metadata.ori_sparse_indices,
+                compressed_metadata.ori_topk_length,
+                sinks,
+                sparse_meta,
+            )
         out, _lse = kernels.sparse_attn_sharedkv(
             q=q,
             ori_kv=ori_kv_for_attn,
             cmp_kv=cmp_kv if compress_ratio > 1 else None,
-            ori_sparse_indices=ori_sparse_indices,
+            ori_sparse_indices=None,
             cmp_sparse_indices=compress_topk_idxs,
             ori_block_table=ori_block_table_for_attn,
             cmp_block_table=cmp_block_table if compress_ratio > 1 else None,
@@ -781,12 +723,9 @@ class DsaAttentionBackend(AttentionBackend):
             # sparse_attn_sharedkv kernel (C++ :949 passes attn_sink_ when loaded).
             sinks=sinks,
             metadata=sparse_meta,
-            softmax_scale=self.scale,
+            softmax_scale=q.size(-1) ** -0.5,
             cmp_ratio=compress_ratio,
-            ori_mask_mode=_MASK_MODE_COMPRESS,
-            cmp_mask_mode=_MASK_MODE_RIGHT_DOWN_CAUSAL,
-            ori_win_left=ori_win_left,
-            ori_win_right=0,
+            sliding_window=self.sliding_window,
             layout_q="TND",
             layout_kv="PA_ND",
             return_softmax_lse=False,
@@ -841,27 +780,7 @@ class DsaAttentionBackend(AttentionBackend):
     def page_size(self) -> int:
         if self._kv_caches and self._kv_caches[0].swa is not None and self._kv_caches[0].swa.dim() > 1:
             return self._kv_caches[0].swa.size(1)
-        return self.window_size
-
-    # -- model-attached state ----------------------------------------------
-    # The DeepseekV4 model owns the RoPE tables, Hadamard matrix, and the
-    # compressor/indexer callables. It attaches them to the backend before the
-    # first forward so the backend can stage them into the runtime DsaMetadata.
-
-    def attach_rope_tables(
-        self,
-        positions: torch.Tensor,
-        base_cos_sin: torch.Tensor | None,
-        csa_cos_sin: torch.Tensor | None = None,
-        hca_cos_sin: torch.Tensor | None = None,
-        metadata: AttentionMetadata | None = None,
-    ) -> None:
-        metadata = self._metadata if metadata is None else metadata
-        if metadata is not None:
-            metadata.dsa_positions = positions
-            metadata.dsa_cos_sin = base_cos_sin
-            metadata.dsa_c4_cos_sin = csa_cos_sin
-            metadata.dsa_c128_cos_sin = hca_cos_sin
+        return self.sliding_window
 
     def attach_compressor(self, fn) -> None:
         """Attach the CSA/HCA KV compressor callback."""
@@ -911,67 +830,48 @@ class DsaAttentionBackend(AttentionBackend):
             mapping.index_score_state_cache_idx = swa_indices[4]
         return mapping
 
-    def _build_dspark_swa_metadata(self, compressed_metadata: DsaMetadata) -> None:
-        compressed_metadata.explicit_swa_indices = None
-        if not self._native_sas_by_prefill[False]:
-            return
-        if self._dspark_swa_location is None:
-            raise RuntimeError("Native DeepSeek-V4 DSpark requires an SWA block table")
-        layer_id, cache_id, cache_block_size = self._dspark_swa_location
-        if layer_id >= len(compressed_metadata.block_tables):
-            return
-        layer_block_tables = compressed_metadata.block_tables[layer_id]
-        if cache_id >= len(layer_block_tables):
-            return
-        block_table = layer_block_tables[cache_id]
-        if block_table is None or block_table.numel() == 0:
-            return
-        compressed_metadata.explicit_swa_indices = torch.ops.xllm_ops.build_dspark_swa_indices(
-            block_table,
-            compressed_metadata.actual_seq_lengths_query,
-            compressed_metadata.actual_seq_lengths_kv,
-            self.window_size,
-            self._num_speculative_tokens,
-            cache_block_size,
-        )
-
     def _build_precomputed_metadata(
         self,
         compressed_metadata: DsaMetadata,
-        metadata: AttentionMetadata | None = None,
-        cu_seqlens_ori_kv_override: torch.Tensor | None = None,
-        max_query_len_override: int | None = None,
-        max_seq_len_override: int | None = None,
+        metadata: AttentionMetadata,
     ) -> None:
-        """Build the AICPU tiling metadata for each compress ratio present.
-
-        Mirrors the C++ ``build_precomputed_metadata`` step: one
-        ``sparse_attn_sharedkv_metadata`` per ratio, plus one
-        ``quant_lightning_indexer_metadata`` for the qli path.
-        """
         from xllm.python import kernels
 
         seq_q = compressed_metadata.actual_seq_lengths_query
         seq_kv = compressed_metadata.actual_seq_lengths_kv
-        batch_size = int(max(compressed_metadata.actual_seq_lengths_kv.numel(), 1))
-        max_q = compressed_metadata.max_query_len if max_query_len_override is None else max_query_len_override
-        max_kv = compressed_metadata.max_seq_len if max_seq_len_override is None else max_seq_len_override
-        is_prefill = _uses_prefill_attention(metadata) if metadata is not None else False
-        if is_prefill:
-            compressed_metadata.explicit_swa_indices = None
-        else:
-            self._build_dspark_swa_metadata(compressed_metadata)
+        max_q = compressed_metadata.max_query_len
+        max_kv = compressed_metadata.max_seq_len
+        head_dim = cast("torch.Tensor", self._kv_caches[0].swa).size(-1)
+        is_prefill = _uses_prefill_attention(metadata)
+        compressed_metadata.ori_sparse_indices = None
+        compressed_metadata.ori_topk_length = None
+        if (
+            self._max_swa_kv_len is not None
+            and not is_prefill
+            and self.device.type == "npu"
+            and max_q == 1
+            and head_dim == 512
+            and kernels.supports_sparse_flash_mla_swa()
+        ):
+            (
+                compressed_metadata.ori_sparse_indices,
+                compressed_metadata.ori_topk_length,
+                compressed_metadata.c1_metadata,
+            ) = kernels.sparse_flash_mla_swa_metadata(
+                seq_q,
+                seq_kv,
+                compressed_metadata.block_tables[0][0],
+                max_kv,
+                self.num_heads,
+                page_size=self.group_infos[0].block_size,
+                max_swa_kv_len=self._max_swa_kv_len,
+            )
+            return
         empty_int32 = torch.empty(0, dtype=torch.int32, device=self.device)
         cu_seqlens_ori_kv = empty_int32
         if is_prefill:
             cu_seqlens_ori_kv = (
-                cu_seqlens_ori_kv_override
-                if cu_seqlens_ori_kv_override is not None
-                else (
-                    compressed_metadata.kv_cu_seq_lens
-                    if getattr(compressed_metadata, "v4_cp_context", None) is not None
-                    else seq_q
-                )
+                compressed_metadata.kv_cu_seq_lens if compressed_metadata.v4_cp_context is not None else seq_q
             )
         # Metadata kernels enqueue asynchronously. Retain their tensor inputs
         # on the current forward's DsaMetadata, as C++ DSAMetadata does.
@@ -981,13 +881,12 @@ class DsaAttentionBackend(AttentionBackend):
             cu_seqlens_ori_kv,
             empty_int32,
         )
-        ori_win_left = self._ori_win_left_by_prefill[is_prefill]
-        compressed_metadata.sparse_metadata_ori_win_left = ori_win_left
+        batch_size = max(seq_kv.numel(), 1)
         for ratio in (1, 4, 128):
             sparse_metadata = kernels.sparse_attn_sharedkv_metadata(
                 num_heads_q=self.num_heads,
                 num_heads_kv=1,
-                head_dim=self.head_dim,
+                head_dim=head_dim,
                 cu_seqlens_q=seq_q,
                 cu_seqlens_ori_kv=cu_seqlens_ori_kv,
                 cu_seqlens_cmp_kv=empty_int32,
@@ -999,10 +898,7 @@ class DsaAttentionBackend(AttentionBackend):
                 ori_topk=0,
                 cmp_topk=self.index_topk if ratio == 4 else 0,
                 cmp_ratio=ratio,
-                ori_mask_mode=_MASK_MODE_COMPRESS,
-                cmp_mask_mode=_MASK_MODE_RIGHT_DOWN_CAUSAL,
-                ori_win_left=ori_win_left,
-                ori_win_right=0,
+                sliding_window=self.sliding_window,
                 layout_q="TND",
                 layout_kv="PA_ND",
                 has_ori_kv=True,
@@ -1076,7 +972,7 @@ def _build_prefill_pa_nd_kv(
     Builds a temporary PA_ND format KV cache from the current forward's kv
     tensor, for full prefill attention (no paged cache needed).
     """
-    if kv is None or cu_seqlens is None or cu_seqlens.numel() <= 1 or block_size <= 0:
+    if cu_seqlens.numel() <= 1:
         return torch.empty(0), torch.empty(0)
 
     batch_size = cu_seqlens.numel() - 1
@@ -1170,38 +1066,12 @@ def _scatter_by_slot(
     cache_2d = cache.view(-1, value_2d.size(1))
     slots = slot_mapping.reshape(-1).to(torch.long).to(cache.device)
     update_rows = min(slots.size(0), value_2d.size(0))
-    if update_rows <= 0:
-        return
-    valid = slots[:update_rows] >= 0
+    slots = slots[:update_rows]
+    updates = value_2d[:update_rows]
     if cache.device.type == "npu":
-        # Match C++ scatter_by_slot exactly. The dedicated NPU kernel preserves
-        # the cache's storage/layout semantics; Tensor.index_copy_ selects a
-        # different implementation and left the persistent SWA cache invalid
-        # for the first decode step.
         from xllm.python import kernels
 
-        slots_slice = slots[:update_rows]
-        safe_slots = slots_slice.clamp_min(0)
-        updates = value_2d[:update_rows].to(cache.dtype)
-        context = get_forward_context_or_none()
-        if context is not None and context.acl_graph is not None:
-            # Graph padding maps to reserved block 0. Avoid IndexSelect in the
-            # captured path; it is not reliably capturable on NPU.
-            safe_values = updates
-        else:
-            valid_mask = slots_slice.ge(0).unsqueeze(1)
-            old_values = cache_2d.index_select(0, safe_slots)
-            safe_values = torch.where(valid_mask, updates, old_values)
-        kernels.scatter_nd_update(
-            cache_2d,
-            safe_slots.reshape(-1, 1),
-            safe_values,
-        )
+        kernels.scatter_nd_update(cache_2d, slots.view(-1, 1), updates.to(cache.dtype))
         return
-    if not valid.any():
-        return
-    cache_2d.index_copy_(
-        0,
-        slots[:update_rows][valid],
-        value_2d[:update_rows][valid].to(cache.dtype),
-    )
+    valid = slots >= 0
+    cache_2d.index_copy_(0, slots[valid], updates[valid].to(cache.dtype))

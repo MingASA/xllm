@@ -44,23 +44,6 @@ TEST(KVCacheStateTest, LinearBlocksPreserveUnallocatedLogicalIntervals) {
   EXPECT_EQ(state.get_linear_block_id(), 2);
 }
 
-TEST(KVCacheStateTest, TransferCursorTracksAndResets) {
-  KVCacheState state;
-  EXPECT_EQ(state.next_transfer_block_idx(), 0u);
-
-  state.advance_transfer_block_idx(2);
-  EXPECT_EQ(state.next_transfer_block_idx(), 2u);
-
-  state.advance_transfer_block_idx(5);
-  EXPECT_EQ(state.next_transfer_block_idx(), 5u);
-
-  state.advance_transfer_block_idx(3);
-  EXPECT_EQ(state.next_transfer_block_idx(), 5u);
-
-  state.reset();
-  EXPECT_EQ(state.next_transfer_block_idx(), 0u);
-}
-
 TEST(KVCacheStateTest, PrefixMatchStateIsIndependentAndMovable) {
   KVCacheState state;
   EXPECT_FALSE(state.prefix_cache_matched());
@@ -121,6 +104,36 @@ TEST(KVCacheStateTest, HasAnyBlocksIgnoresSingle) {
     state.add_blocks(BlockType::EMBEDDING, make_block(6));
     EXPECT_TRUE(state.has_any_blocks());
   }
+}
+
+TEST(KVCacheStateTest, PartitionIdentitySeparatesModelsAndSurvivesFork) {
+  const CachePartitionId target{"target", 3};
+  const CachePartitionId draft{"draft", 3};
+  KVCacheState state;
+  state.bind_partition(target, CacheRetention::HISTORY);
+  state.bind_partition(draft, CacheRetention::HISTORY);
+  state.add_blocks(target, {Block(1, nullptr)});
+  state.add_blocks(draft, {Block(2, nullptr)});
+  EXPECT_EQ(state.blocks(target)[0].id(), 1);
+  EXPECT_EQ(state.blocks(draft)[0].id(), 2);
+  KVCacheState fork = state;
+  state.reset();
+  EXPECT_FALSE(state.has_any_blocks());
+  EXPECT_EQ(fork.blocks(target)[0].id(), 1);
+  EXPECT_EQ(fork.blocks(draft)[0].id(), 2);
+}
+
+TEST(KVCacheStateTest, LegacyIdentityBindingExportsPartitionPublicationCursor) {
+  KVCacheState state;
+  const CachePartitionId& id = legacy_cache_partition_id(BlockType::C4);
+  state.bind_partition(id, CacheRetention::HISTORY, BlockType::C4);
+  state.set_num_cached_blocks(id, 3);
+  const auto cursors = state.num_cached_blocks();
+  ASSERT_TRUE(cursors.contains(BlockType::C4));
+  EXPECT_EQ(cursors.at(BlockType::C4), 3u);
+  state.reset();
+  state.set_num_cached_blocks(id, 2);
+  EXPECT_EQ(state.num_cached_blocks().at(BlockType::C4), 2u);
 }
 
 }  // namespace xllm

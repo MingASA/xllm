@@ -15,22 +15,18 @@ limitations under the License.
 
 #pragma once
 
-#include <brpc/channel.h>
-
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "core/disaggregation/cancelled_pd_reservations.h"
+#include "core/disaggregation/pd_connector.h"
 #include "core/disaggregation/pd_service.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
 #include "disagg_pd.pb.h"
@@ -50,21 +46,8 @@ inline constexpr int32_t kDecodeAddNewPromptTooLongStatusCode = 413;
 
 bool is_permanent_rejection(int32_t status_code);
 
-// Flat KV managers reserve block 0 for padding, so only num_blocks - 1 blocks
-// can belong to a request. Returns true only when the prompt can never fit,
-// independent of current cache pressure.
-bool exceeds_decode_capacity(size_t num_prompt_tokens,
-                             size_t block_size,
-                             size_t num_blocks);
-
-bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response);
-
 class PDScheduler : public ContinuousScheduler<> {
  public:
-  // Skips dispatch and RPC startup. Unit tests construct through this so they
-  // do not block in initialize_rpc_server.
-  struct SkipRuntimeStart {};
-
   template <typename TargetEngine>
     requires requires(TargetEngine* engine, BatchGroup& batch) {
       static_cast<Engine*>(engine);
@@ -77,20 +60,14 @@ class PDScheduler : public ContinuousScheduler<> {
       TargetEngine* engine,
       const Options& options,
       std::shared_ptr<DistributedWorkerManager> distributed_worker_manager,
-      std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator =
-          nullptr,
-      std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator = nullptr,
-      PDServiceOptions response_options = {})
+      std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator,
+      std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator,
+      PDServiceOptions response_options)
       : PDScheduler(engine,
                     options,
-                    SkipRuntimeStart{},
                     std::move(distributed_worker_manager),
                     std::move(model_residency_coordinator),
                     std::move(kv_transfer_coordinator)) {
-    CHECK(distributed_worker_manager_ != nullptr)
-        << "Disaggregated PD requires a distributed worker manager.";
-    CHECK(kv_transfer_coordinator_ != nullptr)
-        << "Disaggregated PD requires a KV cache transfer coordinator.";
     dispatch_thread_ =
         std::make_unique<std::thread>(&PDScheduler::dispatch_requests, this);
     server_name_.append(std::to_string(options_.server_idx()));
@@ -98,10 +75,10 @@ class PDScheduler : public ContinuousScheduler<> {
         [this, response_options = std::move(response_options)]() mutable {
           start_rpc_server(std::move(response_options));
         });
-    initialize_rpc_server(server_name_);
-    register_instance_info(server_name_);
+    initialize_rpc_server();
+    register_instance_info();
     if (!options_.disable_ttft_profiling() &&
-        options_.instance_role().value() == InstanceRole::MIX) {
+        options_.instance_role() == InstanceRole::MIX) {
       profile_ttft();
       profile_tpot();
     }
@@ -120,20 +97,13 @@ class PDScheduler : public ContinuousScheduler<> {
   // prefill-2: for prefill send first token to decode
   void prefill_send_first_generation();
 
-  // decode-1: for decode recveive new request from prefill
-  bool decode_schedule(std::shared_ptr<Request>& request,
-                       const std::string& prefill_instance_name);
   // decode-2: for decode receive first token from prefill
   bool decode_recv_first_generation(
       const std::string& req_id,
       const std::string& reservation_id,
-      int64_t token_id,
-      bool has_logprob,
-      float logprob,
+      const Token& first_token,
       double time_to_first_token_latency_seconds,
       double upstream_elapsed_seconds,
-      std::vector<int64_t> top_tokens,
-      std::vector<float> top_logprobs,
       const std::string& kv_cache_transfer_mode,
       std::vector<uint64_t> src_cluster_ids,
       std::vector<std::string> src_addrs,
@@ -141,7 +111,8 @@ class PDScheduler : public ContinuousScheduler<> {
       int32_t src_dp_size,
       int32_t src_dp_rank,
       torch::Tensor mtp_bootstrap_embedding = torch::Tensor(),
-      int32_t num_cached_tokens = 0);
+      int32_t num_cached_tokens = 0,
+      int32_t mrope_position_delta = 0);
 
   // Only consumes a matching waiting reservation, never a running request.
   bool release_reservation(const std::string& req_id,
@@ -153,7 +124,13 @@ class PDScheduler : public ContinuousScheduler<> {
                               bool cache_prefix);
 
   // decode allocate blocks with prefix cache.
-  bool try_allocate(Sequence* sequence);
+  PDConnector::Allocation reserve_decode_destination(
+      const std::shared_ptr<Request>& request);
+  bool register_decode_destination(
+      std::unique_ptr<PDConnector::Reservation> destination,
+      const std::string& peer) {
+    return pd_connector_->register_destination(std::move(destination), peer);
+  }
 
   // Classifies a failed allocation as permanently oversized.
   // DSV4 multi-manager and VirtualMemory layouts conservatively return false
@@ -183,6 +160,8 @@ class PDScheduler : public ContinuousScheduler<> {
                        const int32_t src_kv_split_size);
 
  protected:
+  friend class PDServiceImpl;
+
   template <typename TargetEngine>
     requires requires(TargetEngine* engine, BatchGroup& batch) {
       static_cast<Engine*>(engine);
@@ -194,7 +173,6 @@ class PDScheduler : public ContinuousScheduler<> {
   PDScheduler(
       TargetEngine* engine,
       const Options& options,
-      SkipRuntimeStart,
       std::shared_ptr<DistributedWorkerManager> distributed_worker_manager =
           nullptr,
       std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator =
@@ -204,22 +182,13 @@ class PDScheduler : public ContinuousScheduler<> {
                               options,
                               std::move(model_residency_coordinator),
                               std::move(distributed_worker_manager)),
-        kv_transfer_coordinator_(std::move(kv_transfer_coordinator)),
-        server_name_("PDServer") {
-    if (!options_.instance_role().has_value()) {
-      LOG(FATAL) << "Instance type is not set in disagg pd mode.";
-    }
-  }
+        pd_connector_(PDConnector::create(*scheduler_tasks_,
+                                          kv_cache_manager_,
+                                          std::move(kv_transfer_coordinator))),
+        server_name_("PDServer") {}
 
+  BatchGroup prepare_batch() override;
   void release_failed_request(const std::shared_ptr<Request>& request) override;
-
-  std::future<void> enqueue_request_block_release(
-      std::shared_ptr<Request> request,
-      bool cache_prefix);
-  void drain_request_releases() override;
-
-  // Caller holds received_request_map_mutex_. Deallocation stays outside it.
-  std::shared_ptr<Request> take_waiting_request(const std::string& req_id);
 
   void do_permanent_rejection(const std::shared_ptr<Request>& request,
                               int32_t status_code);
@@ -244,38 +213,16 @@ class PDScheduler : public ContinuousScheduler<> {
   // Initialize RPC server and xservice client
   // This method waits for the RPC server to be initialized and sets up the
   // xservice client connection.
-  void initialize_rpc_server(const std::string& server_name);
+  void initialize_rpc_server();
 
   // Register instance information including name, RPC address, type, and cache
   // info
-  void register_instance_info(const std::string& server_name);
+  void register_instance_info();
 
-  std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator_;
-
-  struct RequestBlockRelease {
-    std::shared_ptr<Request> request;
-    bool cache_prefix;
-    std::promise<void> completion;
-  };
-
-  void complete_request_block_release(RequestBlockRelease& release);
-
-  // Producers enqueue owning commands; only the scheduling thread consumes
-  // them. Destruction takes over consumption after the master loop joins.
-  moodycamel::BlockingConcurrentQueue<std::unique_ptr<RequestBlockRelease>>
-      request_block_releases_;
+  std::unique_ptr<PDConnector> pd_connector_;
 
   // rpc server for prefill/decode instance
   std::unique_ptr<std::thread> rpc_server_thread_;
-
-  // request_id -> brpc channel
-  // brpc channel is connected to remote instance rpc server
-  std::unordered_map<std::string, proto::DisaggPDService_Stub*>
-      req_to_channel_map_;
-  std::unordered_map<std::string, std::unique_ptr<proto::DisaggPDService_Stub>>
-      instance_channel_map_;
-  std::mutex req_to_channel_map_mutex_;
-  std::mutex instance_channel_map_mutex_;
 
   // for prefill, dispatch request to Decode instance
   std::unique_ptr<std::thread> dispatch_thread_;
@@ -290,31 +237,10 @@ class PDScheduler : public ContinuousScheduler<> {
   // request_queue_.
   size_t pending_dispatch_requests_ = 0;
 
-  // Release retries must not delay FirstGeneration or local KV reclamation.
-  ThreadPool reservation_release_threadpool_{
-      /*num_threads=*/1,
-      /*cpu_binding=*/false,
-      /*pool_name=*/"PDScheduler.reservation_release"};
-
   // use threadpool to handle prefill-completed request
   ThreadPool prefill_threadpool_{/*num_threads=*/1,
                                  /*cpu_binding=*/false,
                                  /*pool_name=*/"PDScheduler.prefill"};
-
-  // for decode
-  // request_id -> Request object
-  std::unordered_map<std::string, std::shared_ptr<Request>>
-      received_request_map_;
-  // prefill_instance_name -> set of request_ids.
-  // Used for bulk cleanup when a prefill instance is unlinked.
-  std::unordered_map<std::string, std::unordered_set<std::string>>
-      instance_to_received_requests_map_;
-  // request_id -> prefill_instance_name.
-  // Used to efficiently remove a request from
-  // instance_to_received_requests_map_ when the request is processed.
-  std::unordered_map<std::string, std::string> request_to_instance_map_;
-  std::mutex received_request_map_mutex_;
-  CancelledPDReservations cancelled_reservations_;
 
   // Lock for multi-threaded read-write linked instances
   std::mutex linked_instances_mutex_;

@@ -117,8 +117,7 @@ TORCH_MODULE(Qwen3_5ForCausalLM);
   LOAD_ARG_TEXT_OR_ROOT(rms_norm_eps, "rms_norm_eps", 1e-6);                   \
   LOAD_QWEN3_5_ROPE_ARG(rope_theta, 10000000.0f);                              \
   LOAD_ARG_TEXT_OR_ROOT(router_aux_loss_coef, "router_aux_loss_coef", 0.001f); \
-  LOAD_ARG_TEXT_OR_ROOT(use_sliding_window, "use_sliding_window", false);      \
-  LOAD_ARG_TEXT_OR_ROOT(sliding_window, "sliding_window", 4096);               \
+  LOAD_SLIDING_WINDOW(/*enabled_default_window=*/4096);                        \
   LOAD_ARG_TEXT_OR_ROOT(tie_word_embeddings, "tie_word_embeddings", false);    \
   LOAD_ARG_TEXT_OR_ROOT(vocab_size, "vocab_size", 151936);                     \
   LOAD_ARG_TEXT_OR_ROOT(                                                       \
@@ -218,38 +217,6 @@ REGISTER_MODEL_ARGS(qwen3_5_moe_text, [&] {
 });
 
 #if defined(USE_NPU)
-namespace qwen3_5_args {
-
-inline void configure_mtp_args(ModelArgs& args,
-                               [[maybe_unused]] bool is_python_model) {
-  const int32_t mtp_layers = args.num_nextn_predict_layers();
-  if (mtp_layers <= 0) {
-    return;
-  }
-
-  const bool is_moe = args.model_type() == "qwen3_5_moe" ||
-                      args.model_type() == "qwen3_5_moe_text";
-  args.model_type(is_moe ? "qwen3_5_moe_mtp" : "qwen3_5_mtp");
-  args.n_layers(mtp_layers);
-  args.layer_types(std::vector<std::string>(static_cast<size_t>(mtp_layers),
-                                            "full_attention"));
-  args.full_attention_interval(1);
-}
-
-}  // namespace qwen3_5_args
-
-const bool qwen3_5_mtp_adapter_registered = []() {
-  ModelRegistry::register_mtp_args_adapter("qwen3_5",
-                                           &qwen3_5_args::configure_mtp_args);
-  ModelRegistry::register_mtp_args_adapter("qwen3_5_moe",
-                                           &qwen3_5_args::configure_mtp_args);
-  ModelRegistry::register_mtp_args_adapter("qwen3_5_text",
-                                           &qwen3_5_args::configure_mtp_args);
-  ModelRegistry::register_mtp_args_adapter("qwen3_5_moe_text",
-                                           &qwen3_5_args::configure_mtp_args);
-  return true;
-}();
-
 const bool qwen3_5_dcp_registered = []() {
   ModelRegistry::register_dcp_capability("qwen3_5_text");
   ModelRegistry::register_dcp_capability("qwen3_5_moe_text");

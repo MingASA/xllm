@@ -48,10 +48,12 @@ class ExecutionConfig final {
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
 
-  DecodeGraphWarmupConfig decode_graph_warmup_config(
-      int32_t num_speculative_tokens,
-      bool enable_no_padding,
-      std::string_view speculative_algorithm = "MTP") const;
+  static void validate_python_graph_dp(int32_t dp_size,
+                                       bool enable_torch_compile);
+  static void validate_python_graph_model(std::string_view model_type,
+                                          int32_t layerwise_split_size,
+                                          bool enable_graph,
+                                          bool enable_torch_compile);
 
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
@@ -59,7 +61,6 @@ class ExecutionConfig final {
         {"extension_impl",
          "enable_graph",
          "disable_graph_warmup",
-         "block_draft_graph_warmup_max_kv_len",
          "enable_graph_mm_encoder",
          "mm_encoder_graph_capture_shapes",
          "enable_graph_double_buffer",
@@ -73,7 +74,6 @@ class ExecutionConfig final {
          "input_shm_size",
          "output_shm_size",
          "random_seed",
-         "python_graph_backend",
          "enable_fia_decode",
          "enable_dsa_multi_stream",
          "enable_attn_dp_weight_sharding"}};
@@ -86,9 +86,6 @@ class ExecutionConfig final {
   PROPERTY(bool, enable_graph) = false;
 
   PROPERTY(bool, disable_graph_warmup) = false;
-
-  // Zero covers the full model context; -1 keeps lazy KV-capacity capture.
-  PROPERTY(int32_t, block_draft_graph_warmup_max_kv_len) = 0;
 
   // Whether the Python Qwen3-VL multimodal encoder is captured as graphs.
   PROPERTY(bool, enable_graph_mm_encoder) = false;
@@ -118,7 +115,7 @@ class ExecutionConfig final {
 
   PROPERTY(int32_t, random_seed) = -1;
 
-  PROPERTY(std::string, python_graph_backend) = "off";
+  PROPERTY(bool, enable_torch_compile) = false;
 
   PROPERTY(bool, enable_fia_decode) = false;
 

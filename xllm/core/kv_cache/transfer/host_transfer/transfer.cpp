@@ -23,6 +23,10 @@ limitations under the License.
 #include <unordered_set>
 #include <utility>
 
+#if defined(USE_NPU)
+#include "core/kv_cache/transfer/host_transfer/fabric_transfer.h"
+#endif
+
 #include "core/kv_cache/transfer/host_transfer/basic_transfer.h"
 #include "core/kv_cache/transfer/host_transfer/compact_transfer.h"
 #include "platform/batch_memcpy.h"
@@ -49,21 +53,46 @@ class BlockKeyHash final {
 HostKVTransfer::HostKVTransfer(HostKVLayout layout)
     : layout_(std::move(layout)) {}
 
+HostKVLoadHandle HostKVTransfer::prepare_load(const HostKVRequest& request) {
+  const uint32_t event_count =
+      load_event_count() + !request.draft_mappings.empty();
+  return {create_layer_synchronizer(event_count)};
+}
+
 bool HostKVTransfer::load(const HostKVRequest& request,
                           const HostKVLoadHandle& handle) {
-  if (!valid_request(request, /*is_load=*/true) ||
-      !valid_handle(request, handle)) {
-    if (handle.synchronizer != nullptr) {
-      handle.synchronizer->abort();
-    }
+  if (!handle.synchronizer) {
+    LOG(ERROR) << "Host KV load requires a synchronizer.";
     return false;
   }
-  const bool success = load_impl(request, handle);
+  if (handle.synchronizer->size() !=
+      load_event_count() + !request.draft_mappings.empty()) {
+    LOG(ERROR) << "Host KV load handle does not match the transfer strategy.";
+    handle.synchronizer->abort();
+    return false;
+  }
+  const bool success =
+      valid_request(request, /*is_load=*/true) && load_impl(request, handle);
   if (!success) {
     handle.synchronizer->abort();
   }
   return success;
 }
+
+#if defined(USE_NPU)
+std::shared_ptr<FabricPrefillWriteback> HostKVTransfer::start_prefill_writeback(
+    const HostKVRequest&,
+    const Stream&,
+    std::shared_ptr<NPULayerEventRecorder>) {
+  LOG(FATAL) << "Prefill writeback requires Fabric Host storage";
+  return nullptr;
+}
+
+std::shared_ptr<StreamEvent> HostKVTransfer::record_writeback_completion() {
+  LOG(FATAL) << "Prefill writeback requires Fabric Host storage";
+  return nullptr;
+}
+#endif
 
 bool HostKVTransfer::offload(const HostKVRequest& request) {
   if (!valid_request(request, /*is_load=*/false)) {
@@ -86,13 +115,7 @@ bool HostKVTransfer::valid_request(const HostKVRequest& request,
       [this, is_load, &destinations](
           const std::vector<HostKVMapping>& mappings) {
         for (const HostKVMapping& mapping : mappings) {
-          const HostKVGroupLayout* group = layout_.find_group(mapping.group_id);
-          if (group == nullptr || mapping.host_block_id < 0 ||
-              mapping.host_block_id >=
-                  layout_.host_block_count(mapping.group_id) ||
-              mapping.device_block_id < 0 ||
-              mapping.device_block_id >=
-                  layout_.device_block_count(mapping.group_id)) {
+          if (!layout_.contains_mapping(mapping)) {
             LOG(ERROR) << "Host KV request contains an unknown group or block.";
             return false;
           }
@@ -110,28 +133,20 @@ bool HostKVTransfer::valid_request(const HostKVRequest& request,
          validate_mappings(request.draft_mappings);
 }
 
-bool HostKVTransfer::valid_handle(const HostKVRequest& request,
-                                  const HostKVLoadHandle& handle) const {
-  if (handle.synchronizer == nullptr) {
-    LOG(ERROR) << "Host KV load requires a synchronizer.";
-    return false;
-  }
-  const uint32_t expected_event_count =
-      load_event_count() +
-      static_cast<uint32_t>(!request.draft_mappings.empty());
-  if (handle.synchronizer->size() != expected_event_count ||
-      handle.layers_per_event != layers_per_event()) {
-    LOG(ERROR) << "Host KV load handle does not match the transfer strategy.";
-    return false;
-  }
-  return true;
-}
-
 std::unique_ptr<HostKVTransfer> create_host_kv_transfer(
     HostKVLayout layout,
     const Device& device,
     const Stream& compute_stream,
     const HostKVTransferConfig& config) {
+#if defined(USE_NPU)
+  if (config.fabric_allocator) {
+    return create_fabric_host_kv_transfer(std::move(layout),
+                                          device,
+                                          compute_stream,
+                                          config.layer_copy_batches,
+                                          *config.fabric_allocator);
+  }
+#endif
   if (config.mode == HostKVTransferMode::AUTO &&
       Platform::supports_compact_host_kv_transfer()) {
     return std::make_unique<CompactHostKVTransfer>(std::move(layout),

@@ -152,6 +152,7 @@ class InstanceRole {
   }
 
   InstanceRole(RoleType role) : role_(role) {}
+  bool can_serve_prefill() const { return role_ == PREFILL || role_ == MIX; }
   operator RoleType() const { return role_; }
   explicit operator bool() const = delete;
 
@@ -178,8 +179,14 @@ class InstanceRole {
   RoleType role_;
 };
 
-struct Token {
+class Token final {
+ public:
   explicit Token(int64_t id) : id(id) {}
+
+  bool validate() const {
+    return id >= 0 && std::in_range<int32_t>(id) &&
+           top_tokens.size() == top_logprobs.size();
+  }
 
   int64_t id = 0;
   std::optional<float> logprob;

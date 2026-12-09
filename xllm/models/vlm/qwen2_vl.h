@@ -332,8 +332,8 @@ class Qwen2_VLForConditionalGenerationImpl : public torch::nn::Module {
         register_module("language_model", QWen2ForCausalLM(context));
   }
 
-  MMDict get_multimodal_embeddings(const ModelParamsView& input_params) {
-    const auto& mm_data = input_params.multimodal().mm_data;
+  MMDict get_multimodal_embeddings(const ModelParams& input_params) {
+    const auto& mm_data = input_params.multimodal->mm_data;
     auto pixel_values = mm_data.get<torch::Tensor>(/*key=*/"pixel_values")
                             .value_or(torch::Tensor());
     auto image_grid_thw = mm_data.get<torch::Tensor>(/*key=*/"image_grid_thw")
@@ -359,8 +359,8 @@ class Qwen2_VLForConditionalGenerationImpl : public torch::nn::Module {
   }
 
   torch::Tensor get_input_embeddings(const torch::Tensor input_ids,
-                                     const ModelParamsView& input_params) {
-    const auto& mm_data = input_params.multimodal().mm_data;
+                                     const ModelParams& input_params) {
+    const auto& mm_data = input_params.multimodal->mm_data;
     auto inputs_embeds = language_model_->get_input_embeddings(input_ids);
     auto merge_modality = [&](const std::string& embed_key,
                               const std::string& mask_key) {
@@ -380,7 +380,7 @@ class Qwen2_VLForConditionalGenerationImpl : public torch::nn::Module {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) {
+                      const ModelParams& input_params) {
     return language_model_->forward(tokens, positions, kv_caches, input_params);
   }
 
@@ -455,12 +455,11 @@ REGISTER_MODEL_ARGS(qwen2_vl, [&] {
   LOAD_ARG_OR(n_kv_heads, "num_key_value_heads", 4);
   LOAD_ARG_OR(rms_norm_eps, "rms_norm_eps", 1e-06);
   LOAD_ARG_OR(rope_theta, "rope_theta", 1000000.0f);
-  LOAD_ARG_OR(sliding_window, "sliding_window", 32768);
+  LOAD_SLIDING_WINDOW(/*default_value=*/32768);
   LOAD_ARG_OR(tie_word_embeddings, "tie_word_embeddings", false);
   LOAD_ARG_OR(dtype, "torch_dtype", "bfloat16");
   // LOAD_ARG_OR(transformers_version, "transformers_version", "4.41.2");
   // LOAD_ARG_OR(use_cache, "use_cache", true);
-  LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
   LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
     return args->hidden_size() / args->n_heads();
   });

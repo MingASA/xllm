@@ -22,7 +22,7 @@ limitations under the License.
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
 #include "core/kernels/npu/xllm_ops/mega_gdn_constants.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
-#include "triton_npu/torch_api/triton_ops_api.h"
+#include "csrc/npu/triton_adapter/torch_api/triton_ops_api.h"
 
 namespace xllm::kernel::npu {
 
@@ -173,7 +173,7 @@ std::pair<torch::Tensor, torch::Tensor> npu_mega_chunk_gdn(
 
   auto final_state = torch::zeros({num_sequences * H, K, V}, opts_compute);
 
-  EXEC_NPU_CMD(aclnnMegaChunkGdn,
+  EXEC_NPU_CMD(aclnnXllmKernelMegaChunkGdn,
                q_compute,
                k_compute,
                v_compute,

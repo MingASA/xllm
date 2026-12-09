@@ -53,6 +53,7 @@ DECLARE_bool(enable_return_embedding_modality_tags);
 
 DECLARE_int32(limit_image_per_prompt);
 
+DECLARE_string(mm_allowed_media_origins);
 DECLARE_string(mm_download_headers);
 
 // --- kvcache config ---
@@ -162,8 +163,6 @@ DECLARE_int32(max_tokens_for_graph_mode);
 
 DECLARE_int32(acl_graph_decode_batch_size_limit);
 
-DECLARE_string(python_graph_backend);
-
 DECLARE_bool(enable_fia_decode);
 
 DECLARE_bool(enable_chunked_prefill);
@@ -232,9 +231,12 @@ DECLARE_uint32(prefetch_batch_size);
 DECLARE_uint32(layers_wise_copy_batchs);
 
 DECLARE_double(host_blocks_factor);
+DECLARE_bool(enable_fabric_host_kv);
+DECLARE_bool(enable_fabric_prefill_offload);
 
 DECLARE_bool(enable_kvcache_store);
 
+DECLARE_string(store_backend);
 DECLARE_string(store_protocol);
 
 DECLARE_string(store_rdma_devices);
@@ -308,25 +310,7 @@ DECLARE_int32(random_seed);
 DECLARE_bool(enable_dsa_multi_stream);
 DECLARE_bool(enable_attn_dp_weight_sharding);
 
-DECLARE_string(dit_cache_policy);
-
-DECLARE_int64(dit_cache_warmup_steps);
-
-DECLARE_int64(dit_cache_n_derivatives);
-
-DECLARE_int64(dit_cache_skip_interval_steps);
-
-DECLARE_double(dit_cache_residual_diff_threshold);
-
 DECLARE_bool(enable_return_mm_full_embeddings);
-
-DECLARE_int64(dit_cache_start_steps);
-
-DECLARE_int64(dit_cache_end_steps);
-
-DECLARE_int64(dit_cache_start_blocks);
-
-DECLARE_int64(dit_cache_end_blocks);
 
 DECLARE_bool(dit_sp_communication_overlap);
 
@@ -362,8 +346,6 @@ DECLARE_bool(use_audio_in_video);
 DECLARE_string(npu_kernel_backend);
 
 DECLARE_int32(enable_fused_mc2);
-
-DECLARE_bool(enable_dspark_native_sas);
 
 DECLARE_bool(enable_flashcomm1);
 

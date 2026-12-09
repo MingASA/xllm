@@ -24,7 +24,7 @@ Host events require local Host offload to be enabled in the engine and the copy 
 
 Engines must enable service routing and register with the same etcd address and namespace. Start them manually or through your own scripts or infrastructure. Discovery and subscription do not imply that service launches engines.
 
-Save the following as `/path/to/kv_events_discovery_config.json`:
+Save the following discovery configuration as `/path/to/kv_events_discovery_config.json`.
 
 ```json
 {
@@ -48,7 +48,7 @@ Add these flags to the service command from [Build and run](/en/xllm_service/get
 --kv_events_config_file=/path/to/kv_events_discovery_config.json
 ```
 
-Service's `kv_events_config_file` takes a JSON **file path**; the engine's `kv_events_config` takes a JSON **string**. An empty file path disables the directory; CAR logs a warning and uses zero prefill hit ratios. This integration is in `xllm_master_serving`, not the standalone example HTTP/RPC programs. Configuration is validated at startup; restart service after editing it.
+Service's `kv_events_config_file` takes a JSON **file path**; the engine's `kv_events_config` takes a JSON **string**. An empty file path disables the directory; CAR logs a warning and uses zero prefill hit ratios. Configuration is validated at startup; restart service after editing it.
 
 ## Automatic discovery
 
@@ -61,7 +61,7 @@ recovery endpoint = tcp://host:(port + replay_port_offset + dp_rank)
 
 For `127.0.0.1:8000` with two DP ranks, event ports are 18000/18001 and recovery ports are 38000/38001. The base is the engine's business HTTP port, not its brpc or KV-transfer port. Engines must publish on matching endpoints: service cannot change a running engine's parameters. Use the same model and compatible KV settings throughout the cluster; no additional model grouping is configured. The discovery `block_size` must match published events. The older service `--block_size` flag does not configure this index.
 
-Discovery subscribes to xLLM DEFAULT/PREFILL instances and MIX instances currently acting as PREFILL. DECODE and other backends are excluded. A lease-loss grace period retains subscriptions; entering SUSPECT or leaving the instance directory removes their subscriptions and query entries. Refresh defaults to 1000 ms and accepts 50–60000 ms. Health detection and grace-period timing follow the existing instance state machine.
+Discovery subscribes to xLLM DEFAULT/PREFILL instances and MIX instances currently acting as PREFILL. DECODE instances are excluded. A lease-loss grace period retains subscriptions; entering SUSPECT or leaving the instance directory removes their subscriptions and query entries. Refresh defaults to 1000 ms and accepts 50–60000 ms. Health detection and grace-period timing follow the existing instance state machine.
 
 A registration refresh with the same `incarnation_id` preserves the index. Identity, address or DP topology changes update subscriptions. A new process reusing an address receives no cache credit before its snapshot arrives. For older registrations, `register_ts_ms` helps identify replacements; when both identity fields are absent, reconnect and snapshot recovery provide the remaining protection.
 
@@ -164,7 +164,7 @@ Recovery buffers bounded live deltas, removes duplicates against the watermark a
 
 ## Optional regression checks
 
-ZeroMQ is managed by service's vcpkg manifest. In a prepared build environment:
+The root vcpkg manifest declares ZeroMQ for the service build. In a prepared build environment:
 
 ```bash
 mkdir -p build
@@ -175,3 +175,5 @@ ctest --output-on-failure -R '^(KV(Index|EventDecoder|Directory|CacheQuery)|Cach
 ```
 
 These protocol regressions use TCP XPUB/ROUTER publishers and require no model, NPU or etcd. They cover discovery, tier replicas, contiguous prefixes, DP isolation, snapshot/delta merging, disconnects, process replacement, capacity limits and internal-query validation.
+
+See the [two-prefill, two-decode validation and protocol comparison](/en/xllm_service/kv_events_validation/).

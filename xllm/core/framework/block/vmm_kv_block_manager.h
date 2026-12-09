@@ -23,9 +23,10 @@ limitations under the License.
 #include <unordered_set>
 #include <vector>
 
+#include "absl/types/span.h"
 #include "common/macros.h"
 #include "core/kv_cache/block/block_manager.h"
-#include "core/kv_cache/block/virtual_kv_page_state.h"
+#include "core/kv_cache/block/vmm_kv_page_state.h"
 #include "core/kv_cache/prefix/prefix_cache.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
 
@@ -49,13 +50,9 @@ namespace xllm {
  */
 class VmmKVBlockManager final : public BlockManager {
  public:
-  explicit VmmKVBlockManager(const Options& options,
-                             VmmKVPageAllocator& page_allocator,
-                             int64_t num_layers,
-                             size_t block_mem_size,
-                             size_t page_size,
-                             int32_t dp_rank = 0,
-                             const std::string& model_id = "");
+  VmmKVBlockManager(const Options& options,
+                    VmmKVPageAllocator& page_allocator,
+                    int32_t dp_rank);
   ~VmmKVBlockManager() override;
 
   // Allocate num_blocks blocks
@@ -65,15 +62,9 @@ class VmmKVBlockManager final : public BlockManager {
   void deallocate(const Slice<Block>& blocks) override;
   void release(std::span<Block> blocks) override;
 
-  // Flat incremental growth: allocate ceil(num_tokens/block_size) - held blocks
-  // (physical allocate() maps VMM pages) and return them; the
-  // CompositeBlockManager commits them under BlockType::KV. std::nullopt on
-  // shortage. This manager derives from BlockManager (the pure interface), not
-  // BlockManagerImpl (whose pool is a free list, not VMM pages), so it
-  // implements this directly.
-  std::optional<std::vector<Block>> allocate_for_sequence(
+  std::optional<CacheGrowthReservation> reserve_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
+      const KVCacheState& kv_state,
       size_t num_tokens) override;
 
   // Match shared prefix blocks without changing their virtual addresses.
@@ -81,15 +72,19 @@ class VmmKVBlockManager final : public BlockManager {
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks = {},
       const MMData& mm_data = MMData(),
-      const Slice<XXH3Key>& block_hashes = {}) override;
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& consumer = {}) override;
 
   // Retain completed prefix blocks.
-  void cache(const Slice<int32_t>& token_ids,
-             std::vector<Block>& blocks,
-             size_t existed_shared_blocks_num = 0,
-             const MMData& mm_data = MMData(),
-             const Slice<XXH3Key>& block_hashes = {}) override;
-  void cache(const std::vector<Block>& blocks) override;
+  void cache(
+      const Slice<int32_t>& token_ids,
+      std::vector<Block>& blocks,
+      size_t existed_shared_blocks_num = 0,
+      const MMData& mm_data = MMData(),
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& producer = {}) override;
+  void cache(const std::vector<Block>& blocks,
+             std::vector<PrefixCacheEventData> event_data = {}) override;
 
   size_t num_blocks_in_prefix_cache() const override;
 
@@ -105,27 +100,10 @@ class VmmKVBlockManager final : public BlockManager {
   // Free a single block by id
   void free(int32_t block_id) override;
 
-  // Allocate a single block
-  Block allocate() override;
-
   // Get total number of blocks
   size_t num_total_blocks() const override;
   size_t admission_capacity() const override;
-
-  // Get available size (free blocks that can be allocated)
-  size_t available_size() const;
-
-  // Try to reserve blocks for future allocation
-  bool try_to_reserve(size_t need_size);
-
-  // Free all reserved blocks
-  void free_reserved();
-
-  // Trim unused reserved pages
-  void trim();
-
-  // Get mapped memory size in bytes
-  size_t get_mapped_memory_size() const;
+  CacheBlockCapacity capacity_snapshot() const override;
 
   // Reserve padding block for padding tokens.
   // Should be called after KV tensors are created.
@@ -137,8 +115,7 @@ class VmmKVBlockManager final : public BlockManager {
   // Internal allocation
   std::vector<int32_t> alloc_internal(size_t need_size);
 
-  // Free blocks by their indices
-  void free_blocks(const std::vector<int32_t>& indices);
+  void free_blocks(absl::Span<const int32_t> indices);
 
   // Get number of allocated blocks
   size_t get_num_allocated_blocks() const;
@@ -151,32 +128,19 @@ class VmmKVBlockManager final : public BlockManager {
   // cache managers have been destroyed.
   VmmKVPageAllocator& page_allocator_;
 
-  // Model ID (from options_.model_id())
-  std::string model_id_;
-
   // Data parallel rank
   int32_t dp_rank_;
 
-  // Number of layers
-  int64_t num_layers_;
-
-  // Page size
-  size_t page_size_;
-
-  // Block memory size in bytes
-  size_t block_mem_size_;
+  size_t num_blocks_per_page_;
 
   // Number of available blocks in avail_pages
-  std::atomic<size_t> num_avail_blocks_;
+  size_t num_avail_blocks_ = 0;
 
-  // Pages with free blocks (page_id -> VirtualKVPageState)
-  std::unordered_map<int64_t, std::unique_ptr<VirtualKVPageState>> avail_pages_;
+  // Pages with free blocks (page_id -> VmmKVPageState)
+  std::unordered_map<int64_t, std::unique_ptr<VmmKVPageState>> avail_pages_;
 
-  // Pages that are fully allocated (page_id -> VirtualKVPageState)
-  std::unordered_map<int64_t, std::unique_ptr<VirtualKVPageState>> full_pages_;
-
-  // Reserved blocks for pre-allocation
-  std::vector<int32_t> reserved_blocks_;
+  // Pages that are fully allocated (page_id -> VmmKVPageState)
+  std::unordered_map<int64_t, std::unique_ptr<VmmKVPageState>> full_pages_;
 
   // Padding block id (block 0, reserved for padding)
   std::optional<int32_t> padding_block_;

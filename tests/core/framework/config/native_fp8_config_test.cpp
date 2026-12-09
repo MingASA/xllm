@@ -23,23 +23,32 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-TEST(NativeFP8ConfigTest, XqaPageSizesAreCheckedBeforeAllocation) {
+TEST(NativeFP8ConfigTest, XqaPageSizeConstraintIsCudaOnly) {
   KVCacheConfig config;
   config.kv_cache_dtype("fp8_e4m3");
   for (const int32_t size : {16, 32, 64, 128}) {
     config.block_size(size);
     EXPECT_NO_FATAL_FAILURE(config.validate());
   }
-  for (const int32_t size : {0, -1, 8, 256}) {
+  for (const int32_t size : {0, -1}) {
     config.block_size(size);
+    config.validate();
+    EXPECT_EQ(config.block_size(), KVCacheConfig::kDefaultBlockSize);
+  }
+  for (const int32_t size : {8, 256}) {
+    config.block_size(size);
+#if defined(USE_CUDA)
     EXPECT_DEATH(config.validate(), "FP8 XQA requires block_size");
+#else
+    EXPECT_NO_FATAL_FAILURE(config.validate());
+#endif
   }
 }
 
 TEST(NativeFP8ConfigTest, PageSizeRestrictionDoesNotAffectOtherFormats) {
   KVCacheConfig config;
   config.block_size(/*value=*/256);
-  for (const std::string& dtype : {"auto", "int8"}) {
+  for (const std::string& dtype : {"auto", "int8", "fp8_e5m2"}) {
     config.kv_cache_dtype(dtype);
     EXPECT_NO_FATAL_FAILURE(config.validate());
   }

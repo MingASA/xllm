@@ -58,7 +58,7 @@ using ::xllm::ModelContext;
 using ::xllm::ModelGraphMetadataState;
 using ::xllm::ModelLoader;
 using ::xllm::ModelOutput;
-using ::xllm::ModelParamsView;
+using ::xllm::ModelParams;
 using ::xllm::MtpDecoderLayerImplBase;
 using ::xllm::ParallelArgs;
 using ::xllm::StateDict;
@@ -82,10 +82,10 @@ class DeepseekV4MultiTokenPredictorLayerImpl
                         torch::Tensor positions,
                         layer::AttentionMetadata& attn_metadata,
                         KVCache& kv_cache,
-                        const ModelParamsView& input_params,
+                        const ModelParams& input_params,
                         torch::Tensor tokens,
                         torch::Tensor* aux_hidden_states) {
-    ModelParamsView modified_input_params = input_params.clone().view();
+    ModelParams modified_input_params = input_params.clone();
     modified_input_params.embedding.input_embedding = previous_hidden_states;
     std::optional<torch::Tensor> residual;
     return MtpDecoderLayerImplBase<layer::DeepseekV4DecoderLayer>::forward(
@@ -127,7 +127,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module,
            "size. n_heads="
         << n_heads << ", local_tp_size=" << dp_local_tp_size;
     hc_mult_ = model_args_.hc_mult();
-    window_size_ = model_args_.window_size_;
+    sliding_window_ = model_args_.sliding_window();
 
     init_rope(model_args_, options);
     init_hadamard(model_args_, options);
@@ -180,7 +180,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module,
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) {
+                      const ModelParams& input_params) {
     torch::NoGradGuard no_grad;
 
     const bool is_empty_dp_rank = !tokens.defined() || tokens.numel() == 0;
@@ -193,10 +193,10 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module,
 
     const torch::Device runtime_device = tokens.device();
 
-    auto modified_input_params = input_params.clone().view();
+    auto modified_input_params = input_params.clone();
     if (is_empty_dp_rank) {
       layer::fill_dsv4_empty_dp_params(
-          modified_input_params, group_infos_, window_size_);
+          modified_input_params, group_infos_, sliding_window_);
     }
 
     torch::Tensor previous_hidden_states =
@@ -229,7 +229,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module,
                                                   positions,
                                                   caches_info_,
                                                   group_infos_,
-                                                  window_size_));
+                                                  sliding_window_));
     }
     layer::AttentionMetadata& attn_metadata =
         *(modified_input_params.attn_metadata);
@@ -245,7 +245,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module,
            "mtp layer count";
 
     torch::Tensor aux_hidden_states;
-    if (!modified_input_params.synchronize_draft_layer()) {
+    if (!modified_input_params.parallel.synchronize_layer(/*layer_idx=*/0)) {
       return ModelOutput();
     }
     for (size_t i = 0; i < mtp_layers_.size(); ++i) {
@@ -325,7 +325,7 @@ class DeepseekV4MtpForCausalLMImpl final
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
-                                      ModelParamsView& input_params) {
+                                      ModelParams& input_params) {
     this->model_->prepare_graph_forward_metadata(
         state, positions, input_params);
   }

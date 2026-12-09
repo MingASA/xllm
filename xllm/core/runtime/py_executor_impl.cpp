@@ -20,6 +20,7 @@ limitations under the License.
 #include <pybind11/stl.h>
 #include <torch/python.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -27,15 +28,14 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/framework/config/execution_config.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/encoder_cache/encoder_cache.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model/mtp_topk_state.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/multimodal/multimodal_utils.h"
-#include "core/framework/speculative/spec_verify.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/platform/platform.h"
@@ -57,7 +57,18 @@ namespace py = pybind11;
 namespace xllm {
 namespace {
 
-py::object mtp_topk_indices(const ModelParamsView& params) {
+py::object py_layer_synchronizer(const ModelParams& params) {
+#if defined(USE_NPU)
+  if (const auto& synchronizer = params.parallel.layer_synchronizer) {
+    return py::cast(synchronizer);
+  }
+#else
+  (void)params;
+#endif
+  return py::none();
+}
+
+py::object mtp_topk_indices(const ModelParams& params) {
   if (params.mtp_topk_state != nullptr) {
     const auto tensor = params.mtp_topk_state->as_tensor();
     CHECK(tensor.has_value())
@@ -150,14 +161,13 @@ void register_xllm_runtime_module(py::module_& m) {
               const py::object& /*unused*/,
               const py::object& /*unused*/) { self.release(); });
 
-  py::class_<NPULayerSynchronizerImpl,
-             std::shared_ptr<NPULayerSynchronizerImpl>>(m, "LayerSynchronizer")
-      .def("record_event",
-           [](NPULayerSynchronizerImpl& self, int64_t layer_id) {
-             int32_t device_id = static_cast<int32_t>(
-                 c10_npu::getCurrentNPUStream().device_index());
-             return self.record_event(layer_id, device_id);
-           });
+  py::class_<NPULayerEventRecorder, std::shared_ptr<NPULayerEventRecorder>>(
+      m, "LayerSynchronizer")
+      .def("record_event", [](NPULayerEventRecorder& self, int64_t layer_id) {
+        int32_t device_id =
+            static_cast<int32_t>(c10_npu::getCurrentNPUStream().device_index());
+        return self.record_event(layer_id, device_id);
+      });
 #endif
 }
 
@@ -183,74 +193,89 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
                                const torch::Device& device,
                                const runtime::Options& options)
     : py_causal_lm_(dynamic_cast<PyCausalLM*>(model)),
-      args_(args),
       device_(device),
-      options_(options),
       enable_mla_(args.enable_mla()) {
   CHECK(py_causal_lm_ != nullptr) << "PyExecutorImpl requires PyCausalLM";
-  if (options_.backend() == "vlm" && options_.max_encoder_cache_size() > 0) {
+  if (options.backend() == "vlm" && options.max_encoder_cache_size() > 0) {
     encoder_cache_ = std::make_unique<EncoderCache>(
-        options_.max_encoder_cache_size() * 1024 * 1024);
+        options.max_encoder_cache_size() * 1024 * 1024);
   }
   py::gil_scoped_acquire gil;
+  const py::object& parallel_config = py_causal_lm_->parallel_config();
+  const int32_t kv_split_size =
+      parallel_config["kv_split_size"].cast<int32_t>();
+  const int32_t cp_size = parallel_config["cp_size"].cast<int32_t>();
+  if (!enable_mla_ && kv_split_size > 1 && cp_size == 1) {
+    kv_shard_layout_.emplace(options.block_size(),
+                             kv_split_size,
+                             parallel_config["kv_split_rank"].cast<int32_t>());
+  }
   ensure_xllm_runtime_module();
   py::module_ executor_module =
       py::module_::import("xllm.python.model_executor.executor");
-  // These values belong to the executor, not the checkpoint. In particular,
-  // the MTP draft has different speculative options from its target.
-  py::dict executor_config = py_causal_lm_->config_dict().attr("copy")();
-  executor_config["kv_cache_dtype"] = options_.kv_cache_dtype();
-  executor_config["enable_vmm_kvcache"] =
-      KVCacheConfig::get_instance().enable_vmm_kvcache();
-  executor_config["enable_disagg_pd"] = options_.enable_disagg_pd();
-  executor_config["instance_role"] = options_.instance_role().to_string();
-  executor_config["task_type"] = options_.task_type();
-  executor_config["max_encoder_cache_size"] = options_.max_encoder_cache_size();
-  executor_config["num_speculative_tokens"] = options_.num_speculative_tokens();
-  executor_config["engine_type"] = SpeculativeConfig::uses_ssm_engine(
-                                       options_.draft_model_path().value_or(""),
-                                       options_.speculative_algorithm(),
-                                       options_.num_speculative_tokens())
-                                       ? "SSM"
-                                       : "LLM";
-  executor_config["enable_chunked_prefill"] = options_.enable_chunked_prefill();
-  executor_config["enable_prefix_cache"] =
-      KVCacheConfig::get_instance().enable_prefix_cache();
-  executor_config["enable_schedule_overlap"] =
-      options_.enable_schedule_overlap();
-  executor_config["is_draft_engine"] = options_.is_draft_engine();
-  executor_config["is_mtp_algorithm"] =
-      SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm());
-  executor_config["is_block_diffusion_algorithm"] =
-      SpeculativeConfig::is_block_diffusion_algorithm(
-          options_.speculative_algorithm());
-  executor_config["requires_aux_hidden_capture"] =
-      SpeculativeConfig::requires_aux_hidden_capture(
-          options_.speculative_algorithm());
-  executor_config["block_draft_graph_warmup_max_kv_len"] =
-      ExecutionConfig::get_instance().block_draft_graph_warmup_max_kv_len();
-  executor_config["enable_graph_mode_decode_no_padding"] =
-      ExecutionConfig::get_instance().enable_graph_mode_decode_no_padding();
-  executor_config["enable_graph_mm_encoder"] =
-      ExecutionConfig::get_instance().enable_graph_mm_encoder();
-  executor_config["mm_encoder_graph_capture_shapes"] =
-      ExecutionConfig::get_instance().mm_encoder_graph_capture_shapes();
-  // DFlash2 defaults to eager in the model config. Enable its independent
-  // full-block ACL runner when the worker requests graph execution.
-  const bool independent_block_graph =
-      Platform::is_npu() && args_.model_type() == "DFlash2DraftModel" &&
-      options_.enable_graph() && options_.num_speculative_tokens() > 0;
-  if (independent_block_graph) {
-    executor_config["enable_graph"] = true;
-    executor_config["python_graph_backend"] = "aclgraph";
+  py::dict executor_config =
+      py_causal_lm_->model_config().attr(/*key=*/"copy")();
+  executor_config["kv_cache_dtype"] = options.kv_cache_dtype();
+  executor_config["enable_mega_moe"] = py_causal_lm_->has_mega_moe();
+  executor_config["enable_graph"] = options.enable_graph();
+  executor_config["enable_torch_compile"] = options.enable_torch_compile();
+  executor_config["enable_disagg_pd"] = options.enable_disagg_pd();
+  executor_config["max_encoder_cache_size"] = options.max_encoder_cache_size();
+  const auto& speculative_algorithm = options.speculative_algorithm();
+  executor_config["max_seqs_per_batch"] = options.max_seqs_per_batch();
+  executor_config["acl_graph_decode_batch_size_limit"] =
+      options.acl_graph_decode_batch_size_limit();
+  const int32_t num_speculative_tokens = options.num_speculative_tokens();
+  const int32_t num_decode_tokens_per_req =
+      SpeculativeConfig::num_decode_tokens_per_req(num_speculative_tokens,
+                                                   speculative_algorithm);
+  executor_config["num_decode_tokens_per_req"] = num_decode_tokens_per_req;
+
+  const auto& model_type = args.model_type();
+  const bool is_mtp =
+      SpeculativeConfig::is_mtp_algorithm(speculative_algorithm);
+  const int32_t dp_size = parallel_config["dp_size"].cast<int32_t>();
+  int32_t decode_batch_width = num_decode_tokens_per_req;
+  const bool is_draft_engine = options.is_draft_engine();
+  if (is_draft_engine) {
+    if (is_mtp) {
+      decode_batch_width =
+          is_qwen3_5_mtp_model_type(model_type) ? num_decode_tokens_per_req : 2;
+    } else {
+      decode_batch_width = SpeculativeConfig::num_decode_tokens_per_req(
+          num_speculative_tokens,
+          speculative_algorithm,
+          /*is_draft_engine=*/true);
+    }
+    if (SpeculativeConfig::is_dspark_algorithm(speculative_algorithm) &&
+        is_deepseek_v4_family(model_type)) {
+      executor_config["max_swa_kv_len"] =
+          args.sliding_window() + decode_batch_width;
+    }
   }
+  if (decode_batch_width != num_decode_tokens_per_req) {
+    executor_config["decode_batch_width"] = decode_batch_width;
+  }
+  if (is_mtp && num_speculative_tokens > 0 && dp_size == 1 && cp_size == 1 &&
+      kv_split_size == 1 && options.layerwise_split_size() == 1 &&
+      options.task_type() == "generate" &&
+      (model_type == "qwen3_5" || model_type == "qwen3_5_text" ||
+       model_type == "qwen3_5_mtp") &&
+      args.n_routed_experts() == 0) {
+    executor_config["kv_capacity_mode"] =
+        py::hasattr(py_causal_lm_->python_model(), /*name=*/"vision_model")
+            ? "host"
+        : is_draft_engine ? "fixed_device"
+                          : "device";
+  }
+  executor_config["enable_graph_mode_decode_no_padding"] =
+      options.enable_graph_mode_decode_no_padding();
+  executor_config["enable_graph_mm_encoder"] =
+      options.enable_graph_mm_encoder() && !options.enable_offline_inference();
+  executor_config["mm_encoder_graph_capture_shapes"] =
+      options.mm_encoder_graph_capture_shapes();
   py_executor_ = executor_module.attr("ModelExecutor")(
-      py_causal_lm_->python_model(),
-      executor_config,
-      options_.max_seqs_per_batch(),
-      ExecutionConfig::get_instance().acl_graph_decode_batch_size_limit());
-  py_causal_lm_->set_context_kv_graph_runner(
-      py_executor_.attr("context_kv_graph_runner"));
+      py_causal_lm_->python_model(), executor_config, parallel_config);
   requires_input_batch_metadata_ =
       py_executor_.attr("requires_input_batch_metadata").cast<bool>();
   supports_layerwise_kv_load_ =
@@ -264,16 +289,32 @@ PyExecutorImpl::~PyExecutorImpl() {
   clear_python_object(py_executor_);
 }
 
-void PyExecutorImpl::bind_kv_caches(std::vector<KVCache>& kv_caches) {
-  const int64_t num_layers = static_cast<int64_t>(kv_caches.size());
-  if (!kv_bound_) {
-    py_executor_.attr("bind_kv_caches")(build_python_kv_caches(kv_caches));
-    kv_bound_ = true;
-    kv_layer_count_ = num_layers;
-  } else {
-    CHECK_EQ(num_layers, kv_layer_count_)
-        << "KV cache layer count changed after initial bind";
+void PyExecutorImpl::bind_kv_caches(const std::vector<KVCache>& kv_caches) {
+  if (kv_bound_) {
+    return;
   }
+  py_executor_.attr(/*key=*/"bind_kv_caches")(
+      build_python_kv_caches(kv_caches));
+  kv_bound_ = true;
+}
+
+std::optional<bool> PyExecutorImpl::write_context_kv(
+    const torch::Tensor& target_hidden,
+    const torch::Tensor& positions,
+    const torch::Tensor& slots,
+    std::vector<KVCache>& kv_caches,
+    const ModelParams& params) {
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  PyCausalLM::set_active_instance(py_causal_lm_);
+  bind_kv_caches(kv_caches);
+  py::object output = py_executor_.attr(/*key=*/"write_context_kv")(
+      target_hidden,
+      positions,
+      slots,
+      py_layer_synchronizer(params),
+      params.meta.batch_forward_type.is_decode());
+  return output.cast<bool>();
 }
 
 void PyExecutorImpl::clear_multimodal_cache() {
@@ -285,7 +326,7 @@ void PyExecutorImpl::clear_multimodal_cache() {
 ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                 const torch::Tensor& positions,
                                 std::vector<KVCache>& kv_caches,
-                                const ModelParamsView& params) {
+                                ModelParams& params) {
   torch::NoGradGuard no_grad;
   PyCausalLM::set_active_instance(py_causal_lm_);
 
@@ -293,13 +334,8 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
       params.attn_metadata;
   if (!attn_metadata) {
-    layer::AttentionMetadataBuildOptions build_options{
-        .is_draft_engine = options_.is_draft_engine()};
-    if (build_options.is_draft_engine) {
-      build_options.chunked_block_diffusion =
-          SpeculativeConfig::chunked_block_diffusion(
-              options_.speculative_algorithm(), args_.model_type());
-    }
+    const layer::AttentionMetadataBuildOptions build_options{
+        .materialize_fia_attn_mask_ = false};
     attn_metadata = std::make_shared<layer::AttentionMetadata>(
         layer::AttentionMetadataBuilder::build(params,
                                                enable_mla_,
@@ -307,42 +343,32 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                                device_,
                                                build_options));
   }
-  const bool layerwise_kv_load =
-      params.parallel.layer_wise_load_synchronizer != nullptr &&
-      supports_layerwise_kv_load_ &&
-      !(params.meta.batch_forward_type.is_decode() &&
-        params.meta.q_max_seq_len > 1) &&
-      (attn_metadata->is_prefill || attn_metadata->is_chunked_prefill);
-  if (params.parallel.layer_wise_load_synchronizer != nullptr) {
+  const auto& kv_load_synchronizer =
+      params.parallel.layer_wise_load_synchronizer;
+  bool layerwise_kv_load = false;
+  if (kv_load_synchronizer) {
+    layerwise_kv_load =
+        supports_layerwise_kv_load_ &&
+        !params.meta.batch_forward_type.is_decode() &&
+        (attn_metadata->is_prefill() || attn_metadata->is_chunked_prefill());
     VLOG(1) << "[HostKV][PythonLoad] batch_id=" << params.meta.batch_id
             << ", mode=" << (layerwise_kv_load ? "layerwise" : "wait_all")
-            << ", groups="
-            << params.parallel.layer_wise_load_synchronizer->size();
-    // Captured graphs and models without load hooks retain the per-batch
-    // fence. Eager prefill inserts waits at its actual layer consumers.
+            << ", groups=" << kv_load_synchronizer->size();
     if (!layerwise_kv_load) {
-      CHECK(params.parallel.layer_wise_load_synchronizer
-                ->wait_all_on_current_stream())
+      CHECK(kv_load_synchronizer->wait_all_on_current_stream())
           << "Python model Host KV reload failed.";
     }
   }
-  if (!enable_mla_ && py_causal_lm_->cp_size() == 1 &&
-      py_causal_lm_->kv_split_size() > 1) {
-    const KVShardLayout layout(options_.block_size(),
-                               py_causal_lm_->kv_split_size(),
-                               py_causal_lm_->kv_split_rank());
+  if (kv_shard_layout_) {
     attn_metadata->kv_shard_batch_metadata =
-        layer::build_kv_shard_batch_metadata(*attn_metadata, layout);
+        layer::build_kv_shard_batch_metadata(*attn_metadata, *kv_shard_layout_);
   }
   py::gil_scoped_acquire gil;
 
   bind_kv_caches(kv_caches);
 
   py::object py_metadata =
-      py::cast(PyAttentionMetadataView(attn_metadata,
-                                       params,
-                                       options_.is_draft_engine(),
-                                       options_.block_size()));
+      py::cast(PyAttentionMetadataView(attn_metadata, params));
   py::object py_input_batch_metadata =
       requires_input_batch_metadata_
           ? py::cast(ExecutionBatchMetadata(params.meta.execution_batch))
@@ -353,13 +379,14 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
       optional_tensor(params.embedding.input_embedding);
   py::object deepstack_input_embeds = py::none();
   py::object topk_indices = mtp_topk_indices(params);
-  torch::Tensor execution_tokens =
-      materialize_graph_speculative_verify_tokens(tokens, params.graph);
+  const auto& execution_tokens = params.graph.input_tokens_override.defined()
+                                     ? params.graph.input_tokens_override
+                                     : tokens;
 
   // Full encoder outputs belong to the MM items; the shared gather selects
   // this step's chunk rows and builds modality masks before Python merges them.
-  if (params.has_multimodal() && params.multimodal().mm_data.valid()) {
-    auto& mm_data = params.multimodal().mm_data;
+  if (params.has_multimodal() && params.multimodal->mm_data.valid()) {
+    auto& mm_data = params.multimodal->mm_data;
     if (encoder_cache_) {
       EncoderCacheLookupVisitor lookup(encoder_cache_.get());
       CHECK(mm_data.foreach (lookup));
@@ -448,28 +475,21 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
         mm_data.get<torch::Tensor>(get_embedding_key(MMType::VIDEO)));
     py::object audio_embeds = optional_tensor(
         mm_data.get<torch::Tensor>(get_embedding_key(MMType::AUDIO)));
-    if (!audio_embeds.is_none()) {
-      const auto audio_mask = mm_data.get<torch::Tensor>("audio|mask");
-      CHECK(audio_mask.has_value());
-      CHECK_EQ(audio_mask->numel(), execution_tokens.numel());
-      input_embedding = top_model.attr("get_input_embeddings")(
-          execution_tokens,
-          image_embeds,
-          video_embeds,
-          audio_embeds,
-          audio_mask->view(execution_tokens.sizes()));
-    } else if (!image_embeds.is_none() || !video_embeds.is_none()) {
-      py::object visual_embedding = top_model.attr("get_input_embeddings")(
-          execution_tokens, image_embeds, video_embeds);
-      if (args_.model_type() == "qwen3_vl") {
-        py::tuple visual_inputs = visual_embedding.cast<py::tuple>();
-        input_embedding = visual_inputs[0];
-        deepstack_input_embeds = visual_inputs[1];
-      } else {
-        // Each visual model returns this step's merged embeddings. The
-        // decoder receives them explicitly instead of retaining request state.
-        input_embedding = std::move(visual_embedding);
+    if (!image_embeds.is_none() || !video_embeds.is_none() ||
+        !audio_embeds.is_none()) {
+      py::kwargs embedding_kwargs;
+      if (!audio_embeds.is_none()) {
+        const auto audio_mask = mm_data.get<torch::Tensor>("audio|mask");
+        CHECK(audio_mask.has_value());
+        CHECK_EQ(audio_mask->numel(), execution_tokens.numel());
+        embedding_kwargs["audio_embeds"] = audio_embeds;
+        embedding_kwargs["audio_mask"] =
+            audio_mask->view(execution_tokens.sizes());
       }
+      py::object embeddings = top_model.attr("get_input_embeddings")(
+          execution_tokens, image_embeds, video_embeds, **embedding_kwargs);
+      input_embedding = embeddings.attr("input_embedding");
+      deepstack_input_embeds = embeddings.attr("deepstack_input_embeds");
     }
   }
 
@@ -482,19 +502,12 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   // path, so it is excluded here. The 2-D shape itself is the mRoPE signal:
   // non-mRoPE models never receive 2-D positions, so no config flag is needed.
   torch::Tensor positions_arg = positions;
-  if (positions.dim() == 2 && !attn_metadata->is_prefill &&
-      !attn_metadata->is_chunked_prefill) {
+  if (positions.dim() == 2 && !attn_metadata->is_prefill() &&
+      !attn_metadata->is_chunked_prefill()) {
     positions_arg = positions.slice(/*dim=*/0, /*start=*/0, /*end=*/1)
                         .squeeze(0)
                         .contiguous();
   }
-
-  py::object py_sync = py::none();
-#if defined(USE_NPU)
-  if (params.parallel.layer_synchronizer) {
-    py_sync = py::cast(params.parallel.layer_synchronizer);
-  }
-#endif
 
   py::object expert_load_data = optional_tensor(params.expert.expert_load_data);
   py::object eplb_decode_token_mask =
@@ -507,8 +520,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     graph_kwargs["deepstack_input_embeds"] = deepstack_input_embeds;
   }
   if (layerwise_kv_load) {
-    graph_kwargs["kv_load_synchronizer"] =
-        py::cast(params.parallel.layer_wise_load_synchronizer);
+    graph_kwargs["kv_load_synchronizer"] = py::cast(kv_load_synchronizer);
     graph_kwargs["kv_load_layers_per_event"] = params.parallel.layers_per_event;
   }
   py::object hidden_obj =
@@ -516,23 +528,13 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                    positions_arg,
                                    py_metadata,
                                    input_embedding,
-                                   py_sync,
+                                   py_layer_synchronizer(params),
                                    topk_indices,
-                                   /*enable_graph=*/false,
                                    expert_load_data,
                                    eplb_decode_token_mask,
                                    params.meta.is_graph_warmup,
                                    py_input_batch_metadata,
                                    **graph_kwargs);
-  if (layerwise_kv_load && params.parallel.draft_load_event_index.has_value()) {
-    // Target prefill can overlap its own reload, but a following draft body
-    // must still observe the composite handle's draft-cache completion.
-    py::gil_scoped_release release;
-    CHECK(params.parallel.layer_wise_load_synchronizer
-              ->wait_layer_on_current_stream(
-                  *params.parallel.draft_load_event_index))
-        << "Python model draft Host KV reload failed.";
-  }
   if (py::isinstance<py::tuple>(hidden_obj)) {
     py::tuple output = hidden_obj.cast<py::tuple>();
     CHECK(output.size() == 2 || output.size() == 3)

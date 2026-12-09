@@ -22,16 +22,21 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "chat.pb.h"
 #include "common/options.h"
 #include "common/rate_limiter.h"
 #include "core/common/message.h"
 #include "core/common/metrics.h"
 #include "core/common/types.h"
+#include "core/framework/config/disagg_pd_config.h"
+#include "core/framework/config/model_config.h"
+#include "core/util/scope_guard.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/config/service_config.h"
 #include "framework/model/model_args.h"
@@ -247,7 +252,6 @@ class LLMRequestFactoryTest : public ::testing::Test {
   void SetUp() override {
     previous_json_object_output_ =
         ServiceConfig::get_instance().enable_json_object_output();
-    ServiceConfig::get_instance().enable_json_object_output(true);
     // Simulate the caller (service entry) having acquired a rate-limit slot.
     ASSERT_TRUE(rate_limiter_.acquire().ok());
     ASSERT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
@@ -290,9 +294,83 @@ class LLMRequestFactoryTest : public ::testing::Test {
   std::unique_ptr<FakeChatTemplate> chat_template_;
   ModelArgs model_args_;
   Options options_;
-  RateLimiter rate_limiter_;
+  RateLimiter rate_limiter_{/*max_concurrent_requests=*/0};
   bool previous_json_object_output_ = true;
 };
+
+class LLMRequestFirstTokenTest
+    : public LLMRequestFactoryTest,
+      public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
+
+TEST_P(LLMRequestFirstTokenTest,
+       RetainsInstancePolicyForExistingAndExpandedSequences) {
+  const auto [retain_first_token, overlap] = GetParam();
+  DisaggPDConfig& config = DisaggPDConfig::get_instance();
+  const bool previous_disagg_pd = config.enable_disagg_pd();
+  ScopeGuard restore([&] { config.enable_disagg_pd(previous_disagg_pd); });
+  config.enable_disagg_pd(!retain_first_token);
+  options_.enable_disagg_pd(retain_first_token)
+      .enable_schedule_overlap(overlap);
+  auto factory = make_factory();
+  CallbackCapture capture;
+  RequestParams params;
+  params.n = 2;
+  params.max_tokens = 4;
+  params.logprobs = true;
+  params.top_logprobs = 2;
+  auto request = factory->create(/*prompt=*/"hello",
+                                 /*prompt_tokens=*/std::nullopt,
+                                 params,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture));
+  ASSERT_NE(request, nullptr);
+  ASSERT_EQ(request->sequences().size(), 1u);
+
+  options_.enable_disagg_pd(!retain_first_token)
+      .enable_schedule_overlap(!overlap);
+  config.enable_disagg_pd(retain_first_token);
+  ASSERT_TRUE(request->expand_sequences(/*share_prefix=*/false));
+  ASSERT_EQ(request->sequences().size(), 2u);
+  config.enable_disagg_pd(!retain_first_token);
+
+  std::vector<int64_t> top_tokens = {kNonStopToken, kNonStopToken + 1};
+  std::vector<float> top_logprobs = {-0.1f, -1.0f};
+  Token first(kNonStopToken);
+  first.logprob = -0.1f;
+  first.top_tokens = top_tokens;
+  first.top_logprobs = top_logprobs;
+  Token second(kNonStopToken + 1);
+  second.logprob = -0.5f;
+  for (const auto& sequence : request->sequences()) {
+    SCOPED_TRACE(sequence->index());
+    sequence->kv_state().set_kv_cache_tokens_num(sequence->num_prompt_tokens());
+    EXPECT_FALSE(sequence->first_token().has_value());
+    for (const Token& token : {first, second}) {
+      SCOPED_TRACE(token.id);
+      if (overlap) {
+        sequence->append_token(Token(/*id=*/-1));
+        sequence->update_last_step_token(token, /*token_offset=*/0);
+      } else {
+        sequence->append_token(token);
+      }
+      ASSERT_EQ(sequence->first_token().has_value(), retain_first_token);
+      if (!retain_first_token) {
+        continue;
+      }
+      const RemoteToken& retained = *sequence->first_token();
+      EXPECT_EQ(retained.token_id, first.id);
+      ASSERT_TRUE(retained.token_logprob.has_value());
+      EXPECT_FLOAT_EQ(*retained.token_logprob, *first.logprob);
+      EXPECT_EQ(retained.token_top_tokens, top_tokens);
+      EXPECT_EQ(retained.token_top_logprobs, top_logprobs);
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(RetentionAndOverlap,
+                         LLMRequestFirstTokenTest,
+                         ::testing::Combine(::testing::Bool(),
+                                            ::testing::Bool()));
 
 TEST_F(LLMRequestFactoryTest, RejectsEmptyPromptAndReleasesRateLimitSlot) {
   auto factory = make_factory();
@@ -335,14 +413,11 @@ TEST_F(LLMRequestFactoryTest,
       HISTOGRAM_server_time_to_first_token_latency_milliseconds.count();
   const auto first_token_time = arrival_time + std::chrono::seconds(3);
   EXPECT_FALSE(request->record_server_first_token(first_token_time));
-  EXPECT_FALSE(request->server_ttft_seconds().has_value());
 
   Sequence& sequence = *request->sequences().back();
   sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
   sequence.append_token(Token(kNonStopToken));
   EXPECT_TRUE(request->record_server_first_token(first_token_time));
-  ASSERT_TRUE(request->server_ttft_seconds().has_value());
-  EXPECT_DOUBLE_EQ(*request->server_ttft_seconds(), 3.0);
   EXPECT_DOUBLE_EQ(sequence.time_to_first_token_latency_seconds(), 0.0);
   EXPECT_EQ(HISTOGRAM_server_time_to_first_token_latency_milliseconds.count(),
             sample_count + 1);
@@ -353,7 +428,6 @@ TEST_F(LLMRequestFactoryTest,
   other_sequence.append_token(Token(kNonStopToken));
   EXPECT_FALSE(request->record_server_first_token(first_token_time +
                                                   std::chrono::seconds(1)));
-  EXPECT_DOUBLE_EQ(*request->server_ttft_seconds(), 3.0);
   EXPECT_EQ(HISTOGRAM_server_time_to_first_token_latency_milliseconds.count(),
             sample_count + 1);
 }
@@ -395,11 +469,9 @@ TEST_F(LLMRequestFactoryTest, ServerTtftRequiresAdmissionAndUncancelledOutput) {
 
   request->state().arrival_time.reset();
   EXPECT_FALSE(request->record_server_first_token());
-  EXPECT_FALSE(request->server_ttft_seconds().has_value());
   request->state().arrival_time = std::chrono::steady_clock::now();
   request->set_cancel();
   EXPECT_FALSE(request->record_server_first_token());
-  EXPECT_FALSE(request->server_ttft_seconds().has_value());
   EXPECT_EQ(HISTOGRAM_server_time_to_first_token_latency_milliseconds.count(),
             sample_count);
 }
@@ -682,6 +754,95 @@ TEST_F(LLMRequestFactoryTest, MtpCreatesJsonObjectChatRequest) {
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 }
 
+TEST_F(LLMRequestFactoryTest, JsonReasoningUsesInstanceAndRequestSettings) {
+  auto& config = ModelConfig::get_instance();
+  const std::string previous_parser = config.reasoning_parser();
+  ScopeGuard restore([&] { config.reasoning_parser(previous_parser); });
+  auto factory = make_factory();
+  rate_limiter_.decrease_one_request();
+
+  struct TestCase {
+    std::optional<std::string> parser;
+    nlohmann::json kwargs;
+    std::optional<ChatTemplateGenerationMode> mode;
+    bool reasoning_enabled;
+  };
+  const std::vector<TestCase> cases = {
+      {std::nullopt, nlohmann::json::object(), std::nullopt, false},
+      {"", nlohmann::json::object(), std::nullopt, false},
+      {"deepseek_r1", nlohmann::json::object(), std::nullopt, true},
+      {"deepseek_r1", {{"reasoning_effort", "low"}}, std::nullopt, true},
+      {"deepseek_r1", {{"enable_thinking", false}}, std::nullopt, false},
+      {"deepseek_r1", {{"thinking", false}}, std::nullopt, false},
+      {std::nullopt, {{"enable_thinking", true}}, std::nullopt, true},
+      {std::nullopt, {{"thinking", true}}, std::nullopt, true},
+      {std::nullopt,
+       {{"enable_thinking", false}, {"thinking", true}},
+       std::nullopt,
+       true},
+      {std::nullopt,
+       {{"enable_thinking", true}, {"thinking", false}},
+       std::nullopt,
+       true},
+      {"deepseek_r1", {{"enable_thinking", "true"}}, std::nullopt, false},
+      {"deepseek_r1",
+       {{"thinking", true}},
+       ChatTemplateGenerationMode::CHAT,
+       false},
+      {std::nullopt,
+       {{"thinking", false}},
+       ChatTemplateGenerationMode::REASONING,
+       true},
+  };
+
+  for (const std::string global_parser : {"", "deepseek_r1"}) {
+    config.reasoning_parser(global_parser);
+    for (const TestCase& test_case : cases) {
+      SCOPED_TRACE(::testing::Message()
+                   << "global=" << global_parser
+                   << ", instance=" << test_case.parser.value_or("unset")
+                   << ", kwargs=" << test_case.kwargs.dump());
+      options_.reasoning_parser(test_case.parser);
+      ASSERT_TRUE(rate_limiter_.acquire().ok());
+      RequestParams params;
+      params.response_format = ResponseFormatType::JSON_OBJECT;
+      params.chat_template_kwargs = test_case.kwargs;
+      CallbackCapture capture;
+
+      auto request = factory->create("hello",
+                                     /*prompt_tokens=*/std::nullopt,
+                                     params,
+                                     /*call=*/std::nullopt,
+                                     make_capture_callback(&capture),
+                                     test_case.mode);
+
+      ASSERT_NE(request, nullptr);
+      EXPECT_FALSE(capture.called);
+      EXPECT_EQ(request->state().json_reasoning_enabled,
+                test_case.reasoning_enabled);
+      ASSERT_NE(request->state().json_object_grammar, nullptr);
+      ASSERT_EQ(request->sequences().size(), 1U);
+      const JsonObjectGrammarState* grammar_state =
+          request->sequences().front()->json_object_state();
+      ASSERT_NE(grammar_state, nullptr);
+      EXPECT_EQ(grammar_state->snapshot().reasoning_enabled,
+                test_case.reasoning_enabled);
+      if (test_case.reasoning_enabled) {
+        JsonObjectGrammarState after_reasoning = grammar_state->clone_state();
+        std::vector<int32_t> end_tokens;
+        ASSERT_TRUE(tokenizer_->encode("</think>",
+                                       &end_tokens,
+                                       /*add_special_tokens=*/false));
+        for (const int32_t token : end_tokens) {
+          ASSERT_TRUE(after_reasoning.accept_token(token));
+        }
+        EXPECT_FALSE(after_reasoning.in_reasoning());
+      }
+    }
+  }
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
 TEST_F(LLMRequestFactoryTest, MtpMinimumLengthIsIndependentOfOverlap) {
   for (const bool overlap : {false, true}) {
     SCOPED_TRACE(overlap);
@@ -742,11 +903,15 @@ TEST_F(LLMRequestFactoryTest, MtpSamplingControlsAreIndependentOfOverlap) {
   }
 }
 
-TEST_F(LLMRequestFactoryTest, JsonObjectReachesGrammarValidation) {
+TEST_F(LLMRequestFactoryTest,
+       InstanceJsonObjectOptionEnablesGrammarValidation) {
+  ServiceConfig::get_instance().enable_json_object_output(false);
+  options_.enable_json_object_output(true);
   auto factory = make_factory();
   CallbackCapture capture;
-  RequestParams sp;
-  sp.response_format = ResponseFormatType::JSON_OBJECT;
+  proto::ChatRequest rpc_request;
+  rpc_request.mutable_response_format()->set_type("json_object");
+  RequestParams sp(rpc_request, "", "");
 
   auto request = factory->create(
       /*prompt=*/"hello world",
@@ -763,6 +928,30 @@ TEST_F(LLMRequestFactoryTest, JsonObjectReachesGrammarValidation) {
       capture.status->message(),
       "JSON object constraint requires a recognizable chat generation mode");
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(LLMRequestFactoryTest,
+       InstanceJsonObjectOptionDisablesGrammarValidation) {
+  ServiceConfig::get_instance().enable_json_object_output(true);
+  options_.enable_json_object_output(false);
+  auto factory = make_factory();
+  CallbackCapture capture;
+  proto::ChatRequest rpc_request;
+  rpc_request.mutable_response_format()->set_type("json_object");
+  RequestParams sp(rpc_request, "", "");
+
+  auto request = factory->create("hello world",
+                                 /*prompt_tokens=*/std::nullopt,
+                                 sp,
+                                 /*call=*/std::nullopt,
+                                 make_capture_callback(&capture),
+                                 ChatTemplateGenerationMode::UNKNOWN);
+
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  EXPECT_FALSE(request->state().sampling_param.json_object);
+  EXPECT_EQ(request->state().json_object_grammar, nullptr);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 1);
 }
 
 // verify_params only knows the model-agnostic 2000 cap; the factory knows the

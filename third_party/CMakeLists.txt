@@ -4,7 +4,7 @@ add_subdirectory(sentencepiece)
 add_subdirectory(minja)
 add_subdirectory(brpc)
 add_subdirectory(smhasher/src)
-add_subdirectory(cpprestsdk)
+include(cpprestsdk)
 if(USE_MUSA AND TARGET cpprest)
   # mcc_wrapper diagnoses signed conversions in cpprestsdk headers more
   # aggressively than the host compiler. Keep the suppression local to the
@@ -14,31 +14,12 @@ if(USE_MUSA AND TARGET cpprest)
     -Wno-error=sign-conversion
   )
 endif()
-set(CPPREST_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/cpprestsdk/Release/include)
 set(CPPREST_LIB ${CMAKE_BINARY_DIR}/third_party/cpprestsdk/Release/Binaries/libcpprest.a)
-
-# GCC 12+ strict check workaround for cpprestsdk
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND 
-   CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
-    if(TARGET cpprest)
-        target_compile_options(cpprest PRIVATE -Wno-restrict -Wno-attributes)
-        message(STATUS "Applied GCC 12+ warning suppressions for cpprestsdk")
-    endif()
-endif()
 
 add_subdirectory(etcd_cpp_apiv3)
 add_subdirectory(xxHash)
 add_subdirectory(spdlog)
 
-if(USE_NPU)
-  add_subdirectory(torch_npu_ops)
-  # These internal ATB caches have incompatible namesakes in torch_npu's
-  # libop_plugin_atb. Keep their instances and methods local to each binary.
-  set_target_properties(torch_npu_kernels PROPERTIES
-    CXX_VISIBILITY_PRESET hidden
-    VISIBILITY_INLINES_HIDDEN ON
-  )
-endif()
 add_subdirectory(Mooncake)
 
 target_include_directories(mooncake_store PUBLIC

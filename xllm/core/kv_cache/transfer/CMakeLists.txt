@@ -2,6 +2,19 @@ include(cc_library)
 
 cc_library(
   NAME
+    pd_cache_transfer
+  HDRS
+    pd_cache_transfer.h
+  SRCS
+    pd_cache_transfer.cpp
+  DEPS
+    :kv_cache_block_types
+    :common
+    glog::glog
+)
+
+cc_library(
+  NAME
     cache_layout
   HDRS
     cache_layout.h
@@ -70,7 +83,8 @@ cc_library(
   HDRS
     kv_transfer.h
     kv_transfer_coordinator_base.h
-    virtual_kv_transfer_memory_provider.h
+    vmm_kv_transfer_provider.h
+    kv_store_backend.h
     kv_cache_store.h
     mooncake_store_backend.h
     host_transfer/layout.h
@@ -85,11 +99,13 @@ cc_library(
   SRCS
     kv_transfer.cpp
     kv_transport_codec.cpp
+    kv_store_backend.cpp
     kv_cache_store.cpp
     mooncake_store_backend.cpp
     host_transfer/layout.cpp
     host_transfer/transfer.cpp
     host_transfer/transfer_utils.cpp
+    $<$<BOOL:${USE_NPU}>:host_transfer/fabric_transfer.cpp>
     host_transfer/basic_transfer.cpp
     host_transfer/compact_transfer.cpp
     host_transfer/compact_load_executor.cpp
@@ -108,6 +124,7 @@ cc_library(
     :util
     :platform
     $<$<BOOL:${USE_NPU}>:graph>
+    $<$<BOOL:${USE_NPU}>:pybind11::embed>
     glog::glog
     $<$<BOOL:${USE_NPU}>:c_sec>
     torch
@@ -117,4 +134,18 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:platform_npu>
     $<$<BOOL:${USE_DCU}>:hip::host>
     $<$<BOOL:${USE_MLU}>:mlu_kernels>
+)
+
+cc_library(
+  NAME
+    vmm_kv_transfer_factory
+  HDRS
+    vmm_kv_transfer_factory.h
+  SRCS
+    vmm_kv_transfer_factory.cpp
+  DEPS
+    :vmm_kv_cache_storage
+    :global_virtual_memory_region
+    :kv_cache_memory_interfaces
+    glog::glog
 )

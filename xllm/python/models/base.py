@@ -24,13 +24,52 @@ PyCausalLM no longer calls model.forward() directly.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
 
 if TYPE_CHECKING:
-    from xllm_weight_loader import StateDict
+    from xllm.python.model_loader import StateDictLike
+
+
+def pick_config_value(config: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
+    for key in keys:
+        value = config.get(key)
+        if value is not None:
+            return value
+    return default
+
+
+def vision_grid_dimensions(grid_thw: torch.Tensor | list[list[int]]) -> list[list[int]]:
+    if isinstance(grid_thw, torch.Tensor):
+        dimensions = cast("list[list[int]]", grid_thw.tolist())  # pyright: ignore[reportUnknownMemberType]
+        return [[int(t), int(h), int(w)] for t, h, w in dimensions]
+    return grid_thw
+
+
+def vision_spatial_position_ids(
+    patch_height: int, patch_width: int, merge_size: int, device: torch.device
+) -> torch.Tensor:
+    vertical = torch.arange(patch_height, device=device).unsqueeze(1).expand(-1, patch_width)
+    horizontal = torch.arange(patch_width, device=device).unsqueeze(0).expand(patch_height, -1)
+    ids = torch.stack((vertical, horizontal), dim=-1)
+    merged_shape = (patch_height // merge_size, merge_size, patch_width // merge_size, merge_size, 2)
+    return ids.reshape(merged_shape).transpose(1, 2).reshape(-1, 2)
+
+
+@dataclass(frozen=True)
+class MultimodalEmbeddings:
+    """Per-step decoder inputs owned by the caller across request preparation.
+
+    DeepStack models supply a tuple, including an empty tuple for text-only
+    chunks. Other models leave it unset so decoder graph admission is preserved.
+    """
+
+    input_embedding: torch.Tensor
+    deepstack_input_embeds: tuple[torch.Tensor, ...] | None = None
 
 
 class PyModelBase(nn.Module):
@@ -42,15 +81,16 @@ class PyModelBase(nn.Module):
     """
 
     model: nn.Module
-    lm_head: nn.Module
+    lm_head: nn.Module | None
+    hidden_rotation: torch.Tensor | None = None
+    _lm_head_rotation: torch.Tensor | None = None
 
     @staticmethod
-    def resolve_dtype(dtype: object) -> torch.dtype:
-        """Resolve a torch dtype from a ``torch.dtype`` or its string name."""
+    def resolve_dtype(config: Mapping[str, object]) -> torch.dtype:
+        dtype = config.get("dtype") or config.get("torch_dtype") or torch.bfloat16
         if isinstance(dtype, torch.dtype):
             return dtype
-        name = dtype if dtype else "bfloat16"
-        resolved = getattr(torch, name, None)
+        resolved = getattr(torch, str(dtype), None)
         if not isinstance(resolved, torch.dtype):
             raise ValueError(f"Unknown dtype: {dtype!r}")
         return resolved
@@ -58,15 +98,17 @@ class PyModelBase(nn.Module):
     def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
         if selected_idxes is not None and selected_idxes.numel() > 0:
             hidden = hidden.index_select(0, selected_idxes)
-        return self.lm_head(hidden)
+        head = cast("nn.Module", self.lm_head)
+        rotation = self._lm_head_rotation
+        if rotation is None:
+            return cast("torch.Tensor", head(hidden))
+        head_dtype = cast("torch.Tensor", head.weight).dtype
+        rotated = (hidden.to(rotation.dtype) @ rotation).to(head_dtype)
+        logits = cast("torch.Tensor", head(rotated))
+        return logits.to(hidden.dtype)
 
     # -- weight loading -------------------------------------------------------
-    def load_weights(
-        self,
-        state_dicts: list[StateDict],
-        tp_rank: int,
-        tp_size: int,
-    ) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         """Load checkpoint weights into this model's parameters.
 
         Called by the C++ bridge (``PyCausalLM::load_model``).
@@ -75,9 +117,27 @@ class PyModelBase(nn.Module):
         """
         raise NotImplementedError
 
-    def adapt_weights_for_reference_model(
-        self,
-        reference_model_path: str,
-    ) -> None:
-        """Adapt loaded draft weights to the reference model's runtime basis."""
-        del reference_model_path
+    def rotate_context_projection(self, target: PyModelBase) -> None:
+        rotation = target.hidden_rotation
+        if rotation is None:
+            return
+        projection = cast("torch.Tensor | None", getattr(self.model, "context_projection_weight", None))
+        if projection is not None:
+            with torch.no_grad():
+                blocks = projection.float().reshape(-1, rotation.size(0))
+                frame = rotation.to(device=projection.device, dtype=torch.float32)
+                projection.copy_((blocks @ frame).reshape_as(projection))
+
+    def share_lm_head(self, target: PyModelBase) -> None:
+        if self.lm_head is None:
+            self.lm_head = target.lm_head
+            rotation = target.hidden_rotation
+            if rotation is not None and getattr(self.model, "context_projection_weight", None) is not None:
+                self._lm_head_rotation = rotation
+
+    def share_embed_tokens(self, target: PyModelBase) -> None:
+        if cast("nn.Module | None", self.model.embed_tokens) is None:
+            self.model.embed_tokens = target.model.embed_tokens
+            rotation = target.hidden_rotation
+            if rotation is not None and getattr(self.model, "context_projection_weight", None) is not None:
+                self.model.embedding_rotation = rotation

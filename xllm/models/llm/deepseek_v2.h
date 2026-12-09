@@ -86,9 +86,9 @@ class DeepseekV2ModelImpl : public torch::nn::Module {
   ModelOutput forward_native(torch::Tensor tokens,
                              torch::Tensor positions,
                              std::vector<KVCache>& kv_caches,
-                             const ModelParamsView& input_params) {
+                             const ModelParams& input_params) {
     // for dp, if tokens is empty, set tokens to 1 and positions to 0
-    ModelParamsView modified_input_params = input_params.clone().view();
+    ModelParams modified_input_params = input_params.clone();
     if (dp_size_ > 1) {
       if (tokens.sizes() == 0) {
         tokens = torch::tensor({1}).to(torch::kInt32).to(device_);
@@ -126,7 +126,7 @@ class DeepseekV2ModelImpl : public torch::nn::Module {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) {
+                      const ModelParams& input_params) {
     return forward_native(tokens, positions, kv_caches, input_params);
   }
 
@@ -178,7 +178,7 @@ class DeepseekV2ModelImpl : public torch::nn::Module {
       torch::Tensor& positions,
       layer::AttentionMetadata& attn_metadata,
       KVCache& kv_cache,
-      const ModelParamsView& input_params) {
+      const ModelParams& input_params) {
     return layer(hidden_states,
                  residual,
                  positions,
@@ -192,9 +192,9 @@ class DeepseekV2ModelImpl : public torch::nn::Module {
                           torch::Tensor& positions,
                           layer::AttentionMetadata& attn_metadata,
                           std::vector<KVCache>& kv_caches,
-                          const ModelParamsView& input_params) {
+                          const ModelParams& input_params) {
     for (size_t i = 0; i < layers_.size(); ++i) {
-      if (!input_params.synchronize_layer(static_cast<uint32_t>(i))) {
+      if (!input_params.parallel.synchronize_layer(static_cast<uint32_t>(i))) {
         return false;
       }
       // NOTE: we will remove this until refactor flashinfer API
@@ -273,8 +273,7 @@ REGISTER_MODEL_ARGS(deepseek_v2, [&] {
   LOAD_ARG_OR(eos_token_id, "eos_token_id", 100001);
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 100000);
   LOAD_ARG_OR(rope_theta, "rope_theta", 10000.0f);
-  LOAD_ARG_OR(use_sliding_window, "use_sliding_window", false);
-  LOAD_ARG_OR(sliding_window, "sliding_window", 4096);
+  LOAD_SLIDING_WINDOW(/*default_value=*/4096);
   LOAD_ARG_OR(max_window_layers, "max_window_layers", 27);
 
   LOAD_ARG_OR(first_k_dense_replace, "first_k_dense_replace", 1);

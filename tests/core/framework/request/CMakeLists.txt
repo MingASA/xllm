@@ -12,6 +12,7 @@ cc_test(
     :config
     :request
     :processors
+    :chat_template_factory
     :jinja_chat_template
     $<$<BOOL:${USE_MLU}>:torch_mlu>
     $<$<BOOL:${USE_NPU}>:torch_npu>
@@ -144,6 +145,7 @@ cc_test(
     request_prefix_cache_tokens_test.cpp
   DEPS
     :block
+    :kv_cache_manager
     :config
     :request
     GTest::gtest_main

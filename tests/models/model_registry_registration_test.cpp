@@ -35,7 +35,7 @@ class RegistryTestModel final : public CausalVLM {
   ModelOutput forward(const torch::Tensor& /*tokens*/,
                       const torch::Tensor& /*positions*/,
                       std::vector<KVCache>& /*kv_caches*/,
-                      const ModelParamsView& /*parameters*/) override {
+                      const ModelParams& /*parameters*/) override {
     return {};
   }
 
@@ -56,11 +56,10 @@ class RegistryTestModel final : public CausalVLM {
 
   void update_expert_weight(int32_t /*layer_id*/) override {}
 
-  MMDict encode(const ModelParamsView& /*parameters*/) override { return {}; }
+  MMDict encode(const ModelParams& /*parameters*/) override { return {}; }
 
-  torch::Tensor get_input_embeddings(
-      const torch::Tensor& /*input_ids*/,
-      const ModelParamsView& /*input_params*/) override {
+  torch::Tensor get_input_embeddings(const torch::Tensor& /*input_ids*/,
+                                     ModelParams& /*input_params*/) override {
     return {};
   }
 
@@ -145,8 +144,8 @@ TEST(ModelRegistryRegistrationTest, HigherPriorityReplacesFactory) {
 }
 
 TEST(ModelRegistryRegistrationTest, DirectSubclassMacroRegistersFactory) {
-  const CausalLMFactory factory =
-      ModelRegistry::get_causallm_factory("registry_macro_model");
+  const CausalLMFactory factory = ModelRegistry::get_causallm_factory(
+      /*name=*/"registry_macro_model", /*implementation=*/"native");
   ASSERT_TRUE(factory);
   std::unique_ptr<CausalLM> model = factory(ModelContext{});
   EXPECT_NE(dynamic_cast<MacroRegisteredModel*>(model.get()), nullptr);
@@ -154,8 +153,8 @@ TEST(ModelRegistryRegistrationTest, DirectSubclassMacroRegistersFactory) {
   ASSERT_EQ(model->children().size(), 1);
   EXPECT_FALSE(model->children().front()->is_training());
 
-  const CausalLMFactory alias_factory =
-      ModelRegistry::get_causallm_factory("registry_macro_lm_alias");
+  const CausalLMFactory alias_factory = ModelRegistry::get_causallm_factory(
+      /*name=*/"registry_macro_lm_alias", /*implementation=*/"native");
   ASSERT_TRUE(alias_factory);
   std::unique_ptr<CausalLM> alias_model = alias_factory(ModelContext{});
   EXPECT_NE(dynamic_cast<MacroRegisteredModel*>(alias_model.get()), nullptr);
@@ -354,6 +353,24 @@ TEST(ModelRegistryRegistrationTest, DerivedContextsPreserveExtensionSelection) {
   const ModelContext quant_context = context.with_quant_args(QuantArgs{});
   EXPECT_EQ(parallel_context.get_extension_impl(), "custom");
   EXPECT_EQ(quant_context.get_extension_impl(), "custom");
+}
+
+TEST(ModelRegistryRegistrationTest,
+     DerivedContextsPreserveChunkedPrefillSelection) {
+  const ModelContext context(
+      ParallelArgs(/*rank=*/0, /*world_size=*/1, nullptr),
+      ModelArgs{},
+      QuantArgs{},
+      torch::TensorOptions().device(torch::kCPU),
+      /*num_speculative_tokens=*/0,
+      /*enable_chunked_prefill=*/false);
+
+  EXPECT_FALSE(context.enable_chunked_prefill());
+  EXPECT_FALSE(context
+                   .with_parallel_args(
+                       ParallelArgs(/*rank=*/0, /*world_size=*/1, nullptr))
+                   .enable_chunked_prefill());
+  EXPECT_FALSE(context.with_quant_args(QuantArgs{}).enable_chunked_prefill());
 }
 
 }  // namespace

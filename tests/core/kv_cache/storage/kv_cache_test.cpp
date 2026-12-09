@@ -17,6 +17,18 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#if defined(USE_NPU)
+#include <pybind11/embed.h>
+
+#ifdef TORCH_HIGHER_THAN_PTA6
+#include <torch_npu/csrc/core/npu/NPUFormat.h>
+#include <torch_npu/csrc/framework/OpCommand.h>
+#else
+#include <torch_npu/csrc/aten/NPUNativeFunctions.h>
+#include <torch_npu/csrc/framework/utils/OpPreparation.h>
+#endif
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <functional>
@@ -28,12 +40,15 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/kv_cache/block/block.h"
+#include "core/kv_cache/layout/cache_partition_builder.h"
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/storage/deepseek_v4_kv_cache_impl.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/kv_cache/storage/kv_cache_create_options.h"
@@ -42,6 +57,7 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_tensor_allocator.h"
 #include "core/kv_cache/storage/linear_state_slot_table.h"
 #include "core/kv_cache/storage/static_kv_tensor_allocator.h"
+#include "core/util/scope_guard.h"
 #include "core/util/tensor_helper.h"
 #include "platform/device.h"
 #include "platform/platform.h"
@@ -168,23 +184,21 @@ void expect_virtual_hybrid_cache(const torch::Device& device) {
       .linear_num_value_heads(2)
       .linear_key_head_dim(4)
       .linear_value_head_dim(8)
-      .linear_conv_kernel_dim(3);
-  const KVCacheShape shape(capacity, args, /*world_size=*/1);
-  auto allocator = std::make_shared<RecordingKVTensorAllocator>();
-  KVCacheCreateOptions options;
-  options.device(device)
-      .dtype(torch::kBFloat16)
-      .ssm_dtype(torch::kFloat32)
-      .num_layers(4)
-      .model_id("virtual-hybrid")
-      .model_type(args.model_type())
-      .enable_vmm_kvcache(true)
-      .enable_linear_attention(true)
-      .full_attention_interval(2)
+      .linear_conv_kernel_dim(3)
+      .mamba_ssm_dtype("float32")
       .layer_types({"full_attention",
                     "linear_attention",
                     "linear_attention",
-                    "full_attention"})
+                    "full_attention"});
+  CacheLayoutOptions layout_options;
+  layout_options.block_size = capacity.block_size();
+  const ModelCacheLayout layout(args, layout_options);
+  const KVCacheShape shape(capacity, layout);
+  auto allocator = std::make_shared<RecordingKVTensorAllocator>();
+  KVCacheCreateOptions options(layout);
+  options.device(device)
+      .model_id("virtual-hybrid")
+      .enable_vmm_kvcache(true)
       .tensor_allocator(allocator);
 
   std::vector<KVCache> caches;
@@ -264,7 +278,8 @@ void ExpectMluCompressedStateLayout(const std::vector<KVCache>& caches,
 #if !defined(USE_MLU) && !defined(USE_NPU)
 TEST(NativeKVCacheTest, FP8PagesMatchBudgetAndKeepLinearStateDtypes) {
   ModelArgs args;
-  args.n_layers(4)
+  args.model_type("qwen3_5_text")
+      .n_layers(4)
       .n_heads(24)
       .n_kv_heads(4)
       .head_dim(256)
@@ -283,14 +298,34 @@ TEST(NativeKVCacheTest, FP8PagesMatchBudgetAndKeepLinearStateDtypes) {
   estimate.max_seqs_per_batch = 4;
   const KVCacheCapacity capacity = KVCacheEstimator(args).estimate(estimate);
   const KVCacheShape shape(capacity, args, /*world_size=*/1);
-  KVCacheCreateOptions options;
-  options.device(torch::Device(torch::kCPU))
-      .dtype(torch::kFloat8_e4m3fn)
-      .conv_dtype(estimate.dtype)
-      .ssm_dtype(torch::kFloat32)
-      .num_layers(4)
-      .full_attention_interval(2)
-      .enable_linear_attention(true);
+  const auto paged = build_paged_cache_partition(CachePartitionId{},
+                                                 *capacity.model_layout(),
+                                                 estimate.block_size,
+                                                 /*enable_prefix_cache=*/true);
+  ASSERT_TRUE(paged.has_value());
+  ASSERT_EQ(paged->components().size(), 2U);
+  for (const auto role : {CacheComponentRole::KEY, CacheComponentRole::VALUE}) {
+    const auto* component = paged->find_component(role);
+    ASSERT_NE(component, nullptr);
+    EXPECT_EQ(component->dtype, CacheScalarType::FLOAT8_E4M3FN);
+    EXPECT_EQ(component->layers, (std::vector<int32_t>{1, 3}));
+  }
+  const auto recurrent =
+      build_recurrent_cache_partition(CachePartitionId{},
+                                      *capacity.model_layout(),
+                                      /*checkpoint_stride=*/16,
+                                      /*enable_prefix_cache=*/true);
+  ASSERT_TRUE(recurrent.has_value());
+  const auto* conv_component =
+      recurrent->find_component(CacheComponentRole::CONV);
+  const auto* ssm_component =
+      recurrent->find_component(CacheComponentRole::SSM);
+  ASSERT_NE(conv_component, nullptr);
+  ASSERT_NE(ssm_component, nullptr);
+  EXPECT_EQ(conv_component->dtype, CacheScalarType::FLOAT16);
+  EXPECT_EQ(ssm_component->dtype, CacheScalarType::FLOAT32);
+  KVCacheCreateOptions options(*capacity.model_layout());
+  options.device(torch::Device(torch::kCPU));
   std::vector<KVCache> caches;
   allocate_kv_caches(caches, shape, options);
   ASSERT_EQ(caches.size(), 4U);
@@ -386,8 +421,7 @@ class GenericIndexerAllocationTest : public ::testing::Test {
         .dtype(torch::kBFloat16)
         .num_layers(1)
         .model_id("generic-indexer")
-        .model_type("glm_moe_dsa")
-        .enable_lighting_indexer(true)
+        .enable_indexer_cache(true)
         .tensor_allocator(allocator_);
   }
 
@@ -492,6 +526,7 @@ TEST_F(NpuKVCacheTest, VirtualMemoryPreservesSharedIndexerOwnership) {
   capacity.n_blocks(2).block_size(4);
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
+      .n_layers(4)
       .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
@@ -499,18 +534,18 @@ TEST_F(NpuKVCacheTest, VirtualMemoryPreservesSharedIndexerOwnership) {
       .kv_lora_rank(8)
       .qk_rope_head_dim(4)
       .index_n_heads(1)
-      .index_head_dim(4);
-  const KVCacheShape shape(capacity, model_args, /*world_size=*/1);
+      .index_head_dim(4)
+      .index_topk(4)
+      .indexer_types({"full", "shared", "full", "shared"});
+  CacheLayoutOptions layout_options;
+  layout_options.block_size = capacity.block_size();
+  const ModelCacheLayout layout(model_args, layout_options);
+  const KVCacheShape shape(capacity, layout);
   auto allocator = std::make_shared<RecordingKVTensorAllocator>();
-  KVCacheCreateOptions options;
+  KVCacheCreateOptions options(layout);
   options.device(device_)
-      .dtype(torch::kBFloat16)
-      .num_layers(4)
       .model_id("virtual-shared-indexer")
-      .model_type("glm_moe_dsa")
       .enable_vmm_kvcache(true)
-      .enable_lighting_indexer(true)
-      .indexer_cache_enabled_layers({true, false, true, false})
       .tensor_allocator(allocator);
 
   std::vector<KVCache> caches;
@@ -564,6 +599,118 @@ TEST_F(NpuKVCacheTest, VirtualMemoryPreservesSharedIndexerOwnership) {
   }
 }
 
+TEST_F(NpuKVCacheTest, PlannedPackedMlaPreservesAliasesAndIndexerStorage) {
+  ModelArgs args;
+  args.model_type("glm_moe_dsa")
+      .n_layers(2)
+      .enable_mla(true)
+      .n_heads(8)
+      .n_kv_heads(2)
+      .head_dim(576)
+      .kv_lora_rank(512)
+      .qk_rope_head_dim(64)
+      .index_n_heads(1)
+      .index_head_dim(128)
+      .index_topk(4)
+      .indexer_types({"full", "shared"});
+  CacheLayoutOptions layout_options;
+  layout_options.block_size = 4;
+  layout_options.kv_cache_dtype = "int8";
+  layout_options.indexer_cache_dtype = "int8";
+  const ModelCacheLayout layout(args, layout_options);
+  KVCacheCapacity capacity;
+  capacity.n_blocks(2).block_size(layout_options.block_size);
+  const KVCacheShape shape(capacity, layout);
+  auto allocator = std::make_shared<RecordingKVTensorAllocator>(
+      /*fill_index_scale_with_nonzero=*/true);
+  KVCacheCreateOptions options(layout);
+  options.device(device_).tensor_allocator(allocator);
+
+  std::vector<KVCache> caches;
+  allocate_kv_caches(caches, shape, options);
+
+  ASSERT_EQ(caches.size(), 2U);
+  ASSERT_EQ(allocator->requests.size(), 4U);
+  EXPECT_EQ(allocator->requests[0].role, KVCacheTensorRole::KEY);
+  EXPECT_EQ(allocator->requests[0].dtype, torch::kChar);
+  EXPECT_EQ(allocator->requests[1].role, KVCacheTensorRole::INDEX);
+  EXPECT_EQ(allocator->requests[1].dtype, torch::kChar);
+  EXPECT_EQ(allocator->requests[2].role, KVCacheTensorRole::INDEX_SCALE);
+  EXPECT_EQ(allocator->requests[2].dtype, torch::kFloat16);
+  EXPECT_EQ(allocator->requests[3].role, KVCacheTensorRole::KEY);
+  for (const KVCache& cache : caches) {
+    EXPECT_EQ(cache.get_k_cache().scalar_type(), torch::kChar);
+    EXPECT_EQ(cache.get_k_cache().size(-1), 656);
+    EXPECT_EQ(cache.get_k_cache().data_ptr(), cache.get_v_cache().data_ptr());
+#ifdef TORCH_HIGHER_THAN_PTA6
+    EXPECT_EQ(at_npu::native::get_npu_format(cache.get_k_cache()),
+              ACL_FORMAT_ND);
+#else
+    EXPECT_EQ(
+        at_npu::native::NPUNativeFunctions::get_npu_format(cache.get_k_cache()),
+        ACL_FORMAT_ND);
+#endif
+  }
+  ASSERT_TRUE(caches[0].get_indexer_cache_scale().has_value());
+  EXPECT_EQ(caches[0].get_indexer_cache_scale()->scalar_type(),
+            torch::kFloat16);
+  EXPECT_EQ(
+      caches[0].get_indexer_cache_scale()->count_nonzero().item<int64_t>(), 0);
+  EXPECT_FALSE(caches[1].get_index_cache().defined());
+  EXPECT_FALSE(caches[1].get_indexer_cache_scale().has_value());
+}
+
+TEST_F(NpuKVCacheTest, PlannedLayoutPreservesNpuTensorDescriptors) {
+  bool internal_format_enabled = false;
+  {
+    pybind11::gil_scoped_acquire gil;
+    auto module = pybind11::module_::import("torch_npu");
+    auto previous =
+        module.attr("_C").attr("_npu_getOption")("ALLOW_INTERNAL_FORMAT");
+    internal_format_enabled =
+        !previous.is_none() && previous.cast<std::string>() == "enable";
+    module.attr("npu").attr("config").attr("allow_internal_format") = true;
+  }
+  ScopeGuard restore_internal_format([internal_format_enabled]() {
+    pybind11::gil_scoped_acquire gil;
+    pybind11::module_::import("torch_npu")
+        .attr("npu")
+        .attr("config")
+        .attr("allow_internal_format") = internal_format_enabled;
+  });
+
+  ModelArgs args;
+  args.model_type("deepseek_v3")
+      .n_layers(1)
+      .enable_mla(true)
+      .kv_lora_rank(16)
+      .qk_rope_head_dim(16);
+  KVCacheCapacity capacity;
+  capacity.n_blocks(2).block_size(16);
+  for (const bool enable_prefix_cache : {false, true}) {
+    SCOPED_TRACE(enable_prefix_cache);
+    PrefixCacheConfigGuard guard(enable_prefix_cache);
+    CacheLayoutOptions layout_options;
+    layout_options.block_size = capacity.block_size();
+    layout_options.enable_prefix_cache = enable_prefix_cache;
+    const ModelCacheLayout layout(args, layout_options);
+    const KVCacheShape shape(capacity, layout);
+    KVCacheCreateOptions options(layout);
+    options.device(device_);
+    KVCache cache(shape, options, /*layer_id=*/0);
+    const int64_t expected_format =
+        enable_prefix_cache ? ACL_FORMAT_FRACTAL_NZ : ACL_FORMAT_ND;
+    for (const auto& tensor : {cache.get_k_cache(), cache.get_v_cache()}) {
+#ifdef TORCH_HIGHER_THAN_PTA6
+      EXPECT_EQ(at_npu::native::get_npu_format(tensor), expected_format);
+#else
+      EXPECT_EQ(at_npu::native::NPUNativeFunctions::get_npu_format(tensor),
+                expected_format);
+#endif
+    }
+  }
+}
+
 TEST_F(NpuKVCacheTest, VirtualMemoryRejectsNpuNzLayout) {
   PrefixCacheConfigGuard prefix_cache_guard(/*enable=*/true);
 
@@ -580,7 +727,7 @@ TEST_F(NpuKVCacheTest, VirtualMemoryRejectsNpuNzLayout) {
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kBFloat16)
       .num_layers(1)
-      .model_type("deepseek_v3")
+      .use_npu_nz_layout(true)
       .enable_vmm_kvcache(true)
       .tensor_allocator(std::make_shared<RecordingKVTensorAllocator>());
 
@@ -608,8 +755,7 @@ TEST_F(NpuKVCacheTest, InjectedAllocatorOwnsInt8IndexerAndFp16Scale) {
   options.device(device_)
       .dtype(torch::kBFloat16)
       .num_layers(2)
-      .model_type("glm_moe_dsa")
-      .enable_lighting_indexer(true)
+      .enable_indexer_cache(true)
       .enable_indexer_cache_quant(true)
       .indexer_cache_enabled_layers({false, true})
       .tensor_allocator(allocator);
@@ -657,9 +803,8 @@ TEST(KVCacheTest, VirtualMemoryRejectsQuantizedIndexerCache) {
       .dtype(torch::kBFloat16)
       .num_layers(1)
       .model_id("virtual-quantized-indexer")
-      .model_type("glm_moe_dsa")
       .enable_vmm_kvcache(true)
-      .enable_lighting_indexer(true)
+      .enable_indexer_cache(true)
       .enable_indexer_cache_quant(true)
       .tensor_allocator(std::make_shared<RecordingKVTensorAllocator>());
 
@@ -696,11 +841,10 @@ TEST(KVCacheTest, DeepSeekV4FourDimCachesUseDeviceLayout) {
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kFloat32)
       .num_layers(3)
-      .model_type("deepseek_v4")
+      .grouped_cache(true)
       .block_size(kBlockSize)
       .head_dim(kHeadDim)
       .index_head_dim(kIndexHeadDim)
-      .window_size(/*window_size=*/512)
       .compress_ratios({1, 4, 128});
 
   std::vector<KVCache> caches;
@@ -776,12 +920,11 @@ TEST(KVCacheTest, DeepSeekV4DSparkUsesGroupedSwaCaches) {
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kFloat32)
       .num_layers(3)
-      .model_type("deepseek_v4_dspark")
-      .enable_lighting_indexer(true)
+      .grouped_cache(true)
+      .enable_indexer_cache(true)
       .block_size(kBlockSize)
       .head_dim(kHeadDim)
       .index_head_dim(8)
-      .window_size(/*window_size=*/512)
       .compress_ratios({1, 1, 1});
 
   std::vector<KVCache> caches;
@@ -811,23 +954,22 @@ TEST(KVCacheTest, DeepSeekV41TokenGroupsUseModelDtypeIndexCache) {
       .c2_count(kC2Count);
 
   ModelArgs model_args;
-  model_args.model_type("deepseek_v41");
-  const KVCacheShape shape(capacity, model_args, /*world_size=*/1);
+  model_args.model_type("deepseek_v41")
+      .n_layers(6)
+      .head_dim(kHeadDim)
+      .index_head_dim(kIndexHeadDim)
+      .compress_ratios({0, 0, 2, 2, 1, 1})
+      .kv_source_layer_ids({2, 4});
+  CacheLayoutOptions layout_options;
+  layout_options.block_size = kBlockSize;
+  const ModelCacheLayout layout(model_args, layout_options);
+  const KVCacheShape shape(capacity, layout);
   ASSERT_TRUE(shape.has_grouped_cache_layout());
   EXPECT_EQ(shape.key_cache_shape(),
             (std::vector<int64_t>{kSwaCount, kC1Count, kC2Count}));
 
-  KVCacheCreateOptions options;
-  options.device(torch::Device(torch::kCPU))
-      .dtype(torch::kBFloat16)
-      .num_layers(6)
-      .model_type("deepseek_v41")
-      .block_size(kBlockSize)
-      .head_dim(kHeadDim)
-      .index_head_dim(kIndexHeadDim)
-      .window_size(128)
-      .compress_ratios({0, 0, 2, 2, 1, 1})
-      .kv_source_layer_ids({2, 4});
+  KVCacheCreateOptions options(layout);
+  options.device(torch::Device(torch::kCPU));
 
   std::vector<KVCache> caches;
   allocate_kv_caches(caches, shape, options);
@@ -1155,11 +1297,10 @@ TEST(KVCacheTest, DeepSeekV4UsesInjectedAllocatorForTransferableOwners) {
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kBFloat16)
       .num_layers(3)
-      .model_type("deepseek_v4")
+      .grouped_cache(true)
       .block_size(2)
       .head_dim(8)
       .index_head_dim(4)
-      .window_size(4)
       .compress_ratios({1, 4, 128})
       .tensor_allocator(allocator);
 
@@ -1207,8 +1348,7 @@ TEST(KVCacheTest,
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kBFloat16)
       .num_layers(1)
-      .model_type("deepseek_v32")
-      .enable_lighting_indexer(true)
+      .enable_indexer_cache(true)
       .enable_kv_cache_quant(true);
 
   std::vector<KVCache> caches;
@@ -1345,8 +1485,7 @@ TEST(KVCacheTest, MluIndexerAutoUsesDefaultCacheShapeWithoutScale) {
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kBFloat16)
       .num_layers(1)
-      .model_type("deepseek_v32")
-      .enable_lighting_indexer(true);
+      .enable_indexer_cache(true);
 
   std::vector<KVCache> caches;
   allocate_kv_caches(caches, shape, options);
@@ -1379,8 +1518,7 @@ TEST(KVCacheTest, MluSharedDsaLayersAllocateOnlyMlaCache) {
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kBFloat16)
       .num_layers(4)
-      .model_type("glm_moe_dsa")
-      .enable_lighting_indexer(true)
+      .enable_indexer_cache(true)
       .indexer_cache_enabled_layers(
           std::vector<bool>{true, false, false, true});
 
@@ -1425,8 +1563,7 @@ TEST(KVCacheTest, MluMixedDsaLayersUseInjectedAllocatorForActualRoles) {
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kBFloat16)
       .num_layers(4)
-      .model_type("glm_moe_dsa")
-      .enable_lighting_indexer(true)
+      .enable_indexer_cache(true)
       .enable_indexer_cache_quant(true)
       .indexer_cache_enabled_layers({true, false, true, false})
       .tensor_allocator(allocator);
@@ -1463,6 +1600,37 @@ TEST(KVCacheTest, MluMixedDsaLayersUseInjectedAllocatorForActualRoles) {
 
 #endif
 
+TEST(HostCacheCapacityTest, FlatAndHybridPoolsUseIndependentCapacities) {
+  KVCacheCapacity capacity;
+  capacity.n_blocks(20);
+  auto flat =
+      build_host_cache_block_counts(capacity, /*host_blocks_factor=*/2.0);
+  ASSERT_EQ(flat.size(), 1u);
+  EXPECT_EQ(flat.at(BlockType::KV), 40u);
+  capacity.num_linear_state_blocks(3);
+  auto hybrid =
+      build_host_cache_block_counts(capacity, /*host_blocks_factor=*/2.0);
+  ASSERT_EQ(hybrid.size(), 2u);
+  EXPECT_EQ(hybrid.at(BlockType::KV), 40u);
+  EXPECT_EQ(hybrid.at(BlockType::LINEAR), 6u);
+}
+
+TEST(HostCacheCapacityTest, GroupedSwaSnapshotsFollowC128Checkpoints) {
+  KVCacheCapacity capacity;
+  capacity.n_blocks(20)
+      .swa_count(20)
+      .c4_count(8)
+      .c128_count(3)
+      .num_linear_state_blocks(2);
+  auto counts =
+      build_host_cache_block_counts(capacity, /*host_blocks_factor=*/2.0);
+  EXPECT_EQ(counts.count(BlockType::KV), 0u);
+  EXPECT_EQ(counts.at(BlockType::SWA), 6u);
+  EXPECT_EQ(counts.at(BlockType::C128), 6u);
+  EXPECT_EQ(counts.at(BlockType::C4), 16u);
+  EXPECT_EQ(counts.at(BlockType::LINEAR), 4u);
+}
+
 TEST_F(HostKVCacheTest, HostKVCacheNormalLayoutAddsLayerDim) {
   constexpr int64_t kNumBlocks = 16;
   constexpr int64_t kBlockSize = 128;
@@ -1485,7 +1653,6 @@ TEST_F(HostKVCacheTest, HostKVCacheNormalLayoutAddsLayerDim) {
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kFloat32)
       .num_layers(kLayerCount)
-      .model_type("qwen")
       .host_blocks_factor(kHostFactor);
 
   KVCache host_cache(shape, options, BlockType::KV, kLayerCount);
@@ -1531,11 +1698,10 @@ TEST_F(HostKVCacheTest, HostKVCacheDeepSeekV4PerBlockType) {
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kFloat32)
       .num_layers(3)
-      .model_type("deepseek_v4")
+      .grouped_cache(true)
       .block_size(kBlockSize)
       .head_dim(kHeadDim)
       .index_head_dim(kIndexHeadDim)
-      .window_size(/*window_size=*/512)
       .compress_ratios({1, 4, 128})
       .host_blocks_factor(kHostFactor);
 
@@ -1599,7 +1765,6 @@ TEST_F(HostKVCacheTest, HostLinearKPoolOnlyPreservesTailRoleAndAllowsStore) {
   options.device(torch::Device(torch::kCPU))
       .dtype(torch::kBFloat16)
       .num_layers(kLayerCount)
-      .model_type("glm5_next")
       .host_blocks_factor(kHostFactor);
 
   const KVCache host_cache(shape, options, BlockType::LINEAR, kLayerCount);
@@ -1804,8 +1969,7 @@ TEST(KVCacheTest, HostLinearCacheUsesCommittedCheckpointShape) {
       .dtype(torch::kFloat32)
       .ssm_dtype(torch::kFloat32)
       .block_size(16)
-      .host_blocks_factor(2.0)
-      .model_type("qwen3_5_text");
+      .host_blocks_factor(2.0);
 
   const int32_t old_chunk_size =
       SchedulerConfig::get_instance().max_tokens_per_chunk_for_prefill();
@@ -1906,7 +2070,7 @@ TEST(KVCacheTest, KPoolShapeRoundTripKeepsRequestTailSeparateFromPages) {
   EXPECT_NE(capacity.num_linear_state_blocks(), capacity.n_blocks());
 #if !defined(USE_NPU)
   KVCacheCreateOptions create_options;
-  create_options.enable_lighting_indexer(true).dtype(torch::kBFloat16);
+  create_options.enable_indexer_cache(true).dtype(torch::kBFloat16);
   KVCache cache(restored, create_options, 0);
   EXPECT_EQ(cache.get_kpool_tail().sizes().vec(), restored.kpool_tail_shape());
   EXPECT_EQ(cache.get_index_cache().numel(), capacity.n_blocks() * 4 * 16);
@@ -1999,7 +2163,7 @@ TEST(KVCacheTest, SharedKPoolBudgetCoversBothModelsWithoutDoubleCounting) {
             target_cap, target_args, /*world_size=*/1);
         const KVCacheShape draft_shape(draft_cap, draft_args, /*world_size=*/1);
         KVCacheCreateOptions create_options;
-        create_options.enable_lighting_indexer(true).dtype(torch::kBFloat16);
+        create_options.enable_indexer_cache(true).dtype(torch::kBFloat16);
         Allocation allocation;
         for (int32_t layer_id = 0; layer_id < target_args.n_layers();
              ++layer_id) {
@@ -2049,6 +2213,7 @@ TEST_P(DcpIndexerShapeTest, MatchesCapacityBudget) {
   options.block_size = 16;
   options.world_size = 1;
   options.n_local_kv_heads = 2;
+  options.kv_split_size = effective_kv_split_size();
 
   const auto element_count = [](const std::vector<int64_t>& dims) {
     return std::accumulate(
@@ -2059,6 +2224,7 @@ TEST_P(DcpIndexerShapeTest, MatchesCapacityBudget) {
     options.indexer_cache_dtype = quantized ? "int8" : "auto";
     const KVCacheCapacity capacity =
         estimate_kv_cache_capacity(model_args, options);
+    ParallelConfig::get_instance().kv_split_size(8).cp_size(8);
     const KVCacheShape shape(capacity, model_args, /*world_size=*/1);
     ASSERT_TRUE(shape.has_index_cache_shape());
     EXPECT_EQ(shape.key_cache_shape()[0], capacity.n_blocks());
@@ -2086,6 +2252,38 @@ TEST_P(DcpIndexerShapeTest, MatchesCapacityBudget) {
   const KVCacheShape shape(capacity, model_args, /*world_size=*/1);
   EXPECT_FALSE(shape.has_index_cache_shape());
   EXPECT_FALSE(shape.has_index_cache_scale_shape());
+}
+
+TEST_P(DcpIndexerShapeTest, DraftUsesItsOwnSplitWithTargetBlockCount) {
+  ModelArgs model_args;
+  model_args.n_layers(1)
+      .n_heads(2)
+      .n_kv_heads(2)
+      .head_dim(16)
+      .index_n_heads(1)
+      .index_head_dim(16);
+  KVCacheCapacity target_capacity;
+  target_capacity.n_blocks(3).block_size(16).kv_split_size(8);
+  const KVCacheShape target_shape(
+      target_capacity, model_args, /*world_size=*/1);
+  KVCacheCapacity draft_capacity;
+  draft_capacity.kv_split_size(effective_kv_split_size())
+      .enable_indexer_cache_quant(true);
+
+  const KVCacheShape draft_shape =
+      build_speculative_draft_kv_cache_shape(target_shape,
+                                             draft_capacity,
+                                             model_args,
+                                             /*block_size=*/16,
+                                             /*draft_world_size=*/1,
+                                             /*kv_cache_dtype=*/"auto");
+
+  EXPECT_EQ(draft_shape.key_cache_shape(), target_shape.key_cache_shape());
+  ASSERT_TRUE(draft_shape.has_index_cache_shape());
+  EXPECT_EQ(draft_shape.index_cache_shape().front(), 3 * expected_factor());
+  ASSERT_TRUE(draft_shape.has_index_cache_scale_shape());
+  EXPECT_EQ(draft_shape.index_cache_scale_shape().front(),
+            draft_shape.index_cache_shape().front());
 }
 
 INSTANTIATE_TEST_SUITE_P(KvSplits,

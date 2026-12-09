@@ -32,7 +32,7 @@ limitations under the License.
 #include "worker.pb.h"
 
 namespace xllm {
-class VlmForwardInput;
+class ForwardInput;
 class ForwardInputEncoding;
 
 class RpcChannel final : public CommChannel {
@@ -45,6 +45,8 @@ class RpcChannel final : public CommChannel {
   bool hello() override;
 
   bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) override;
+
+  void get_store_key_layout(proto::StoreKeyLayout* layout) override;
 
   bool get_cache_info(uint64_t& cluster_id,
                       std::string& addr,
@@ -75,7 +77,7 @@ class RpcChannel final : public CommChannel {
                       const std::vector<KVTransferMapping>& mappings) override;
 
   void execute_llm_model_async(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) override;
 
@@ -84,7 +86,7 @@ class RpcChannel final : public CommChannel {
       folly::Promise<std::optional<RawForwardOutput>>& promise) override;
 
   void execute_vlm_model_async(
-      const VlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) override;
 
@@ -101,7 +103,8 @@ class RpcChannel final : public CommChannel {
       const uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info) override;
 
-  bool wait_for_kv_blocks_transfer(uint64_t batch_id) override;
+  bool wait_for_kv_blocks_transfer(uint64_t batch_id,
+                                   bool writeback = false) override;
 
   void prefetch_from_storage(const StoragePrefetchRequest& request,
                              std::shared_ptr<PrefetchResult> result,
@@ -126,7 +129,7 @@ class RpcChannel final : public CommChannel {
 
  private:
   bool execute_llm_model_with_brpc(
-      const LlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr);
 
@@ -135,7 +138,7 @@ class RpcChannel final : public CommChannel {
       folly::Promise<std::optional<RawForwardOutput>>& promise);
 
   bool execute_vlm_model_with_brpc(
-      const VlmForwardInput& input,
+      const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr);
 

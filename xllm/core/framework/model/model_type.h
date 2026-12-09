@@ -20,16 +20,49 @@ limitations under the License.
 
 namespace xllm {
 
+inline bool is_deepseek_v3_family(std::string_view model_type) {
+  return model_type == "deepseek_v3" || model_type == "deepseek_v3_mtp";
+}
+
 inline bool is_deepseek_v4_family(std::string_view model_type) {
   return model_type == "deepseek_v4" || model_type == "deepseek_v41" ||
          model_type == "deepseek_v4_dspark" || model_type == "deepseek_v4_mtp";
 }
 
-}  // namespace xllm
+inline bool is_glm5_2_family(std::string_view model_type) {
+  return model_type == "glm_moe_dsa" || model_type == "glm_moe_dsa_mtp";
+}
 
-namespace xllm::util {
+inline bool is_glm5_next_family(std::string_view model_type) {
+  return model_type == "glm5_next" || model_type == "glm5_3_flash" ||
+         model_type == "glm5_next_mtp";
+}
 
-inline const std::unordered_set<std::string_view>& mla_model_type_set() {
+inline bool is_glm5_next_target_model_type(std::string_view model_type) {
+  return model_type == "glm5_3_flash" || model_type == "glm5_next" ||
+         model_type == "glm5_next_text";
+}
+
+inline bool is_npu_python_cp_model_type(std::string_view model_type) {
+  return model_type == "qwen3" || model_type == "glm_moe_dsa" ||
+         model_type == "deepseek_v4" ||
+         is_glm5_next_target_model_type(model_type);
+}
+
+inline bool is_qwen3_5_moe_family(std::string_view model_type) {
+  return model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text";
+}
+
+inline bool is_qwen3_5_target_model_type(std::string_view model_type) {
+  return model_type == "qwen3_5" || model_type == "qwen3_5_text" ||
+         is_qwen3_5_moe_family(model_type);
+}
+
+inline bool is_qwen3_5_mtp_model_type(std::string_view model_type) {
+  return model_type == "qwen3_5_mtp" || model_type == "qwen3_5_moe_mtp";
+}
+
+inline bool is_mla_model_type(std::string_view model_type) {
   static const std::unordered_set<std::string_view> kMlaModelTypeSet = {
       "deepseek_v2",
       "deepseek_v3",
@@ -46,26 +79,19 @@ inline const std::unordered_set<std::string_view>& mla_model_type_set() {
       "glm5_3_flash",   // GLM-5.3-Flash public alias
       "glm5_next_mtp",  // GLM-5.3-Flash MTP draft (same absorbed-MLA attention)
       "joyai_llm_flash"};
-  return kMlaModelTypeSet;
+  return kMlaModelTypeSet.contains(model_type);
 }
 
-inline bool is_mla_model_type(std::string_view model_type) {
-  return mla_model_type_set().contains(model_type);
-}
+}  // namespace xllm
+
+namespace xllm::util {
 
 // SFA C8: packed [int8 nope | bf16 rope | fp32 scale] KV cache. Currently only
 // GLM-5.2 (glm_moe_dsa) drives the packed 656B write/read pipeline.
 inline bool supports_mla_kv_cache_quant(std::string_view model_type) {
-  return model_type == "glm_moe_dsa" || model_type == "glm_moe_dsa_mtp";
+  return is_glm5_2_family(model_type);
 }
 
-// Combined predicate for the SFA C8 packed KV-cache layout. The C8 layout is
-// only defined for the (small) set of models covered by
-// supports_mla_kv_cache_quant(), and every such model_type is by construction
-// in mla_model_type_set(), so a redundant enable_mla parameter is not needed
-// here. Callers that also need to honor the runtime enable_mla config bit
-// AND it in at the call site (estimation is the only such caller today).
-//
 // The packed 656B layout is implemented on NPU only. Gating the build here
 // rather than at each consumer is what lets every caller read this flat: on a
 // non-NPU build the predicate is unconditionally false, so a caller that

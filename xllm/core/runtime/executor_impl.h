@@ -19,13 +19,14 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "common/macros.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_output.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "options.h"
 #include "platform/stream.h"
 #include "platform/stream_event.h"
@@ -36,10 +37,8 @@ class ProcessGroup;
 
 struct SpecVerifyGraphTaskSignal {
   int64_t linear_state_id = 0;
-  int64_t num_accepted_tokens = 0;
-  int64_t spec_width = 0;
+  int64_t num_accepted_tokens = 1;
   int64_t block_table_width = 0;
-  int64_t base_kv_seq_len = 0;
   int64_t max_kv_seq_len = 0;
 };
 
@@ -54,18 +53,23 @@ class ExecutorImpl {
   virtual ModelOutput run(const torch::Tensor& tokens,
                           const torch::Tensor& positions,
                           std::vector<KVCache>& kv_caches,
-                          const ModelParamsView& params) = 0;
+                          ModelParams& params) = 0;
+
+  virtual std::optional<bool> write_context_kv(
+      const torch::Tensor& target_hidden,
+      const torch::Tensor& positions,
+      const torch::Tensor& slots,
+      std::vector<KVCache>& kv_caches,
+      const ModelParams& params);
 
   virtual void prepare_graph_input(const torch::Tensor& /*tokens*/,
                                    const torch::Tensor& /*positions*/,
                                    std::vector<KVCache>& /*kv_caches*/,
-                                   const ModelParamsView& /*params*/) {}
+                                   const ModelParams& /*params*/) {}
 
-  virtual bool prepare_static_mtp_graph_tasks(
-      const SpecVerifyGraphTaskSignal& /*signal*/,
-      const Stream& /*signal_stream*/) {
-    return false;
-  }
+  virtual void prepare_static_mtp_graph_tasks(
+      const SpecVerifyGraphTaskSignal& signal,
+      const Stream& signal_stream);
 };
 
 }  // namespace xllm

@@ -21,25 +21,21 @@ limitations under the License.
 #include <cstdint>
 #include <vector>
 
-#include "core/kv_cache/layout/virtual_kv_page_layout.h"
+#include "core/kv_cache/layout/vmm_kv_page_layout.h"
 
 namespace xllm {
 
 class KVCacheCapacity;
-class ModelArgs;
 
 // Tensors sharing one scheduler block ID space. A speculative pair combines
 // its target and draft tensors before calculating their physical page budget.
 class VmmKVLayout final {
  public:
-  VmmKVLayout(const KVCacheCapacity& capacity,
-              const ModelArgs& model_args,
-              int64_t world_size,
-              torch::ScalarType dtype);
+  explicit VmmKVLayout(const KVCacheCapacity& capacity);
 
   void append(VmmKVLayout layout);
 
-  VirtualKVPageLayout page_layout(size_t page_size) const;
+  VmmKVPageLayout page_layout(size_t page_size) const;
   size_t physical_pages(size_t page_size) const;
   size_t block_capacity(size_t physical_page_budget, size_t page_size) const;
   void validate_pd_page_size(size_t page_size) const;

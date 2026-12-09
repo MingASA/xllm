@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/block/static_kv_block_pool.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/storage/linear_state_slot_table.h"
 #include "core/kv_cache/storage/static_kv_tensor_allocator.h"
 
@@ -443,7 +444,8 @@ TEST(LinearStateRestoreTest, KPoolOnlyCachePreservesWarmAndPaddingSlots) {
   EXPECT_TRUE(torch::equal(tensors.kpool_tail[0], padding));
 }
 
-struct StaticSharedTestCache {
+class StaticSharedTestCache {
+ public:
   std::shared_ptr<StaticKVLayout> layout;
   std::unique_ptr<StaticKVBlockPool> pool;
   std::vector<KVCache> caches;
@@ -459,7 +461,7 @@ struct StaticSharedTestCache {
       if (type == BlockType::KV) {
         pool->append_full_block_rows(id, &rows);
       } else {
-        pool->append_linear_state_rows(id, &rows);
+        pool->append_linear_state_slots(id, rows);
       }
     }
     if (type == BlockType::KV) {
@@ -494,14 +496,11 @@ StaticSharedTestCache make_static_shared_cache(int64_t n_layers = 2,
       .linear_value_head_dim(2)
       .linear_conv_kernel_dim(3);
   const KVCacheShape shape(capacity, args, /*world_size=*/1);
-  KVCacheCreateOptions options;
-  options.device(torch::kCPU)
-      .dtype(torch::kFloat32)
-      .ssm_dtype(torch::kFloat32)
-      .num_layers(n_layers)
-      .model_type(args.model_type())
-      .enable_linear_attention(true)
-      .full_attention_interval(2);
+  CacheLayoutOptions layout_options;
+  layout_options.dtype = torch::kFloat32;
+  layout_options.block_size = capacity.block_size();
+  KVCacheCreateOptions options(ModelCacheLayout(args, layout_options));
+  options.device(torch::kCPU);
   StaticSharedTestCache cache;
   cache.layout = std::make_shared<StaticKVLayout>(shape, options);
   cache.pool = std::make_unique<StaticKVBlockPool>(32, *cache.layout);
@@ -529,8 +528,8 @@ TEST(LinearStateRestoreTest, StaticCopyFollowsEachLayerAndRoleMapping) {
   const int32_t destination = ids[1];
   std::vector<int32_t> source_rows;
   std::vector<int32_t> destination_rows;
-  fixture.pool->append_linear_state_rows(source, &source_rows);
-  fixture.pool->append_linear_state_rows(destination, &destination_rows);
+  fixture.pool->append_linear_state_slots(source, source_rows);
+  fixture.pool->append_linear_state_slots(destination, destination_rows);
   ASSERT_EQ(source_rows.size(), 4u);
   ASSERT_EQ(destination_rows.size(), 4u);
   EXPECT_NE(source_rows[0], source_rows[2]);

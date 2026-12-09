@@ -44,6 +44,7 @@ PYBIND11_MODULE(xllm_export, m) {
   py::class_<Options>(m, "Options")
       .def(py::init())
       .def_readwrite("model_path", &Options::model_path_)
+      .def_readwrite("random_seed", &Options::random_seed_)
       .def_readwrite("model_impl", &Options::model_impl_)
       .def_readwrite("extension_impl", &Options::extension_impl_)
       .def_readwrite("draft_model_path", &Options::draft_model_path_)
@@ -74,13 +75,23 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("speculative_algorithm", &Options::speculative_algorithm_)
       .def_readwrite("num_request_handling_threads",
                      &Options::num_request_handling_threads_)
+      .def_readwrite("max_concurrent_requests",
+                     &Options::max_concurrent_requests_)
+      .def_readwrite("enable_json_object_output",
+                     &Options::enable_json_object_output_)
       .def_readwrite("communication_backend", &Options::communication_backend_)
       .def_readwrite("rank_tablefile", &Options::rank_tablefile_)
       .def_readwrite("expert_parallel_degree",
                      &Options::expert_parallel_degree_)
       .def_readwrite("task_type", &Options::task_type_)
+      .def_readwrite("audio_max_upload_file_mb",
+                     &Options::audio_max_upload_file_mb_)
+      .def_readwrite("audio_max_decode_duration_s",
+                     &Options::audio_max_decode_duration_s_)
       .def_readwrite("enable_chunked_prefill",
                      &Options::enable_chunked_prefill_)
+      .def_readwrite("enable_dp_fair_token_budget",
+                     &Options::enable_dp_fair_token_budget_)
       .def_readwrite("enable_flashcomm1", &Options::enable_flashcomm1_)
       .def_readwrite("flashcomm1_min_prefill_tokens",
                      &Options::flashcomm1_min_prefill_tokens_)
@@ -91,18 +102,39 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("node_rank", &Options::node_rank_)
       .def_readwrite("dp_size", &Options::dp_size_)
       .def_readwrite("cp_size", &Options::cp_size_)
+      .def_readwrite("kv_split_size", &Options::kv_split_size_)
+      .def_readwrite("layerwise_split_size", &Options::layerwise_split_size_)
+      .def_readwrite("enable_mm_encoder_dp", &Options::enable_mm_encoder_dp_)
       .def_readwrite("ep_size", &Options::ep_size_)
       .def_readwrite("instance_name", &Options::instance_name_)
       .def_readwrite("enable_disagg_pd", &Options::enable_disagg_pd_)
       .def_readwrite("enable_schedule_overlap",
                      &Options::enable_schedule_overlap_)
+      .def_readwrite("reasoning_parser", &Options::reasoning_parser_)
       .def_readwrite("instance_role", &Options::instance_role_)
       .def_readwrite("kv_cache_transfer_mode",
                      &Options::kv_cache_transfer_mode_)
       .def_readwrite("transfer_listen_port", &Options::transfer_listen_port_)
       .def_readwrite("disable_ttft_profiling",
                      &Options::disable_ttft_profiling_)
+      .def_readwrite("enable_online_profile", &Options::enable_online_profile_)
+      .def_readwrite("profile_backend", &Options::profile_backend_)
+      .def_readwrite("profile_dir", &Options::profile_dir_)
       .def_readwrite("enable_graph", &Options::enable_graph_)
+      .def_readwrite("enable_torch_compile", &Options::enable_torch_compile_)
+      .def_readwrite("enable_dsa_multi_stream",
+                     &Options::enable_dsa_multi_stream_)
+      .def_readwrite("disable_graph_warmup", &Options::disable_graph_warmup_)
+      .def_readwrite("enable_fia_decode", &Options::enable_fia_decode_)
+      .def_readwrite("enable_graph_vmm_pool", &Options::enable_graph_vmm_pool_)
+      .def_readwrite("enable_graph_mm_encoder",
+                     &Options::enable_graph_mm_encoder_)
+      .def_readwrite("mm_encoder_graph_capture_shapes",
+                     &Options::mm_encoder_graph_capture_shapes_)
+      .def_readwrite("acl_graph_decode_batch_size_limit",
+                     &Options::acl_graph_decode_batch_size_limit_)
+      .def_readwrite("enable_graph_double_buffer",
+                     &Options::enable_graph_double_buffer_)
       .def_readwrite("enable_graph_mode_decode_no_padding",
                      &Options::enable_graph_mode_decode_no_padding_)
       .def_readwrite("enable_prefill_piecewise_graph",
@@ -117,7 +149,8 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("input_shm_size", &Options::input_shm_size_)
       .def_readwrite("output_shm_size", &Options::output_shm_size_)
       .def_readwrite("is_local", &Options::is_local_)
-      .def_readwrite("kv_cache_dtype", &Options::kv_cache_dtype_);
+      .def_readwrite("kv_cache_dtype", &Options::kv_cache_dtype_)
+      .def_readwrite("indexer_cache_dtype", &Options::indexer_cache_dtype_);
 
   // 2. export LLMMaster
   py::class_<LLMMaster>(m, "LLMMaster")

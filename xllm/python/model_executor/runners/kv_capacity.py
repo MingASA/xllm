@@ -18,29 +18,22 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+# Match the C++ request-row decode profile context before query lookahead.
+REQUEST_DECODE_WARMUP_CONTEXT_PAGES = 16
 
-def block_draft_kv_capacity_buckets(
-    page_size: int, max_pages: int, query_width: int, max_kv_length: int = 0
+
+def request_decode_kv_capacity_buckets(
+    page_size: int, max_pages: int, num_tokens: int, num_requests: int
 ) -> tuple[int, ...]:
-    """Enumerate the existing compact block graph capacities, largest first.
-
-    A positive length selects the bucket covering that bound, not a new
-    nonstandard bucket. Zero covers the whole page table; minus one disables
-    proactive capture without changing runtime admission or model capacity.
-    """
-    if any(type(value) is not int or value <= 0 for value in (page_size, max_pages, query_width)):
-        raise ValueError("Block graph page and query capacities must be positive integers")
-    if type(max_kv_length) is not int or max_kv_length < -1:
-        raise ValueError("Block graph warmup KV limit must be -1, zero or a positive integer")
-    if max_kv_length == -1:
-        return ()
-    minimum_pages = 16 + (query_width + page_size - 1) // page_size
+    """Cover the full request-row KV context with capacities, largest first."""
+    if any(type(value) is not int or value <= 0 for value in (page_size, max_pages, num_tokens, num_requests)):
+        raise ValueError("Request-row decode graph page and query capacities must be positive integers")
+    query_width = num_tokens // num_requests
+    minimum_pages = REQUEST_DECODE_WARMUP_CONTEXT_PAGES + (query_width + page_size - 1) // page_size
     pages = min(1 << (minimum_pages - 1).bit_length(), max_pages)
-    requested_pages = max_pages if max_kv_length == 0 else (max_kv_length + page_size - 1) // page_size
-    maximum = min(1 << (max(pages, requested_pages) - 1).bit_length(), max_pages)
     buckets = [pages]
-    while pages < maximum:
-        pages = min(pages * 2, maximum)
+    while pages < max_pages:
+        pages = min(pages * 2, max_pages)
         buckets.append(pages)
     return tuple(reversed(buckets))
 
@@ -61,14 +54,17 @@ def kv_capacity_buckets(max_pages: int) -> tuple[int, ...]:
     return (*buckets, max_pages)
 
 
-def kv_capacity_bucket(kv_bounds: Sequence[int] | None, page_size: int, max_pages: int) -> int:
+def kv_capacity_bucket(
+    kv_bounds: Sequence[int] | None, page_size: int, buckets: tuple[int, ...], source_pages: int
+) -> int:
     """Select by scheduler-provided Host upper bounds without Device reads."""
     if type(page_size) is not int or page_size <= 0:
         raise ValueError("Graph page size must be positive")
-    buckets = kv_capacity_buckets(max_pages)
     if not kv_bounds or any(type(bound) is not int or bound <= 0 for bound in kv_bounds):
         raise ValueError("KV capacity selection requires positive Host KV upper bounds")
     required_pages = (max(kv_bounds) + page_size - 1) // page_size
-    if required_pages > max_pages:
+    if required_pages > buckets[-1]:
         raise ValueError("Host KV upper bound exceeds the full block-table capacity")
+    if required_pages > source_pages:
+        raise ValueError("Host KV upper bound exceeds the source block table")
     return next(pages for pages in buckets if pages >= required_pages)

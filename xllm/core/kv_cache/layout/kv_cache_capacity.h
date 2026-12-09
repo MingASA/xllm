@@ -16,14 +16,21 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <optional>
 
 #include "common/macros.h"
 #include "core/kv_cache/layout/cache_layout_types.h"
+#include "core/kv_cache/layout/cache_partition.h"
 
 namespace xllm {
 
+class ModelCacheLayout;
+
 class KVCacheCapacity final {
  public:
+  // Validated model contents precede budgeting and survive capacity planning.
+  PROPERTY(std::shared_ptr<const ModelCacheLayout>, model_layout);
   PROPERTY(int64_t, n_blocks) = 0;
   // Logical IDs are independent of the shared arena's physical slabs.
   PROPERTY(int64_t, shared_slot_bytes) = 0;
@@ -34,6 +41,9 @@ class KVCacheCapacity final {
   PROPERTY(uint32_t, shared_linear_state_slots) = 1;
   PROPERTY(int64_t, cache_size_in_bytes) = 0;
   PROPERTY(int64_t, block_size) = 0;
+  // Logical blocks cover block_size * kv_split_size tokens. Resolved from the
+  // instance topology before estimating capacity or constructing tensor shapes.
+  PROPERTY(int32_t, kv_split_size) = 1;
   PROPERTY(int64_t, slot_size) = 0;
 
   PROPERTY(KPoolCacheLayout, kpool_layout) = default_kpool_layout();
@@ -52,6 +62,9 @@ class KVCacheCapacity final {
 
   // for kv cache quantization scale cache
   PROPERTY(int64_t, scale_slot_size) = 0;
+  // Explicit Full K/V storage dtype when it differs from the model dtype
+  // without allocating per-token scale components.
+  PROPERTY(std::optional<CacheScalarType>, full_kv_dtype);
 
   // for linear attention
   PROPERTY(int64_t, linear_slot_size) = 0;

@@ -34,9 +34,15 @@ limitations under the License.
 #include "common/types.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/kv_cache/block/block.h"
+#include "core/kv_cache/block/cache_growth_reservation.h"
+#include "core/kv_cache/block/cache_partition_binding.h"
 #include "core/kv_cache/events/kv_cache_event_journal.h"
-#include "core/kv_cache/prefix/block_hasher.h"
+#include "core/kv_cache/layout/cache_capacity_snapshot.h"
+#include "core/kv_cache/layout/cache_growth_requirements.h"
+#include "core/kv_cache/layout/history_growth_plan.h"
+#include "core/kv_cache/layout/paged_cache_partition.h"
 #include "core/kv_cache/prefix/prefix_cache_entry.h"
+#include "core/kv_cache/prefix/prefix_cache_publication.h"
 #include "util/timer.h"
 
 namespace xllm {
@@ -48,7 +54,8 @@ class StaticKVLayout;
 
 class BlockManager {
  public:
-  struct Options {
+  class Options final {
+   public:
     PROPERTY(uint32_t, num_blocks) = 0;
     PROPERTY(int32_t, block_size) = 0;
     PROPERTY(bool, enable_prefix_cache) = true;
@@ -62,15 +69,14 @@ class BlockManager {
     // Scheduler token budget used to size the shared SWA burst pool.
     PROPERTY(uint32_t, max_tokens_per_batch) = 0;
     // For CompositeBlockManager (passed from upstream).
-    PROPERTY(std::vector<uint32_t>, manager_types) = {};
-    PROPERTY(std::vector<uint32_t>, compress_ratios) = {};
+    PROPERTY(std::vector<PagedCachePartition>, grouped_partitions) = {};
     PROPERTY(uint32_t, max_seqs_per_batch) = 0;
-    // Hasher type bound to the engine (TEXT for LLM, MM for VLM).
-    PROPERTY(BlockHasherType, hasher_type) = BlockHasherType::TEXT;
-    // The block category used as the composite's map key for this leaf. The
-    // leaf itself is type-free (no block_type() accessor); the spec builder
-    // carries this value to decide the map key. Flat KV uses KV.
+    PROPERTY(size_t, num_lookahead_tokens) = 0;
+    // Physical pool/protocol category; never the runtime partition identity.
     PROPERTY(BlockType, block_type) = BlockType::KV;
+    PROPERTY(std::optional<CachePartitionId>, partition_id);
+    PROPERTY(std::optional<CachePartitionId>, linear_partition_id);
+    PROPERTY(CacheRetention, cache_retention) = CacheRetention::HISTORY;
     // Whether the kvcache-store (host offload) path is enabled. Composite
     // leaves are wrapped in ConcurrentBlockManagerImpl when this (or
     // enable_disagg_pd) is set.
@@ -88,16 +94,10 @@ class BlockManager {
     PROPERTY(uint32_t, shared_linear_state_slots) = 1;
     PROPERTY(std::shared_ptr<const StaticKVLayout>, shared_layout);
     PROPERTY(std::shared_ptr<StaticKVBlockPool>, shared_block_pool);
-    PROPERTY(int64_t, num_layers) = 0;
-    PROPERTY(int64_t, slot_size) = 0;
     PROPERTY(size_t, virtual_block_bytes) = 0;
     PROPERTY(std::string, model_id);
     PROPERTY(std::shared_ptr<KVCacheEventJournal>, event_journal);
     PROPERTY(KVCacheEventScope, event_scope);
-    // Linear-state (Qwen3.5 GDN) resource leaf. When enable_linear_state is
-    // set, build_composite_leaves appends a LINEAR leaf on top of the KV
-    // family. linear_state_num_slots is the total physical slot count [0, N)
-    // for the unified slot pool. Both are ignored unless linear state is on.
     PROPERTY(bool, enable_linear_state) = false;
     PROPERTY(int32_t, linear_state_num_slots) = 0;
     // Effective prefill chunk size used as the state checkpoint interval.
@@ -109,7 +109,11 @@ class BlockManager {
     PROPERTY(bool, instance_is_decode) = false;
   };
 
-  explicit BlockManager(Options options) : options_(options) {}
+  explicit BlockManager(Options options) : options_(std::move(options)) {
+    if (!options_.partition_id().has_value()) {
+      options_.partition_id(legacy_cache_partition_id(options_.block_type()));
+    }
+  }
   virtual ~BlockManager() = default;
 
   virtual void deallocate(const Slice<Block>& blocks) = 0;
@@ -146,14 +150,18 @@ class BlockManager {
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks = {},
       const MMData& mm_data = MMData(),
-      const Slice<XXH3Key>& block_hashes = {}) = 0;
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& consumer = {}) = 0;
 
-  virtual void cache(const Slice<int32_t>& token_ids,
-                     std::vector<Block>& blocks,
-                     size_t existed_shared_blocks_num = 0,
-                     const MMData& mm_data = MMData(),
-                     const Slice<XXH3Key>& block_hashes = {}) = 0;
-  virtual void cache(const std::vector<Block>& blocks) = 0;
+  virtual void cache(
+      const Slice<int32_t>& token_ids,
+      std::vector<Block>& blocks,
+      size_t existed_shared_blocks_num = 0,
+      const MMData& mm_data = MMData(),
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& producer = {}) = 0;
+  virtual void cache(const std::vector<Block>& blocks,
+                     std::vector<PrefixCacheEventData> event_data = {}) = 0;
 
   virtual size_t num_blocks_in_prefix_cache() const = 0;
   // The composite reclaims across groups without holding another leaf lock.
@@ -174,43 +182,47 @@ class BlockManager {
   // get number of slots per block
   size_t block_size() const { return options_.block_size(); }
 
-  // The block category this leaf serves (KV / SWA / C4 / C128 / EMBEDDING /
-  // LINEAR). A leaf
-  // reads its own held-block count from the sequence under this type, and the
-  // CompositeBlockManager inserts the returned blocks into the sequence under
-  // this type. Carried via Options by the spec builder.
+  // Physical category retained by shared pools and legacy transfer protocols.
   BlockType block_type() const { return options_.block_type(); }
+  const CachePartitionId& partition_id() const {
+    return *options_.partition_id();
+  }
+
+  CacheRetention cache_retention() const { return options_.cache_retention(); }
 
   // call BlockManager to free block used by Block.
   virtual void free(int32_t block_id) = 0;
-
-  // allocate a list of blocks, used for unit test
-  // virtual std::vector<Block> allocate(uint32_t n_blocks) = 0;
-
-  // allocate a block, used for unit test
-  virtual Block allocate() = 0;
 
   // get number of total blocks
   virtual size_t num_total_blocks() const = 0;
   // Physical KV keeps its static capacity; VmmKV supplies a live budget.
   virtual size_t admission_capacity() const { return num_total_blocks(); }
 
-  // True only for CompositeBlockManager. Leaves and flat managers return false.
-  virtual bool is_composite() const { return false; }
+  virtual CacheBlockGrowthRequirements cache_growth_requirements(
+      const Sequence& sequence,
+      const KVCacheState& kv_state,
+      size_t num_tokens) const;
+  virtual CacheBlockCapacity capacity_snapshot() const;
 
-  // —— Sequence-level growth interface (pure: every concrete manager defines
-  // its own policy) ——
-  // Grows this manager's block_type() blocks for a sequence and returns the
-  // blocks it newly allocated this round (empty when nothing is needed),
-  // std::nullopt on shortage. The flat-KV default lives in BlockManagerImpl;
-  // SlidingWindow / Single override; CompositeBlockManager fans out to leaves.
-  // Most managers do NOT insert into the sequence -- the composite stages the
-  // returned blocks and commits them under block_type() (the SWA leaf also
-  // releases its own slid-out blocks in place as part of this call).
-  virtual std::optional<std::vector<Block>> allocate_for_sequence(
+  // Read logical demand without reserving, evicting or changing sequence state.
+  // Window leaves use this only for their flat append and logical coverage;
+  // their sparse restoration and reclamation remain window-specific.
+  HistoryGrowthPlan plan_history_growth(const KVCacheState& kv_state,
+                                        size_t num_tokens) const;
+
+  // Reserve physical resources without changing sequence blocks or cursors.
+  // Cache eviction and hash memoization may occur while reserving resources.
+  virtual std::optional<CacheGrowthReservation> reserve_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
+      const KVCacheState& kv_state,
       size_t num_tokens) = 0;
+
+  // Apply leaf-specific state changes after every partition has reserved its
+  // resources. This must not acquire additional physical blocks.
+  virtual void commit_for_sequence(Sequence* /*seq*/,
+                                   KVCacheState& /*kv_state*/,
+                                   const CacheGrowthReservation& /*reserved*/) {
+  }
 
   virtual bool allocate_for_prefetch(Sequence* /*seq*/, size_t /*num_tokens*/) {
     return false;
@@ -224,7 +236,6 @@ class BlockManager {
 
   // Sliding-window hook: release leading blocks that have slid out of the
   // window. The composite calls this on every leaf after a successful commit;
-  // the SWA leaf may also call it after an allocation shortage before retrying.
   // Non-SWA leaves keep the empty default (no-op).
   virtual void release_out_of_window(Sequence* /*seq*/,
                                      KVCacheState& /*kv_state*/) {}

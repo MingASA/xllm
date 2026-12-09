@@ -34,6 +34,19 @@ void validate_kv_cache_store_config(const std::string& model_type,
                                     const ModelConfig& model_config,
                                     const KVCacheConfig& kv_cache_config,
                                     const KVCacheStoreConfig& store_config) {
+  if (store_config.enable_kvcache_store()) {
+    CHECK(kv_cache_config.enable_prefix_cache())
+        << "KV cache Store requires --enable_prefix_cache=true.";
+  }
+  if (store_config.enable_kvcache_store() ||
+      store_config.enable_fabric_host_kv()) {
+    CHECK_GT(store_config.host_blocks_factor(), 1.0)
+        << "KV cache Store and Fabric Host KV require --host_blocks_factor > "
+           "1.";
+  }
+  if (store_config.enable_fabric_host_kv()) {
+    CHECK(Platform::is_npu()) << "Fabric Host KV requires an Ascend NPU.";
+  }
   if (!model_type.empty()) {
     ModelArgs model_args;
     CHECK(load_hf_model_args(
@@ -41,18 +54,11 @@ void validate_kv_cache_store_config(const std::string& model_type,
         << "Failed to load model args from " << model_config.model();
     if (model_args.index_kpool_compress()) {
       CHECK_LE(store_config.host_blocks_factor(), 1.0)
-          << "Compressed KPool host offload requires request-state scheduler "
-             "support.";
-      CHECK(!store_config.enable_kvcache_store())
-          << "Compressed KPool external storage is not supported yet.";
+          << (store_config.enable_kvcache_store()
+                  ? "Compressed KPool external storage is not supported yet."
+                  : "Compressed KPool host offload requires request-state "
+                    "scheduler support.");
     }
-  }
-
-  if (store_config.enable_kvcache_store()) {
-    CHECK(kv_cache_config.enable_prefix_cache())
-        << "KV cache Store requires --enable_prefix_cache=true.";
-    CHECK_GT(store_config.host_blocks_factor(), 1.0)
-        << "KV cache Store requires --host_blocks_factor > 1.";
   }
 }
 
@@ -66,16 +72,12 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
   const std::string& model_type = args.model_type();
   const std::string& model_impl = ModelConfig::get_instance().model_impl();
   const bool python_model = ModelConfig::is_python_model_impl(model_impl);
-  const bool python_vlm =
-      python_model && options.backend() == "vlm" && model_type == "qwen3_5";
-  CHECK(Platform::is_npu() && (options.backend() == "llm" || python_vlm) &&
+  CHECK(Platform::is_npu() &&
+        (options.backend() == "llm" || options.backend() == "vlm") &&
         options.task_type() == "generate" &&
         (python_model || model_impl.empty() || model_impl == "native") &&
         options.extension_impl().empty())
-      << "Shared KV cache requires a native or Python NPU Torch LLM, or a "
-         "Python Qwen3.5 VLM.";
-  CHECK(!python_vlm || parallel_args.dp_size() == 1)
-      << "Shared Python Qwen3.5 VLM requires a single data-parallel rank.";
+      << "Shared KV cache requires a native or Python NPU Torch decoder.";
   CHECK(!options.enable_prefill_piecewise_graph())
       << "Shared KV cache does not support piecewise graphs.";
   if (python_model) {
@@ -87,9 +89,8 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
           is_qwen3_5_target_model_type(model_type) || mtp_draft)
         << "Shared Python KV cache requires a supported Qwen hybrid target "
            "or full-attention MTP draft.";
-    const bool speculative = options.enable_speculative_decode() ||
-                             options.num_speculative_tokens() > 0 ||
-                             options.is_draft_engine();
+    const bool speculative =
+        options.num_speculative_tokens() > 0 || options.is_draft_engine();
     CHECK(
         !speculative ||
         (SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()) &&
@@ -99,11 +100,10 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
           (mtp_draft && !has_linear_attention_layers(args)))
         << "Shared Python KV cache requires a full-attention-only MTP draft.";
   } else {
-    CHECK(model_type == "qwen3_next" || model_type == "qwen3_5_text" ||
-          model_type == "qwen3_5_moe_text")
+    CHECK(model_type == "qwen3_next" ||
+          is_qwen3_5_target_model_type(model_type))
         << "Shared native KV cache requires a supported Qwen hybrid model.";
-    CHECK(!options.enable_speculative_decode() &&
-          options.num_speculative_tokens() == 0 && !options.is_draft_engine() &&
+    CHECK(options.num_speculative_tokens() == 0 && !options.is_draft_engine() &&
           !options.enable_graph())
         << "Shared native KV cache requires ordinary eager decoding.";
   }
@@ -117,7 +117,7 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
       << "Shared KV cache does not support layerwise, context or KV splitting.";
   CHECK(args.index_n_heads() == 0 && !args.enable_mla() &&
         !options.enable_mla() && options.kv_cache_dtype() == "auto" &&
-        kv_cache_config.indexer_cache_dtype() != "int8")
+        options.indexer_cache_dtype() != "int8")
       << "Shared KV cache requires unquantized ordinary Full and GDN caches.";
 }
 

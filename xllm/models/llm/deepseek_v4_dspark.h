@@ -43,16 +43,10 @@ class DeepseekV4DSparkModelImpl final : public DeepseekV4ModelImpl {
         markov_head_(context.get_tensor_options(),
                      context.get_model_args().markov_rank()) {
     const ModelArgs& args = context.get_model_args();
-    const int64_t capture_count = args.dspark_num_layers();
-    CHECK_GT(capture_count, 0)
-        << "DeepSeek-V4 DSpark requires dspark_num_layers > 0.";
-    CHECK_EQ(args.n_layers(), args.dspark_num_layers())
-        << "DeepSeek-V4 DSpark draft layer count mismatch.";
-
     const auto options = context.get_tensor_options();
     main_proj_ = register_module(
         "main_proj",
-        layer::ReplicatedLinear(args.hidden_size() * capture_count,
+        layer::ReplicatedLinear(args.hidden_size() * args.n_layers(),
                                 args.hidden_size(),
                                 /*bias=*/false,
                                 context.get_quant_args(),
@@ -106,6 +100,7 @@ class DeepseekV4DSparkModelImpl final : public DeepseekV4ModelImpl {
   }
 
   void verify_dspark_weights() const {
+    verify_loaded_weights();
     CHECK(embedding_source_.loaded())
         << "Failed to load DeepSeek-V4 DSpark vocabulary embedding from "
            "mtp.0.embed.weight or embed.weight.";
@@ -128,7 +123,7 @@ class DeepseekV4DSparkModelImpl final : public DeepseekV4ModelImpl {
                                const torch::Tensor& positions,
                                const torch::Tensor& device_cache_slots,
                                std::vector<KVCache>& kv_caches,
-                               const ModelParamsView& input_params) {
+                               const ModelParams& input_params) {
     CHECK_EQ(kv_caches.size(), layers_.size())
         << "DeepSeek-V4 DSpark cache/layer count mismatch.";
     CHECK_EQ(device_cache_slots.numel(), target_hidden.size(0))
@@ -205,7 +200,7 @@ class DeepseekV4DSparkForCausalLMImpl final
                                const torch::Tensor& positions,
                                const torch::Tensor& device_cache_slots,
                                std::vector<KVCache>& kv_caches,
-                               const ModelParamsView& input_params) {
+                               const ModelParams& input_params) {
     return model_->write_context_kv(
         target_hidden, positions, device_cache_slots, kv_caches, input_params);
   }
@@ -221,7 +216,7 @@ class DeepseekV4DSparkForCausalLMImpl final
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
-                                      ModelParamsView& input_params) {
+                                      ModelParams& input_params) {
     model_->prepare_graph_forward_metadata(state, positions, input_params);
   }
 

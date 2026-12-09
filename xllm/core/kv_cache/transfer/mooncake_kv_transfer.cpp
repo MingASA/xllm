@@ -26,7 +26,7 @@ limitations under the License.
 #include "common/global_flags.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/kv_cache/layout/cache_layout_builder.h"
+#include "core/kv_cache/storage/cache_layout_builder.h"
 #include "core/kv_cache/storage/kv_cache_tensors.h"
 #include "core/kv_cache/transfer/push_route.h"
 #include "core/util/tensor_helper.h"
@@ -180,7 +180,7 @@ void MooncakeKVTransferBase::initialize(int32_t device_id) {
 
 void MooncakeKVTransferBase::configure_cache_layout(
     const ParallelArgs& parallel_args,
-    const ModelArgs& model_args,
+    const ModelCacheLayout& model_layout,
     int32_t block_token_capacity,
     bool is_spec_draft) {
   CHECK_GT(parallel_args.dp_size(), 0);
@@ -208,24 +208,12 @@ void MooncakeKVTransferBase::configure_cache_layout(
   context.coordinates.kv_split_rank = parallel_args.kv_split_rank();
   context.coordinates.kv_split_size = parallel_args.kv_split_size_effective();
 
-  CacheTensorLayoutContext& tensor_layout = context.tensor_layout;
-  tensor_layout.tp_rank = context.coordinates.tp_rank;
-  tensor_layout.tp_size = context.coordinates.tp_size;
-  tensor_layout.block_token_capacity = block_token_capacity;
-  tensor_layout.kv_head_count =
-      model_args.n_kv_heads().value_or(model_args.n_heads());
-  tensor_layout.index_head_count = model_args.index_n_heads();
-  tensor_layout.linear_key_head_count = model_args.linear_num_key_heads();
-  tensor_layout.linear_value_head_count = model_args.linear_num_value_heads();
-  tensor_layout.linear_key_head_dim = model_args.linear_key_head_dim();
-  tensor_layout.enable_mla = model_args.enable_mla();
-#if defined(USE_MLU) || defined(USE_ILU)
-  tensor_layout.head_major_layout = true;
-  context.layout_family = "head_token_dim";
-#else
-  tensor_layout.head_major_layout = false;
-  context.layout_family = "token_head_dim";
-#endif
+  context.tensor_layout = model_layout.tensor_layout_context(
+      context.coordinates.tp_rank, context.coordinates.tp_size);
+  context.tensor_layout.block_token_capacity = block_token_capacity;
+  context.layout_family = context.tensor_layout.head_major_layout
+                              ? "head_token_dim"
+                              : "token_head_dim";
 
 #if defined(USE_NPU)
   context.backend = "npu";
@@ -236,11 +224,7 @@ void MooncakeKVTransferBase::configure_cache_layout(
 #else
   context.backend = "cpu";
 #endif
-  std::ostringstream fingerprint;
-  fingerprint << model_args.model_type() << ":" << model_args.n_layers() << ":"
-              << tensor_layout.kv_head_count << ":" << model_args.head_dim()
-              << ":" << tensor_layout.index_head_count;
-  context.fingerprint = fingerprint.str();
+  context.fingerprint = model_layout.fingerprint();
   context.cluster_id = cluster_id_;
   context.addr = addr_;
   context.listen_port = listen_port_;
@@ -777,14 +761,14 @@ std::vector<std::string> MooncakeKVTransferDefault::push_kv_blocks(
 #endif
 
 // ============================================================================
-// MooncakeVirtualKVTransfer
+// MooncakeVmmKVTransfer
 // ============================================================================
 
-MooncakeVirtualKVTransfer::MooncakeVirtualKVTransfer(
+MooncakeVmmKVTransfer::MooncakeVmmKVTransfer(
     const int32_t device_id,
     const uint16_t listen_port,
     const torch::Device& device,
-    std::unique_ptr<VirtualKVTransferMemoryProvider> memory_provider)
+    std::unique_ptr<VmmKVTransferProvider> memory_provider)
     : MooncakeKVTransferBase(
           device_id,
           listen_port,
@@ -794,7 +778,7 @@ MooncakeVirtualKVTransfer::MooncakeVirtualKVTransfer(
   CHECK(memory_provider_ != nullptr);
 }
 
-void MooncakeVirtualKVTransfer::register_kv_cache(
+void MooncakeVmmKVTransfer::register_kv_cache(
     std::vector<xllm::KVCache>& kv_caches,
     const KVCacheShape& kv_cache_shape,
     torch::ScalarType dtype) {
@@ -820,8 +804,7 @@ void MooncakeVirtualKVTransfer::register_kv_cache(
   if (pending_registration_context_.has_value()) {
     registration_context = *pending_registration_context_;
     registration_context->layout_family.append("_virtual_memory_v2");
-    const VirtualKVTransferMemoryRegion memory_region =
-        memory_provider_->memory_region();
+    const VmmKVTransferRegion memory_region = memory_provider_->memory_region();
     tensor_manifests.reserve(kv_caches.size() * 3);
     for (int64_t layer_id = 0; layer_id < num_layers_; ++layer_id) {
       const std::vector<KVCacheTensor> transfer_tensors =
@@ -888,15 +871,14 @@ void MooncakeVirtualKVTransfer::register_kv_cache(
   if (registration_context.has_value()) {
     publish_cache_layout(tensor_manifests, *registration_context);
     const Status provider_status =
-        mooncake_te_->set_virtual_memory_provider(model_id_, memory_provider_);
+        mooncake_te_->set_vmm_provider(model_id_, memory_provider_);
     CHECK(provider_status.ok()) << provider_status.message();
     pending_registration_context_.reset();
   }
 }
 
-void MooncakeVirtualKVTransfer::register_kv_cache_impl() {
-  const VirtualKVTransferMemoryRegion memory_region =
-      memory_provider_->memory_region();
+void MooncakeVmmKVTransfer::register_kv_cache_impl() {
+  const VmmKVTransferRegion memory_region = memory_provider_->memory_region();
   CHECK(memory_region.fully_resident)
       << "Mooncake KV transfer requires a fully resident global arena; "
          "sparse elastic arenas need an extent-aware transfer protocol; use "
@@ -920,7 +902,7 @@ void MooncakeVirtualKVTransfer::register_kv_cache_impl() {
             << ", size_per_block=" << size_per_block_;
 }
 
-bool MooncakeVirtualKVTransfer::pull_kv_blocks(
+bool MooncakeVmmKVTransfer::pull_kv_blocks(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
     const std::vector<KVTransferMapping>& mappings) {
@@ -958,7 +940,7 @@ bool MooncakeVirtualKVTransfer::pull_kv_blocks(
   // block IDs on the two instances do not imply matching physical pages.
   WorkerCacheLayoutManifest source_manifest;
   std::vector<VirtualKVCacheLayerGlobalOffsets> source_offsets;
-  VirtualKVPullSession pull_session;
+  VmmKVPullSession pull_session;
   if (!mooncake_te_->get_remote_virtual_offsets(src_cluster_id,
                                                 src_addr,
                                                 mapping.remote_ids,
@@ -1024,7 +1006,7 @@ bool MooncakeVirtualKVTransfer::pull_kv_blocks(
 }
 
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
-std::vector<std::string> MooncakeVirtualKVTransfer::push_kv_blocks(
+std::vector<std::string> MooncakeVmmKVTransfer::push_kv_blocks(
     std::unordered_map<std::string, KVCacheInfo>& merged_kv_infos,
     std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
     bool is_spec_draft,
@@ -1036,7 +1018,7 @@ std::vector<std::string> MooncakeVirtualKVTransfer::push_kv_blocks(
 }
 #endif
 
-bool MooncakeVirtualKVTransfer::build_explicit_mappings(
+bool MooncakeVmmKVTransfer::build_explicit_mappings(
     const KVTransferMapping& mapping,
     const VirtualKVCacheLayerGlobalOffsets& remote_offsets,
     int64_t layer_id,
@@ -1096,7 +1078,7 @@ bool MooncakeVirtualKVTransfer::build_explicit_mappings(
 }
 
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
-std::vector<std::string> MooncakeVirtualKVTransfer::push_kv_blocks_impl(
+std::vector<std::string> MooncakeVmmKVTransfer::push_kv_blocks_impl(
     std::unordered_map<std::string, KVCacheInfo>& merged_kv_infos,
     std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
     int32_t kv_split_rank,

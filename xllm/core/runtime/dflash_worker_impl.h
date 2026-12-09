@@ -21,34 +21,19 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/framework/batch/decode_input_builder.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
 #include "core/util/tensor_helper.h"
-#include "framework/model/model_args.h"
 #include "runtime/draft_model_spec_worker_impl.h"
 
 namespace xllm {
 
-namespace dflash_detail {
-
-inline void invalidate_draft_model_geometry(LlmModelParams& input_params) {
-  // Attention metadata is model-owned: DeepSeek-V4 bakes DSA group layout and
-  // sparse tiling values such as ori_win_left into opaque tensors. A draft
-  // input copied from the target must rebuild those tensors for draft geometry.
-  input_params.attn_metadata.reset();
-  // Block drafters own no recurrent layers. Target slots and validity masks
-  // must not reach the draft metadata builder, including during graph warmup.
-  input_params.clear_linear_attention_state();
-}
-
-}  // namespace dflash_detail
-
-class DFlashWorkerImpl : public DraftModelSpecWorkerImpl<LlmForwardInput> {
+class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
  public:
   DFlashWorkerImpl(const ParallelArgs& parallel_args,
                    const torch::Device& device,
-                   const runtime::Options& options);
+                   const runtime::Options& options,
+                   WorkerType worker_type = WorkerType::LLM);
 
   ~DFlashWorkerImpl() override;
 
@@ -57,57 +42,50 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl<LlmForwardInput> {
                   MasterStatus master_status) override;
 
  protected:
-  void apply_target_model_overrides(ModelArgs& args) const override;
-  void apply_draft_model_overrides(ModelArgs& args) override;
-  std::optional<ForwardOutput> step_prefill(
-      const LlmForwardInput& input) override;
+  void prepare_target_input(ForwardInput& input) override;
 
-  std::optional<ForwardOutput> step_decode(
-      const LlmForwardInput& input) override;
+  std::optional<ForwardOutput> step_prefill(const ForwardInput& input) override;
 
-  std::optional<ForwardOutput> step_empty(
-      const LlmForwardInput& input) override;
+  std::optional<ForwardOutput> step_decode(const ForwardInput& input) override;
+
+  std::optional<ForwardOutput> step_empty(const ForwardInput& input) override;
+
+  virtual std::optional<ForwardOutput> run_draft_and_verify(
+      const ForwardInput& input);
 
   virtual std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
-      const LlmForwardInput& input,
-      LlmForwardInput& validate_input,
-      LlmForwardInput& draft_forward_input);
+      const ForwardInput& input,
+      ForwardInput& validate_input,
+      ForwardInput& draft_forward_input);
 
-  virtual DecodeExpansionOptions prepare_for_draft() const;
+  ForwardOutput run_target_forward(const torch::Tensor& draft_token_ids,
+                                   ForwardInput& validate_input,
+                                   ForwardInput& target_forward_input);
+  std::optional<ForwardOutput> finalize_verify(const ForwardInput& input,
+                                               ForwardOutput target_output,
+                                               SampleOutput val_output);
 
-  void prepare_query_inputs(const LlmForwardInput& input,
-                            LlmForwardInput& query_input);
-  void prepare_validate_inputs(const LlmForwardInput& input,
-                               LlmForwardInput& validate_input);
+  virtual bool prepare_draft_padding_tokens(ForwardInput& query_input);
+  virtual torch::Tensor build_draft_logits_indices(int32_t num_requests) const;
 
-  bool draft_input_per_request_ = true;
-  bool draft_needs_dummy_tokens_ = false;
+  ForwardInput make_draft_query_input(const ForwardInput& input) const;
+  void prepare_query_inputs(ForwardInput& query_input);
+  void prepare_validate_inputs(const ForwardInput& input,
+                               ForwardInput& validate_input);
 
  private:
-  bool prepare_parallel_draft_metadata(
-      LlmForwardInput& query_input,
-      const DecodeExpansionOptions& decode_options);
+  torch::Tensor draft_positions_host(const ForwardInput& input) const;
 
-  std::optional<ForwardOutput> run_validate(
-      const LlmForwardInput& input,
-      const torch::Tensor& draft_token_ids,
-      const torch::Tensor& draft_logits,
-      LlmForwardInput& validate_input);
+  bool prepare_draft_metadata(ForwardInput& query_input);
 
-  std::vector<std::string> write_context_kv(
-      const LlmForwardInput& input,
-      const torch::Tensor& context_hidden,
-      const torch::Tensor& positions_device,
-      const torch::Tensor& new_cache_slots_device);
-
-  std::vector<std::string> write_target_context_to_cache(
-      const LlmForwardInput& input,
-      const SampleOutput& validate_output);
+  void write_context_kv(const ForwardInput& input,
+                        const torch::Tensor& context_hidden,
+                        const torch::Tensor& positions_device,
+                        const torch::Tensor& new_cache_slots_device);
 
  protected:
-  torch::Tensor anchor_token_ids(const LlmForwardInput& input) const;
+  torch::Tensor anchor_token_ids(const ForwardInput& input) const;
 
-  int32_t mask_token_id_ = -1;
   int64_t expected_context_hidden_size_ = 0;
   // Whether the target model owns recurrent (linear attention) layers.
   bool target_is_hybrid_recurrent_ = false;

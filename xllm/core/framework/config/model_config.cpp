@@ -19,7 +19,6 @@ limitations under the License.
 
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
-#include "core/framework/config/speculative_config.h"
 
 DEFINE_string(model_id, "", "hf model name.");
 
@@ -98,9 +97,14 @@ DEFINE_bool(enable_return_mm_full_embeddings,
             false,
             "return vit and sequence embeddings for vlm models");
 
+DEFINE_string(
+    mm_allowed_media_origins,
+    "{}",
+    "Allowed HTTP origins for online media, mapped to their request headers "
+    "(JSON object).");
 DEFINE_string(mm_download_headers,
               "",
-              "Service-level default HTTP headers for multimodal downloads, "
+              "Offline default HTTP headers for multimodal downloads, "
               "as a JSON object. Per-request headers take precedence. "
               "Example: '{\"Authorization\":\"Bearer xxx\"}'");
 
@@ -134,12 +138,6 @@ bool is_cpp_chat_template_supported_model(const std::string& model_type) {
          model_type == "deepseek_v41";
 }
 
-bool is_qwen3_5_model_type(std::string_view model_type) {
-  return model_type == "qwen3_5" || model_type == "qwen3_5_moe" ||
-         model_type == "qwen3_5_text" || model_type == "qwen3_5_moe_text" ||
-         model_type.rfind("qwen3_5_", 0) == 0;
-}
-
 }  // namespace
 
 void ModelConfig::from_flags() {
@@ -158,6 +156,7 @@ void ModelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(tool_call_parser);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_qwen3_reranker);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_return_mm_full_embeddings);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(mm_allowed_media_origins);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(mm_download_headers);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(flashinfer_workspace_buffer_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_audio_in_video);
@@ -171,35 +170,6 @@ bool ModelConfig::is_python_model_impl(std::string_view model_impl) {
   // their model_impl comparison through here, so the raw config value is never
   // normalized: no separate canonicalization step is needed.
   return model_impl == "python" || model_impl == "py";
-}
-
-std::optional<std::string> ModelConfig::validate_python_speculative_decode(
-    std::string_view model_impl,
-    std::string_view model_type,
-    int32_t num_speculative_tokens,
-    std::string_view speculative_algorithm) {
-  if (!is_python_model_impl(model_impl) || num_speculative_tokens <= 0) {
-    return std::nullopt;
-  }
-  if (is_qwen3_5_model_type(model_type)) {
-#if defined(USE_NPU)
-    if ((model_type == "qwen3_5" || model_type == "qwen3_5_text" ||
-         model_type == "qwen3_5_mtp") &&
-        SpeculativeConfig::is_mtp_algorithm(speculative_algorithm) &&
-        num_speculative_tokens <= 16) {
-      return std::nullopt;
-    }
-    if ((model_type == "qwen3_5" || model_type == "qwen3_5_text") &&
-        (SpeculativeConfig::is_dflash2_algorithm(speculative_algorithm) ||
-         SpeculativeConfig::is_dspark_algorithm(speculative_algorithm)) &&
-        num_speculative_tokens <= 16) {
-      return std::nullopt;
-    }
-#endif
-    return "Qwen3.5 Python speculative decoding supports dense NPU MTP, "
-           "DFlash2 and DSpark with 1 to 16 speculative tokens only";
-  }
-  return std::nullopt;
 }
 
 void ModelConfig::normalize_cpp_chat_template(const std::string& model_type) {
@@ -230,6 +200,7 @@ void ModelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(tool_call_parser);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_qwen3_reranker);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_return_mm_full_embeddings);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(mm_allowed_media_origins);
   XLLM_CONFIG_ASSIGN_FROM_JSON(mm_download_headers);
   XLLM_CONFIG_ASSIGN_FROM_JSON(flashinfer_workspace_buffer_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_audio_in_video);
@@ -264,6 +235,8 @@ void ModelConfig::append_config_json(
       config_json, default_config, enable_qwen3_reranker);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_return_mm_full_embeddings);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, mm_allowed_media_origins);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, mm_download_headers);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

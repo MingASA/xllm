@@ -30,7 +30,7 @@ class BlockManagerImpl : public BlockManager {
     if (options_.shared_block_pool()) {
       CHECK_EQ(num_used_blocks_, 0u) << "Not all blocks have been freed";
     } else {
-      CHECK_EQ(num_free_blocks_, free_blocks_.size() - 1)
+      CHECK_EQ(num_free_blocks_, free_blocks_.size())
           << "Not all blocks have been freed";
     }
   };
@@ -42,13 +42,11 @@ class BlockManagerImpl : public BlockManager {
   void deallocate(const Slice<Block>& blocks) override;
   void release(std::span<Block> blocks) override;
 
-  // Flat incremental growth: allocate ceil(num_tokens/block_size) - held blocks
-  // and return them (does not insert into the sequence). The shared default for
-  // flat-KV / compressed / virtual memory leaves; SlidingWindow and Single
-  // override.
-  std::optional<std::vector<Block>> allocate_for_sequence(
+  // Reserve flat history growth without changing the sequence. Window,
+  // recurrent and sequence-scoped leaves provide their own resource demand.
+  std::optional<CacheGrowthReservation> reserve_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
+      const KVCacheState& kv_state,
       size_t num_tokens) override;
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
@@ -58,15 +56,19 @@ class BlockManagerImpl : public BlockManager {
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks = {},
       const MMData& mm_data = MMData(),
-      const Slice<XXH3Key>& block_hashes = {}) override;
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& consumer = {}) override;
 
   // cache blocks when enable prefix cache
-  void cache(const Slice<int32_t>& token_ids,
-             std::vector<Block>& blocks,
-             size_t existed_shared_blocks_num = 0,
-             const MMData& mm_data = MMData(),
-             const Slice<XXH3Key>& block_hashes = {}) override;
-  void cache(const std::vector<Block>& blocks) override;
+  void cache(
+      const Slice<int32_t>& token_ids,
+      std::vector<Block>& blocks,
+      size_t existed_shared_blocks_num = 0,
+      const MMData& mm_data = MMData(),
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& producer = {}) override;
+  void cache(const std::vector<Block>& blocks,
+             std::vector<PrefixCacheEventData> event_data = {}) override;
 
   size_t num_blocks_in_prefix_cache() const override {
     if (options_.enable_prefix_cache()) {
@@ -74,6 +76,8 @@ class BlockManagerImpl : public BlockManager {
     }
     return 0;
   }
+
+  CacheBlockCapacity capacity_snapshot() const override;
 
   // free blocks num
   size_t num_free_blocks() const override {
@@ -104,62 +108,46 @@ class BlockManagerImpl : public BlockManager {
   // call BlockManager to free block used by Block.
   void free(int32_t block_id) override;
 
-  // allocate a list of blocks
-  // std::vector<Block> allocate(uint32_t n_blocks) override;
-
-  // allocate a block
-  Block allocate() override;
-
   // total blocks num
   size_t num_total_blocks() const override {
     return options_.shared_block_pool()
                ? options_.shared_block_pool()->num_total_slots()
-               : free_blocks_.size() - 1;
+               : free_blocks_.size();
   }
 
  protected:
+  // Prefer free blocks. Under pressure, borrow obsolete sequence slots after
+  // removing their cache aliases; the sequence keeps its original handles
+  // until commit, so an abandoned reservation preserves the old state.
+  std::vector<Block> reserve_growth_blocks(
+      size_t count,
+      Sequence* seq,
+      const Slice<Block>& recyclable,
+      std::vector<size_t>* recycled_positions);
   std::vector<Block> allocate_with_placement(size_t num_blocks,
                                              const void* placement_hint);
 
-  // Flip a block's entry in `usage_ids` from 0 to 1. Returns true if the flip
-  // happened; false if the entry was already 1 (i.e. block was already marked
-  // used). Shared with subclasses (e.g. SlidingWindowBlockManager) that need
-  // to reproduce the base allocate_shared refcount bookkeeping over their own
-  // custom probe path. Static-friendly signature keeps callers free of `this`.
-  static bool mark_used(std::vector<uint8_t>& usage_ids, int32_t block_id);
-  bool allocate_prefetch_range(Sequence* seq,
-                               size_t num_tokens,
-                               size_t required_begin_block);
+  void activate_cached_blocks(const Slice<Block>& blocks);
   bool allocate_missing_blocks(const std::vector<size_t>& missing,
                                const Slice<XXH3Key>& hashes,
-                               std::vector<Block>& blocks);
+                               std::vector<Block>& blocks,
+                               const Sequence* placement_hint = nullptr);
 
- private:
-  // check if has enough slots, if not, try to evict some blocks
-  // from the prefix cache
-  bool has_enough_blocks(uint32_t num_blocks);
-
- protected:
   // prefix cache
   std::unique_ptr<PrefixCache> prefix_cache_;
-
-  // reserved block id for padding
-  Block padding_block_;
-
-  // number of used blocks
-  std::atomic<size_t> num_used_blocks_{0};
 
   // free block count
   std::atomic<size_t> num_free_blocks_{0};
 
-  // block size
-  size_t block_size_ = 0;
-
   // free block list
   std::vector<int32_t> free_blocks_;
 
-  // Whether a block is already counted in num_used_blocks_.
-  std::vector<uint8_t> usage_accounted_ids_;
+ private:
+  bool try_activate_block(int32_t block_id);
+  bool deactivate_block(int32_t block_id);
+
+  std::atomic<size_t> num_used_blocks_{0};
+  std::vector<uint8_t> block_active_;
 };
 
 }  // namespace xllm

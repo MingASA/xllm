@@ -26,10 +26,9 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/parallel_config.h"
-#include "core/framework/dit_cache/dit_cache.h"
 #include "core/framework/model/dit_model_output.h"
 #include "core/framework/model/dit_model_params.h"
-#include "core/framework/model/model_params_view.h"
+#include "core/framework/model/model_params.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/model_loader/dit_model_loader.h"
@@ -97,7 +96,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     LOG(INFO) << "model info " << dtype_ << " ; " << options_.device();
 
     in_channels_ = context.get_model_args("transformer").in_channels();
-    num_layers_ = context.get_model_args("transformer").num_layers();
 
     vae_scale_factor_ = static_cast<int64_t>(
         std::pow(2, vae_model_args_.temperal_downsample().size()));
@@ -315,10 +313,10 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     return position_ids.reshape({3, -1}).contiguous();
   }
 
-  VlmModelParams build_qwen_vl_input_params(const torch::Tensor& tokens,
-                                            const torch::Tensor& attention_mask,
-                                            MMBatchData mm_batch) {
-    VlmModelParams params;
+  ModelParams build_qwen_vl_input_params(const torch::Tensor& tokens,
+                                         const torch::Tensor& attention_mask,
+                                         MMBatchData mm_batch) {
+    ModelParams params(/*is_multimodal=*/true);
     CHECK(attention_mask.defined() && attention_mask.dim() == 2)
         << "QwenImageEditPlus text encoder requires a [B, S] attention mask";
     int64_t batch_size = attention_mask.size(0);
@@ -360,14 +358,14 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
         tokens.eq(context_.get_model_args("text_encoder").image_token_id());
     if (image_mask.sum().item<int64_t>() == 0) {
       params.embedding.input_embedding =
-          text_encoder_->get_input_embeddings(tokens, ModelParamsView(params));
+          text_encoder_->get_input_embeddings(tokens, params);
       return params;
     }
 
-    VlmModelParams mm_params;
-    mm_params.multimodal.mm_data = MMBatchData::to(mm_batch, tokens.device());
+    ModelParams mm_params(/*is_multimodal=*/true);
+    mm_params.multimodal->mm_data = MMBatchData::to(mm_batch, tokens.device());
     MMDict multimodal_embeds =
-        text_encoder_->get_multimodal_embeddings(ModelParamsView(mm_params));
+        text_encoder_->get_multimodal_embeddings(mm_params);
 
     auto image_embedding_value = multimodal_embeds.find("image|embedding");
     CHECK(image_embedding_value != multimodal_embeds.end())
@@ -387,10 +385,10 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     MMDict embedding_data;
     embedding_data["image|embedding"] = image_embeddings;
     embedding_data["image|mask"] = image_mask;
-    params.multimodal.mm_data = MMBatchData(MMType::IMAGE, embedding_data);
+    params.multimodal->mm_data = MMBatchData(MMType::IMAGE, embedding_data);
 
     params.embedding.input_embedding =
-        text_encoder_->get_input_embeddings(tokens, ModelParamsView(params));
+        text_encoder_->get_input_embeddings(tokens, params);
     return params;
   }
 #endif
@@ -628,15 +626,13 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     MMBatchData mm_batch(std::move(mm_data_list));
 
     std::vector<KVCache> kv_caches(text_encoder_args.n_layers());
-    VlmModelParams input_params = build_qwen_vl_input_params(
+    ModelParams input_params = build_qwen_vl_input_params(
         tokens_flat, attention_mask, std::move(mm_batch));
 #if defined(USE_DCU)
     input_params.graph.use_dense_flash_attention = true;
 #endif
-    auto model_output = text_encoder_->forward(tokens_flat,
-                                               positions_packed,
-                                               kv_caches,
-                                               ModelParamsView(input_params));
+    auto model_output = text_encoder_->forward(
+        tokens_flat, positions_packed, kv_caches, input_params);
     torch::Tensor hidden_states_flat = model_output.hidden_states;
     int64_t hidden_size = hidden_states_flat.size(-1);
     torch::Tensor padded_hidden_states_flat =
@@ -842,8 +838,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     auto width = generation_params.width;
     auto true_cfg_scale = generation_params.true_cfg_scale;
     auto num_inference_steps = generation_params.num_inference_steps;
-    DiTCache::get_instance().set_context(
-        {/*infer_steps=*/num_inference_steps, /*num_blocks=*/num_layers_});
     auto max_sequence_length = generation_params.max_sequence_length;
     auto seed = generation_params.seed >= 0 ? generation_params.seed : 42;
 
@@ -1078,9 +1072,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
                                              timestep_expanded / 1000.0,
                                              main_shape,
                                              txt_seq_lens,
-                                             image_rotary_emb_pos,
-                                             /*use_cfg=*/false,
-                                             /*step_index=*/i + 1);
+                                             image_rotary_emb_pos);
           noise_pred = noise_pred.slice(1, 0, final_latents.size(1));
           pos_neg_noise_preds =
               xllm::parallel_state::gather(noise_pred,
@@ -1093,9 +1085,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
                                                  timestep_expanded / 1000.0,
                                                  main_shape,
                                                  negative_txt_seq_lens,
-                                                 image_rotary_emb_neg,
-                                                 /*use_cfg=*/true,
-                                                 /*step_index=*/i + 1);
+                                                 image_rotary_emb_neg);
 
           neg_noise_pred = neg_noise_pred.slice(1, 0, final_latents.size(1));
           pos_neg_noise_preds =
@@ -1117,9 +1107,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
                                            timestep_expanded / 1000.0,
                                            main_shape,
                                            txt_seq_lens,
-                                           image_rotary_emb_pos,
-                                           /*use_cfg=*/false,
-                                           /*step_index=*/i + 1);
+                                           image_rotary_emb_pos);
         noise_pred = noise_pred.slice(1, 0, final_latents.size(1));
         if (do_true_cfg) {
           neg_noise_pred = transformer_->forward(latent_model_input,
@@ -1128,9 +1116,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
                                                  timestep_expanded / 1000.0,
                                                  main_shape,
                                                  negative_txt_seq_lens,
-                                                 image_rotary_emb_neg,
-                                                 /*use_cfg=*/true,
-                                                 /*step_index=*/i + 1);
+                                                 image_rotary_emb_neg);
 
           neg_noise_pred = neg_noise_pred.slice(1, 0, final_latents.size(1));
 
@@ -1237,7 +1223,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
   int64_t default_sample_size_;
   int64_t in_channels_;
   int64_t num_timesteps_;
-  int64_t num_layers_;
   const ParallelArgs parallel_args_;
   torch::Tensor current_timestep_;
   std::string prompt_template_encode_;

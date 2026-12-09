@@ -38,7 +38,6 @@ class ConcurrentBlockManagerImpl : public BlockManager {
 
   // Block-level primitives.
   std::vector<Block> allocate(size_t num_blocks) override;
-  Block allocate() override;
   void deallocate(const Slice<Block>& blocks) override;
   void release(std::span<Block> blocks) override;
   void free(int32_t block_id) override;
@@ -47,21 +46,34 @@ class ConcurrentBlockManagerImpl : public BlockManager {
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks = {},
       const MMData& mm_data = MMData(),
-      const Slice<XXH3Key>& block_hashes = {}) override;
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& consumer = {}) override;
 
-  void cache(const Slice<int32_t>& token_ids,
-             std::vector<Block>& blocks,
-             size_t existed_shared_blocks_num = 0,
-             const MMData& mm_data = MMData(),
-             const Slice<XXH3Key>& block_hashes = {}) override;
-  void cache(const std::vector<Block>& blocks) override;
+  void cache(
+      const Slice<int32_t>& token_ids,
+      std::vector<Block>& blocks,
+      size_t existed_shared_blocks_num = 0,
+      const MMData& mm_data = MMData(),
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& producer = {}) override;
+  void cache(const std::vector<Block>& blocks,
+             std::vector<PrefixCacheEventData> event_data = {}) override;
+
+  CacheBlockGrowthRequirements cache_growth_requirements(
+      const Sequence& sequence,
+      const KVCacheState& kv_state,
+      size_t num_tokens) const override;
+  CacheBlockCapacity capacity_snapshot() const override;
 
   // Sequence-level growth forwards under the lock (touches the inner leaf's
   // free list / pool).
-  std::optional<std::vector<Block>> allocate_for_sequence(
+  std::optional<CacheGrowthReservation> reserve_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
+      const KVCacheState& kv_state,
       size_t num_tokens) override;
+  void commit_for_sequence(Sequence* seq,
+                           KVCacheState& kv_state,
+                           const CacheGrowthReservation& reserved) override;
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
   void release_out_of_window(Sequence* seq, KVCacheState& kv_state) override;

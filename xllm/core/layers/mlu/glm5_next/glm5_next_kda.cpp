@@ -351,7 +351,7 @@ void Glm5NextKDAImpl::verify_loaded_weights(const std::string& prefix) const {
 }
 
 torch::Tensor Glm5NextKDAImpl::get_linear_state_indices(
-    const ModelParamsView& input_params,
+    const ModelParams& input_params,
     const torch::Device& device) const {
   CHECK(!input_params.embedding.linear_state_ids.empty())
       << "linear_state_ids must be populated for GLM5-Next KDA";
@@ -366,16 +366,8 @@ torch::Tensor Glm5NextKDAImpl::get_linear_state_indices(
 torch::Tensor Glm5NextKDAImpl::forward(const torch::Tensor& hidden_states,
                                        const AttentionMetadata& attn_metadata,
                                        KVCache& kv_cache,
-                                       const ModelParamsView& input_params) {
+                                       const ModelParams& input_params) {
   const int64_t num_tokens = hidden_states.size(0);
-  const bool is_target_verify =
-      input_params.meta.batch_forward_type.is_decode() &&
-      input_params.meta.q_max_seq_len > 1;
-  if (is_target_verify) {
-    CHECK(attn_metadata.is_chunked_prefill)
-        << "GLM5-Next KDA Spec Verify requires chunked-prefill Dense Validate "
-           "Span";
-  }
 
   torch::Tensor q = q_proj_->forward(hidden_states);
   torch::Tensor k = k_proj_->forward(hidden_states);
@@ -394,11 +386,14 @@ torch::Tensor Glm5NextKDAImpl::forward(const torch::Tensor& hidden_states,
   torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
   const int64_t checkpoint_stride = KVCacheShape::linear_ssm_checkpoint_stride(
       kv_cache.get_conv_cache().size(0), ssm_cache.size(0));
-  if (is_target_verify) {
-    CHECK_EQ(checkpoint_stride, attn_metadata.max_query_len)
+  const bool checkpointed_decode =
+      checkpoint_stride > 1 && attn_metadata.max_query_len() > 1 &&
+      input_params.meta.batch_forward_type.is_decode();
+  if (checkpointed_decode) {
+    CHECK_EQ(checkpoint_stride, attn_metadata.max_query_len())
         << "GLM5-Next KDA Spec Verify checkpoint stride mismatch";
     const int64_t expected_conv_state_len =
-        (attn_metadata.max_query_len - 1) + (conv_kernel_size_ - 1);
+        (attn_metadata.max_query_len() - 1) + (conv_kernel_size_ - 1);
     CHECK_EQ(conv_cache.size(2), expected_conv_state_len)
         << "GLM5-Next KDA Spec Verify conv state length mismatch";
   }
@@ -412,8 +407,8 @@ torch::Tensor Glm5NextKDAImpl::forward(const torch::Tensor& hidden_states,
       build_linear_state_base_indices(logical_state_indices, checkpoint_stride);
   torch::Tensor core_output;
 
-  if (!is_target_verify &&
-      (attn_metadata.is_prefill || attn_metadata.is_chunked_prefill)) {
+  if (!checkpointed_decode &&
+      (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill())) {
     mixed_qkv = mixed_qkv.transpose(/*dim0=*/0, /*dim1=*/1);
     mixed_qkv = xllm::kernel::mlu::causal_conv1d_fn(
         mixed_qkv,
@@ -456,7 +451,14 @@ torch::Tensor Glm5NextKDAImpl::forward(const torch::Tensor& hidden_states,
     ssm_cache.index_put_({state_base_indices},
                          final_state.to(ssm_cache.scalar_type()));
   } else {
-    if (is_target_verify) {
+    torch::Tensor accepted_tokens;
+    if (checkpointed_decode) {
+      const auto& accepted = input_params.num_accepted_tokens;
+      accepted_tokens = accepted.defined()
+                            ? accepted
+                            : torch::ones({logical_state_indices.numel()},
+                                          logical_state_indices.options().dtype(
+                                              /*dtype=*/torch::kInt32));
       mixed_qkv = xllm::kernel::mlu::causal_conv1d_update_decode(
           mixed_qkv,
           conv_cache,
@@ -466,8 +468,8 @@ torch::Tensor Glm5NextKDAImpl::forward(const torch::Tensor& hidden_states,
           /*activation=*/true,
           /*pad_slot_id=*/kPaddingLinearStateId,
           attn_metadata.q_cu_seq_lens,
-          static_cast<int32_t>(attn_metadata.max_query_len),
-          input_params.num_accepted_tokens);
+          static_cast<int32_t>(attn_metadata.max_query_len()),
+          accepted_tokens);
     } else {
       mixed_qkv = xllm::kernel::mlu::causal_conv1d_update_decode(
           mixed_qkv,
@@ -491,12 +493,12 @@ torch::Tensor Glm5NextKDAImpl::forward(const torch::Tensor& hidden_states,
     params.b = beta;
     params.initial_state_source = ssm_cache;
     params.initial_state_indices =
-        is_target_verify
+        checkpointed_decode
             ? build_rebased_ssm_state_indices(logical_state_indices,
                                               checkpoint_stride,
-                                              attn_metadata.max_query_len)
+                                              attn_metadata.max_query_len())
             : state_base_indices;
-    if (is_target_verify) {
+    if (checkpointed_decode) {
       // Slot zero is reserved; every checkpoint of a virtual request skips
       // state instead of overwriting the reserved slot.
       params.initial_state_indices.masked_fill_(
@@ -505,8 +507,8 @@ torch::Tensor Glm5NextKDAImpl::forward(const torch::Tensor& hidden_states,
     params.cu_seqlens = attn_metadata.q_cu_seq_lens;
     params.scale =
         static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim_)));
-    if (is_target_verify) {
-      params.num_accepted_tokens = input_params.num_accepted_tokens;
+    if (checkpointed_decode) {
+      params.num_accepted_tokens = accepted_tokens;
     }
     params.use_qk_l2norm_in_kernel = true;
     params.is_kda = true;

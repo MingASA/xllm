@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/framework/eplb/eplb_options.h"
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
+#include "core/runtime/forward_params.h"
 
 namespace xllm {
 
@@ -50,7 +51,7 @@ class EplbController::Impl final {
                                                std::move(options),
                                                nullptr)) {}
 
-  void annotate_inputs(std::vector<LlmForwardInput>& inputs,
+  void annotate_inputs(std::vector<ForwardInput>& inputs,
                        const std::vector<int32_t>& dp_token_counts,
                        bool allow_eplb_command) {
     CHECK(!inputs.empty()) << "EPLB requires at least one input.";
@@ -73,13 +74,13 @@ class EplbController::Impl final {
     }
     const torch::Tensor global_decode_mask =
         eplb::build_global_decode_token_mask(decode_masks, dp_token_counts);
-    for (LlmForwardInput& input : inputs) {
+    for (ForwardInput& input : inputs) {
       input.input_params.expert.eplb_info = eplb_info;
       input.input_params.expert.eplb_decode_token_mask = global_decode_mask;
     }
   }
 
-  void on_step_dispatched(const std::vector<LlmForwardInput>& inputs,
+  void on_step_dispatched(const std::vector<ForwardInput>& inputs,
                           bool is_graph_warmup) {
     if (is_graph_warmup) {
       return;
@@ -87,7 +88,7 @@ class EplbController::Impl final {
     CHECK(!inputs.empty()) << "EPLB requires at least one dispatched input.";
     const int64_t activation_token =
         inputs.front().input_params.expert.eplb_info.activation_token;
-    for (const LlmForwardInput& input : inputs) {
+    for (const ForwardInput& input : inputs) {
       CHECK_EQ(input.input_params.expert.eplb_info.activation_token,
                activation_token)
           << "EPLB activation token must be identical across DP inputs.";
@@ -204,15 +205,14 @@ EplbController::EplbController(int32_t num_layers,
 EplbController::~EplbController() = default;
 
 void EplbController::annotate_inputs(
-    std::vector<LlmForwardInput>& inputs,
+    std::vector<ForwardInput>& inputs,
     const std::vector<int32_t>& dp_token_counts,
     bool allow_eplb_command) {
   impl_->annotate_inputs(inputs, dp_token_counts, allow_eplb_command);
 }
 
-void EplbController::on_step_dispatched(
-    const std::vector<LlmForwardInput>& inputs,
-    bool is_graph_warmup) {
+void EplbController::on_step_dispatched(const std::vector<ForwardInput>& inputs,
+                                        bool is_graph_warmup) {
   impl_->on_step_dispatched(inputs, is_graph_warmup);
 }
 

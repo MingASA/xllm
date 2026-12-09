@@ -13,11 +13,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Infrastructure for the embedded Python model executor:
-// - Interpreter lifecycle (ensure_python_interpreter)
-// - Weight loading (PyStateDict Python binding)
-// - Config serialization (dtype_to_string, PyDictVisitor)
-
 #include "models/py_model_helper.h"
 
 #include <Python.h>
@@ -98,29 +93,10 @@ py::list build_python_kv_caches(const std::vector<KVCache>& kv_caches) {
 }
 
 // ---------------------------------------------------------------------------
-// dtype_to_string
-// ---------------------------------------------------------------------------
-
-std::string dtype_to_string(const torch::TensorOptions& options) {
-  switch (c10::typeMetaToScalarType(options.dtype())) {
-    case torch::kBFloat16:
-      return "bfloat16";
-    case torch::kFloat16:
-      return "float16";
-    case torch::kFloat32:
-      return "float32";
-    case torch::kFloat64:
-      return "float64";
-    default:
-      return "bfloat16";
-  }
-}
-
-// ---------------------------------------------------------------------------
 // ensure_python_interpreter
 // ---------------------------------------------------------------------------
 
-void ensure_python_interpreter() {
+void ensure_embedded_python() {
   static std::once_flag flag;
   std::call_once(flag, []() {
     ensure_xllm_torch_ops_registered();
@@ -152,9 +128,7 @@ void ensure_python_interpreter() {
         }
 #endif
         phase = "importing xllm.python";
-        py::module_ python_package = py::module_::import("xllm.python");
-        phase = "initializing xllm.python runtime";
-        python_package.attr("initialize_runtime")();
+        py::module_::import("xllm.python");
       } catch (const py::error_already_set& e) {
         LOG(FATAL) << "Failed while " << phase << " (python_model_path='"
                    << model_path << "'; empty uses the default Python path). "
@@ -164,6 +138,19 @@ void ensure_python_interpreter() {
 
     if (we_initialized) {
       PyEval_SaveThread();
+    }
+  });
+}
+
+void ensure_python_interpreter() {
+  ensure_embedded_python();
+  static std::once_flag flag;
+  std::call_once(flag, []() {
+    py::gil_scoped_acquire gil;
+    try {
+      py::module_::import("xllm.python").attr("initialize_runtime")();
+    } catch (const py::error_already_set& e) {
+      LOG(FATAL) << "Failed to initialize Python model kernels: " << e.what();
     }
   });
 }

@@ -14,10 +14,14 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import kernels
+from xllm.python.models.qwen3_dflash import DFlashQwen3Model
 from xllm.python.models.qwen3_dspark import (
     Qwen3DSparkConfig,
     Qwen3DSparkForCausalLM,
@@ -26,7 +30,7 @@ from xllm.python.models.qwen3_dspark import (
 
 def _config(**overrides) -> Qwen3DSparkConfig:
     values = _config_dict(**overrides)
-    config = Qwen3DSparkConfig.from_dict(values)
+    config = Qwen3DSparkConfig.from_dict(*split_parallel_config(values))
     config.validate()
     return config
 
@@ -50,7 +54,6 @@ def _config_dict(**overrides) -> dict:
         "dp_size": 1,
         "dp_rank": 0,
         "dtype": "float32",
-        "device": "cpu",
     }
     values.update(overrides)
     return values
@@ -72,30 +75,12 @@ def test_config_requires_positive_markov_rank() -> None:
         _config(markov_rank=0)
 
 
-@pytest.mark.parametrize("non_causal", [None, False, True])
-def test_windowed_dspark_keeps_checkpoint_block_visibility(non_causal: bool | None) -> None:
-    config = _config_dict(sliding_window=2048)
-    if non_causal is not None:
-        config["sliding_window_non_causal"] = non_causal
-    model = Qwen3DSparkForCausalLM(config)
-    attention = model.model.layers[0].self_attn.attn
-    assert attention.causal == (not non_causal)
-    assert attention.sliding_window == 2048
-    assert attention.fia_sparse_mode == 0
-
-
-@pytest.mark.parametrize("window", [None, 0, -1])
-def test_dspark_without_window_keeps_non_causal_block_visibility(window: int | None) -> None:
-    model = Qwen3DSparkForCausalLM(_config_dict(sliding_window=window, sliding_window_non_causal=False))
-    assert not model.model.layers[0].self_attn.attn.causal
-
-
-@pytest.mark.parametrize("window", [None, 0, -1, 2048])
-def test_disabled_window_keeps_dspark_full_block_visibility(window: int | None) -> None:
-    model = Qwen3DSparkForCausalLM(_config_dict(sliding_window=window, use_sliding_window=False))
-    attention = model.model.layers[0].self_attn.attn
-    assert attention.sliding_window == 0
-    assert not attention.causal
+@pytest.mark.parametrize("causal", [False, True])
+def test_windowed_dspark_keeps_checkpoint_block_visibility(causal: bool) -> None:
+    config = _config_dict(sliding_window=2048, causal=causal)
+    model = Qwen3DSparkForCausalLM(*split_parallel_config(config), torch.device("cpu"))
+    attention = cast("DFlashQwen3Model", model.model).layers[0].self_attn.attn
+    assert (attention.sliding_window, attention.causal) == (2048, causal)
 
 
 def _checkpoint_tensors() -> dict[str, torch.Tensor]:
@@ -116,8 +101,6 @@ def _checkpoint_tensors() -> dict[str, torch.Tensor]:
         "norm.weight": torch.ones(4),
         "markov_head.markov_w1.weight": torch.full((8, 2), 8.0),
         "markov_head.markov_w2.weight": torch.full((8, 2), 9.0),
-        "confidence_head.proj.weight": torch.full((1, 6), 10.0),
-        "confidence_head.proj.bias": torch.full((1,), 11.0),
     }
 
 
@@ -128,15 +111,10 @@ def test_checkpoint_loads_dspark_heads(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda weight: (weight, False),
         raising=False,
     )
-    model = Qwen3DSparkForCausalLM(
-        _config_dict(
-            enable_confidence_head=True,
-            confidence_head_with_markov=True,
-        )
-    )
+    model = Qwen3DSparkForCausalLM(*split_parallel_config(_config_dict()), torch.device("cpu"))
     tensors = _checkpoint_tensors()
 
-    model.load_weights([_StateDict(tensors)], tp_rank=0, tp_size=1)
+    model.load_weights([_StateDict(tensors)])
 
     torch.testing.assert_close(
         model.markov_head.markov_w1.weight,
@@ -145,13 +123,4 @@ def test_checkpoint_loads_dspark_heads(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.testing.assert_close(
         model.markov_head.markov_w2.weight,
         tensors["markov_head.markov_w2.weight"],
-    )
-    assert model.confidence_head is not None
-    torch.testing.assert_close(
-        model.confidence_head.proj.weight,
-        tensors["confidence_head.proj.weight"],
-    )
-    torch.testing.assert_close(
-        model.confidence_head.proj.bias,
-        tensors["confidence_head.proj.bias"],
     )

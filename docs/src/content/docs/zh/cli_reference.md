@@ -47,7 +47,8 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `enable_qwen3_reranker` | `bool` | `false` | 是否启用 Qwen3 reranker。 |
 | `flashinfer_workspace_buffer_size` | `int32` | `134217728` | FlashInfer split-k attention 中用于保存中间 attention 结果的预留 workspace 大小，默认 128 MiB。 |
 | `enable_return_mm_full_embeddings` | `bool` | `false` | VLM 模型是否返回 ViT embedding 与序列 embedding。 |
-| `mm_download_headers` | `string` | `""` | 多模态下载的 service 级默认 HTTP header，为 JSON 对象；per-request header 优先级更高。示例：`{"Authorization":"Bearer xxx"}`。 |
+| `mm_allowed_media_origins` | `string` | `"{}"` | 在线媒体下载允许的 HTTP 来源及各来源的请求头，例如 `{"http://media.example.org":{}}`。默认支持内联媒体。离线推理可读取本地文件。在线请求只能覆盖对应来源已配置的请求头。 |
+| `mm_download_headers` | `string` | `""` | 离线媒体下载的默认请求头。在线请求头按来源在 `mm_allowed_media_origins` 中配置。 |
 | `use_audio_in_video` | `bool` | `false` | 输入为视频时，是否同时解码音频和视频。 |
 | `audio_max_upload_file_mb` | `int32` | `25` | 语音转文本音频上传大小上限，单位 MiB，必须为正数。 |
 | `audio_max_decode_duration_s` | `int32` | `600` | 语音转文本音频解码后的时长上限，单位秒。`0` 表示不限制。 |
@@ -115,7 +116,10 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `prefetch_batch_size` | `uint32` | `2` | 从 KV Cache Store 预取并拷贝的 batch size。 |
 | `layers_wise_copy_batchs` | `uint32` | `4` | 按层执行 H2D 拷贝的 batch 数。 |
 | `host_blocks_factor` | `double` | `0.0` | host block 系数，例如 `host block num = host_blocks_factor * hbm block num`。 |
+| `enable_fabric_host_kv` | `bool` | `false` | 使用昇腾 Fabric H2D/D2H 恢复和写回 Host KV。支持 Ascend910_9382、Ascend910_9392 和 Ascend910B2。需要安装配套的 `xllm-kernel`，为数据和控制区预留 2 MiB HugeTLB 页，设备存储须为 ND 格式，块内数据连续，拷贝单元的字节数须为 32 的倍数（Conv checkpoint 以一行历史状态为单位），且 `host_blocks_factor > 1`。关闭 Store 时，同机同一 IPC 命名空间内的 Worker 共用一套 Host 块号，每个不同的 KV 分片只存一份。各 Worker 持有自己的控制槽和设备映射。 |
+| `enable_fabric_prefill_offload` | `bool` | `true` | Prefill 时随模型各层完成而写回 Fabric Host KV。关闭后按整块写回已完成的数据。 |
 | `enable_kvcache_store` | `bool` | `false` | 是否启用 KV Cache Store。 |
+| `store_backend` | `string` | `"mooncake"` | Global KV 存储后端，目前支持 `mooncake`。 |
 | `store_protocol` | `string` | `"tcp"` | KV Cache Store 协议，例如 `tcp`、`rdma`。 |
 | `store_rdma_devices` | `string` | `""` | xLLM Worker 内嵌 Store client 使用的 RDMA HCA 列表，多个设备以逗号分隔；空值表示由 Mooncake 自动发现。 |
 | `store_master_server_address` | `string` | `""` | Store master 地址。单机模式使用 `IP:Port`；etcd 高可用模式使用 `etcd://IP:Port;IP:Port;...`。 |
@@ -201,7 +205,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
 | `draft_model` | `string` | `""` | draft 模型路径；MTP 使用方式详见 [MTP](/zh/features/mtp/)。 |
-| `num_speculative_tokens` | `int32` | `0` | 每轮 speculative decoding 生成的 speculative token 数。 |
+| `num_speculative_tokens` | `int32` | `-1`（未设置） | 每轮提议的 draft token 数。CLI 和 JSON 都未设置且提供了 draft model path 时，DFlash 和 DFlash2 从 checkpoint 推导 `block_size - 1`，DSpark 直接使用 checkpoint 的 block size。显式设置 `0` 关闭投机解码。 |
 | `speculative_algorithm` | `string` | `"MTP"` | Speculative decoding 算法，支持 `MTP`、`Eagle3`、`Suffix`、`DFlash`、`DFlash2`（仅 NPU）、`DSpark`。 |
 | `speculative_suffix_cache_max_depth` | `int32` | `64` | Suffix speculative decoding 的后缀树最大深度。 |
 | `speculative_suffix_max_cached_requests` | `int32` | `-1` | Suffix speculation 全局最大缓存请求数；`-1` 表示不限，`0` 表示禁用。 |
@@ -239,7 +243,6 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `acl_graph_decode_batch_size_limit` | `int32` | `16` | NPU 上 ACL graph 的 decode batch size 阈值；实际 decode batch size 超过该值时，ACL graph decode 会回退到 eager 模式以避免 OOM。 |
 | `enable_graph_mm_encoder` | `bool` | `false` | 是否把 Python Qwen3-VL 的多模态编码器（ViT）捕获为 ACL graph。需要同时开启 `enable_graph`。`enable_graph` 只捕获 decode 阶段，带图请求的编码器仍逐算子由 Host 下发（单卡 910B2 实测约 29 ms，且与图片大小无关）；开启本项后该段 Host 下发被消除，重放结果与 eager 逐位一致。捕获的 shape 数量由 `mm_encoder_graph_capture_shapes` 限制。本项只在服务端命令行生效：offline 推理（Python `LLM`/`VLM` 接口）不向 worker 传递它，编码器在该路径上保持 eager。 |
 | `mm_encoder_graph_capture_shapes` | `int32` | `8` | `enable_graph_mm_encoder` 开启时，Python Qwen3-VL 多模态编码器最多捕获多少种 encode shape。一种 shape 是一次 encode 调用中所有图片的 grid（`t`/`h`/`w` 及其顺序）；首次遇到时捕获，之后相同 shape 直接重放，超出该数量的 shape 保持 eager，且该判定在编码器执行之前做出。`0` 同样表示不捕获。每种 shape 额外占用的显存随其 patch 数增长：单卡 910B2 实测 256～784 patch 约 30～40 MB，3136 patch 约 120 MB；但图池跨 shape 共享，后续捕获比最初几次便宜，在更大 shape 之后捕获的 shape 甚至会把显存还回去。一次捕获了 64 种 shape 的 MMBench 实测中，free HBM 总共下降约 1.1 GB，平均约 17 MB/shape。捕获发生在 KV cache 分配之后，占用的是 `max_memory_utilization` 留下的余量，不改变 KV cache 容量。该数量应按部署的 shape 数设置：固定分辨率、低并发时 shape 很少；高并发会把多张图片合并到同一次 encode，自由分辨率的图片流量则会用满任何实际取值，超出的部分保持 eager。 |
-| `block_draft_graph_warmup_max_kv_len` | `int32` | `0` | 仅为 Python block draft 的独立 ACL graph（DSpark/DFlash2，包括 GLM MLA draft）预捕获按 2 的幂增长的 KV 容量桶。`0` 覆盖完整模型上下文；正数预捕获到覆盖该长度的容量桶；`-1` 保留按需捕获。已有 warmup 必需的形状始终保留，即使超过正数上限。超过预捕获上界的请求仍可在线扩桶。更多容量桶会增加启动时间和 draft 图显存占用；不改变 target、MTP、context-write 或可选整轮 unified graph 的预热策略。 |
 | `enable_shm` | `bool` | `false` | 是否为模型执行启用共享内存。 |
 | `use_contiguous_input_buffer` | `bool` | `true` | 是否使用连续的 device input buffer 执行模型。 |
 | `input_shm_size` | `uint64` | `1024` | 输入共享内存大小，默认 1GB。 |
@@ -254,29 +257,24 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 |:---------|:-----|:-------|:---------|
 | `npu_kernel_backend` | `string` | `"AUTO"` | NPU kernel 后端，支持 `AUTO`、`TORCH`。 |
 | `enable_fused_mc2` | `int32` | `-1` | NPU 的 Fused MC2 模式；`-1` 使用自动默认值，`0` 禁用 fused MC2，正值启用 dense matmul-allreduce，`1` 对 MoE 使用 DispatchFFNCombine，`2` 对 MoE 使用 DispatchGmmCombineDecode。 |
-| `enable_dspark_native_sas` | `bool` | `false` | 启用 NPU DSpark 原生 SparseAttnSharedkv 语义。旧版算子若不接受非空 `ori_sparse_indices`，可能在 tiling 阶段终止进程；请保持关闭以使用 q_len=1 兼容模式。 |
 
 ## DiTConfig
 
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
 | `max_requests_per_batch` | `int32` | `1` | 每个 batch 的最大 request 数。 |
-| `dit_cache_policy` | `string` | `"TaylorSeer"` | DiT cache 策略，例如 `None`、`FBCache`、`TaylorSeer`、`FBCacheTaylorSeer`、`ResidualCache`。 |
-| `dit_cache_warmup_steps` | `int64` | `0` | warmup step 数量。 |
-| `dit_cache_n_derivatives` | `int64` | `3` | TaylorSeer 使用的 derivative 数量。 |
-| `dit_cache_skip_interval_steps` | `int64` | `3` | `TaylorSeer` 和 `ResidualCache` 的刷新间隔，必须大于 `0`。对 `TaylorSeer`，`1` 表示每步都计算；其他策略不使用此参数。 |
-| `dit_cache_residual_diff_threshold` | `double` | `0.09` | cache reuse 的 residual difference 阈值。 |
-| `dit_cache_start_steps` | `int64` | `5` | 起始阶段跳过的 step 数。 |
-| `dit_cache_end_steps` | `int64` | `5` | 末尾阶段跳过的 step 数。 |
-| `dit_cache_start_blocks` | `int64` | `5` | 起始阶段跳过的 block 数。 |
-| `dit_cache_end_blocks` | `int64` | `5` | 末尾阶段跳过的 block 数。 |
+| `enable_cache_dit` | `bool` | `false` | 为 Python eager 的 MiniMax-H3 T2VA、4、8 或 16 张昇腾 A3 NPU 上的 MiniMax-H3 Ref2VA 及 Wan2.1 I2V 启用可选 Cache-DiT，需要常驻权重。 |
+| `cache_dit_config` | `string` | `""` | Cache-DiT 参数覆盖的 JSON 文件路径，请求中的显式字段优先。 |
 | `dit_sp_communication_overlap` | `bool` | `true` | 是否为 sequence parallel 启用通信与计算的 overlap。 |
 | `dit_debug_print` | `bool` | `false` | 是否打印 DiT 模型 debug 信息。 |
 | `dit_generation_image_area_max` | `int64` | `0` | 图像生成请求允许的最大图像面积（宽 * 高）；`0` 表示不限制。 |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 任务类型：`fl2va` 或 `ref2va`。 |
+| `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | 在 PyTorch Ref2VA 路径上启用 MiniMax-H3 RainFusion。需要 A3、由隔离编译子进程准备的 Python TileLang 算子，以及 Ref2VA TP2/SP8/VAE16；拓扑不满足时模型创建失败。对满足条件的 50 步请求，在从 0 开始计数的 step `[8, 36)` 上使用固定的 `sparse-middle-steps` 策略；几何或 step 数不支持时使用 dense attention。编译后的 kernel 对会在启动时缓存，并由启用的运行时复用。 |
+| `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | 在 PyTorch Ref2VA 路径上将 MiniMax-H3 video VAE decoder block 划分到 TP2 对等节点。需要 A3、TP2/SP8/VAE16，且每个 TP2 对内使用相邻的 VAE rank。 |
 | `dit_enable_vae_tiling` | `bool` | `false` | 是否启用 VAE tiling，目前仅支持 `qwen-image-edit-plus`。 |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE 用于计算维度的 image size。 |
 | `dit_sparse_attention_enabled` | `bool` | `false` | 是否为 WAN 启用 block-wise sparse attention / RainFusion。 |
+| `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | 在 NPU 上为 Python MiniMax-H3 视频 VAE 启用 FP16 autocast。要求 `dit_minimax_h3_vae_decoder_partition=false`。权重和音频 VAE 精度沿用 FP32。 |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | sparse attention 稀疏度，取值 `[0.0, 1.0)`；`0.0` 表示 dense attention，`0.5` 表示丢弃 50% 的 block。 |
 | `dit_sparse_attention_pool_size` | `int64` | `128` | block-wise mask 生成时 sparse attention 的 pooling 窗口大小。 |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | 开始使用 sparse attention 的 step 索引；此前的 step 使用 dense attention。 |

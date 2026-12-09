@@ -10,6 +10,7 @@ cc_library(
     kv_cache_config.h
     disagg_pd_config.h
     distributed_config.h
+    cache_dit_config.h
     dit_config.h
     eplb_config.h
     execution_config.h
@@ -31,9 +32,11 @@ cc_library(
     kv_cache_config.cpp
     disagg_pd_config.cpp
     distributed_config.cpp
+    cache_dit_config.cpp
     dit_config.cpp
     eplb_config.cpp
     execution_config.cpp
+    help_formatter.cpp
     kernel_config.cpp
     kv_cache_store_config.cpp
     load_config.cpp
@@ -48,6 +51,7 @@ cc_library(
     gflags::gflags
     glog::glog
     nlohmann_json::nlohmann_json
+    proto::xllm_proto
     :platform
     :util
 )

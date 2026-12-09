@@ -13,10 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "executor.h"
+#include "core/runtime/executor.h"
 
 #include "core/framework/config/model_config.h"
-#include "executor_impl_factory.h"
+#include "core/framework/model/causal_vlm.h"
+#include "core/runtime/executor_impl_factory.h"
 #include "platform/device.h"
 #include "platform/platform.h"
 
@@ -25,15 +26,16 @@ namespace xllm {
 Executor::Executor(CausalLM* model,
                    const ModelContext& context,
                    const runtime::Options& options) {
-  const auto& model_config = ModelConfig::get_instance();
   std::string executor_type = model->executor_type();
   if (executor_type.empty()) {
-    if (ModelConfig::is_python_model_impl(model_config.model_impl())) {
+    if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
       executor_type = "python";
-    } else if (options.backend() != "vlm" && options.enable_graph()) {
+    } else if (dynamic_cast<CausalVLM*>(model) == nullptr &&
+               options.enable_graph()) {
       executor_type = Platform::type_str();
     } else {
-      executor_type = options.backend();
+      executor_type =
+          dynamic_cast<CausalVLM*>(model) != nullptr ? "vlm" : "llm";
     }
   }
   impl_ = ExecutorImplFactory::get_instance().create_executor_impl(
@@ -53,21 +55,44 @@ void Executor::clear_multimodal_cache() { impl_->clear_multimodal_cache(); }
 ModelOutput Executor::forward(const torch::Tensor& tokens,
                               const torch::Tensor& positions,
                               std::vector<KVCache>& kv_caches,
-                              const ModelParamsView& params) {
+                              ModelParams& params) {
   return impl_->run(tokens, positions, kv_caches, params);
+}
+
+std::optional<bool> ExecutorImpl::write_context_kv(
+    const torch::Tensor& /*target_hidden*/,
+    const torch::Tensor& /*positions*/,
+    const torch::Tensor& /*slots*/,
+    std::vector<KVCache>& /*kv_caches*/,
+    const ModelParams& /*params*/) {
+  return std::nullopt;
+}
+
+std::optional<bool> Executor::write_context_kv(
+    const torch::Tensor& target_hidden,
+    const torch::Tensor& positions,
+    const torch::Tensor& slots,
+    std::vector<KVCache>& kv_caches,
+    const ModelParams& params) {
+  return impl_->write_context_kv(
+      target_hidden, positions, slots, kv_caches, params);
 }
 
 void Executor::prepare_graph_input(const torch::Tensor& tokens,
                                    const torch::Tensor& positions,
                                    std::vector<KVCache>& kv_caches,
-                                   const ModelParamsView& params) {
+                                   const ModelParams& params) {
   impl_->prepare_graph_input(tokens, positions, kv_caches, params);
 }
 
-bool Executor::prepare_static_mtp_graph_tasks(
+void ExecutorImpl::prepare_static_mtp_graph_tasks(
+    const SpecVerifyGraphTaskSignal& /*signal*/,
+    const Stream& /*signal_stream*/) {}
+
+void Executor::prepare_static_mtp_graph_tasks(
     const SpecVerifyGraphTaskSignal& signal,
     const Stream& signal_stream) {
-  return impl_->prepare_static_mtp_graph_tasks(signal, signal_stream);
+  impl_->prepare_static_mtp_graph_tasks(signal, signal_stream);
 }
 
 }  // namespace xllm

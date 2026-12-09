@@ -33,11 +33,7 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
       use_fused_mla_qkv_(false),
       enable_lighting_indexer_(false),
       enable_mla_(false),
-      sliding_window_(sliding_window) {
-  if (sliding_window_ > -1) {
-    sliding_window_ = sliding_window_ - 1;
-  }
-}
+      sliding_window_(sliding_window) {}
 
 AttentionImpl::AttentionImpl(int64_t num_heads,
                              int64_t head_size,
@@ -56,11 +52,7 @@ AttentionImpl::AttentionImpl(int64_t num_heads,
       use_fused_mla_qkv_(use_fused_mla_qkv),
       enable_lighting_indexer_(enable_lighting_indexer),
       enable_mla_(enable_mla),
-      sliding_window_(sliding_window) {
-  if (sliding_window_ > -1) {
-    sliding_window_ = sliding_window_ - 1;
-  }
-}
+      sliding_window_(sliding_window) {}
 
 std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
     const AttentionMetadata& attn_metadata,
@@ -83,7 +75,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
   }
 
   bool only_prefill =
-      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
+      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
   int64_t num_kv_heads = (enable_mla && !only_prefill) ? 1 : num_kv_heads_;
   torch::Tensor k_cache = kv_cache.get_k_cache();
   std::optional<torch::Tensor> v_cache;
@@ -164,10 +156,10 @@ void AttentionImpl::prefill_forward(
   output = output.view({-1, num_heads_, head_size_v});
 
   std::optional<torch::Tensor> block_tables = std::nullopt;
-  if (attn_metadata.is_prefill) {
+  if (attn_metadata.is_prefill()) {
     key = key.view({-1, num_kv_heads_, head_size_});
     value = value.view({-1, num_kv_heads_, head_size_v});
-  } else if (attn_metadata.is_chunked_prefill) {
+  } else if (attn_metadata.is_chunked_prefill()) {
     // For chunked prefill with quantized KV cache, we need to dequantize first
     if (k_cache_scale.has_value() && k_cache_scale->defined() &&
         k_cache_scale->numel() > 0) {
@@ -243,12 +235,11 @@ void AttentionImpl::prefill_forward(
                                    /*v_quant_scale=*/std::nullopt,
                                    /*out_quant_scale=*/std::nullopt,
                                    block_tables,
-                                   attn_metadata.max_query_len,
+                                   attn_metadata.max_query_len(),
                                    attn_metadata.max_seq_len,
                                    scale_,
                                    /*is_causal=*/true,
                                    sliding_window_,
-                                   /*window_size_right=*/-1,
                                    /*compute_dtype=*/"float",
                                    return_lse);
 }
@@ -313,7 +304,6 @@ void AttentionImpl::decoder_forward(
                                   attn_metadata.compute_dtype,
                                   attn_metadata.max_seq_len,
                                   sliding_window_,
-                                  /*window_size_right=*/-1,
                                   scale_,
                                   return_lse,
                                   kv_cache_quant_bit_size);

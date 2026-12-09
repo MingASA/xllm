@@ -27,8 +27,6 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/load_config.h"
-#include "core/framework/config/parallel_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/eplb/eplb_controller.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
@@ -47,13 +45,8 @@ template <typename TargetEngine>
 SpeculativeEngineBase<TargetEngine>::SpeculativeEngineBase(
     const runtime::Options& options)
     : options_(options) {
-  CHECK_GT(options.num_speculative_tokens(), 0)
-      << "speculative tokens should not be zero";
-
-  runtime::Options dist_options = options;
-  dist_options.enable_speculative_decode(true);
   distributed_worker_manager_ =
-      std::make_shared<DistributedWorkerManager>(dist_options);
+      std::make_shared<DistributedWorkerManager>(options);
 
   engine_ =
       std::make_unique<TargetEngine>(options_, distributed_worker_manager_);
@@ -68,7 +61,6 @@ SpeculativeEngineBase<TargetEngine>::SpeculativeEngineBase(
     draft_engine_options.model_path(options_.draft_model_path().value())
         .devices(options.devices())
         .backend("llm")
-        .enable_speculative_decode(/*enable_speculative_decode=*/false)
         .enable_graph(/*enable_graph=*/false)
         .is_draft_engine(true);
     if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
@@ -116,22 +108,6 @@ bool SpeculativeEngineBase<TargetEngine>::init_model(
 
   model_args_ = engine_->model_args();
 
-  if (LoadConfig::get_instance().enable_vmm_weights() &&
-      draft_engine_ != nullptr) {
-    LOG(ERROR) << "Virtual weight memory does not support an external "
-                  "speculative draft engine.";
-    return false;
-  }
-  if (KVCacheConfig::get_instance().enable_vmm_kvcache() &&
-      draft_engine_ != nullptr &&
-      (!SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm()) ||
-       options_.enable_disagg_pd() ||
-       options_.instance_role() != InstanceRole::DEFAULT)) {
-    LOG(ERROR) << "Virtual KV cache supports co-located MTP target and draft "
-                  "engines only; PD is unsupported.";
-    return false;
-  }
-
   if (draft_engine_ != nullptr) {
     if (!draft_engine_->init_model(/*master_status=*/MasterStatus::WAKEUP,
                                    prepare_model)) {
@@ -158,15 +134,13 @@ bool SpeculativeEngineBase<TargetEngine>::init_model(
     }
   }
 
-  if constexpr (std::is_same_v<TargetEngine, LLMEngine>) {
-    engine_->eplb_controller_ = EplbController::create(
-        engine_->model_args(),
-        static_cast<int32_t>(engine_->worker_clients_num_),
-        engine_->options_.ep_size(),
-        engine_->options_.eplb_controller_config());
-    engine_->forward_input_factory_->set_eplb_controller(
-        engine_->eplb_controller_.get());
-  }
+  engine_->eplb_controller_ =
+      EplbController::create(engine_->model_args(),
+                             static_cast<int32_t>(engine_->worker_clients_num_),
+                             engine_->options_.ep_size(),
+                             engine_->options_.eplb_controller_config());
+  engine_->forward_input_factory_->set_eplb_controller(
+      engine_->eplb_controller_.get());
   dtype_ = util::parse_dtype(model_args_.dtype(), options_.devices()[0]);
   return true;
 }
@@ -199,12 +173,8 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
   KVCacheCapacity draft_kv_cache_cap =
       draft_engine_->estimate_kv_cache_capacity(!shared_vmm);
   if (target_kv_cache_cap.shared_slot_bytes() > 0) {
-    const SharedStaticKVCachePlan plan =
-        plan_shared_static_kv_cache(std::move(target_kv_cache_cap),
-                                    std::move(draft_kv_cache_cap),
-                                    engine_->model_args(),
-                                    engine_->dp_local_tp_size_,
-                                    dtype_);
+    const SharedStaticKVCachePlan plan = plan_shared_static_kv_cache(
+        std::move(target_kv_cache_cap), std::move(draft_kv_cache_cap));
     return allocate_target_cache(plan.target) &&
            draft_engine_->allocate_kv_cache(plan.draft,
                                             std::move(transfer_coordinator));
@@ -212,17 +182,8 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
 
   int64_t shared_vmm_blocks = 0;
   if (shared_vmm) {
-    shared_vmm_layout.emplace(target_kv_cache_cap,
-                              engine_->model_args(),
-                              engine_->dp_local_tp_size_,
-                              dtype_);
-    const int64_t draft_world_size = options_.enable_mtp_draft_body_tp1()
-                                         ? 1
-                                         : draft_engine_->dp_local_tp_size_;
-    VmmKVLayout draft_layout(draft_kv_cache_cap,
-                             draft_engine_->model_args(),
-                             draft_world_size,
-                             draft_engine_->dtype_);
+    shared_vmm_layout.emplace(target_kv_cache_cap);
+    VmmKVLayout draft_layout(draft_kv_cache_cap);
     shared_vmm_layout->append(std::move(draft_layout));
     const int64_t reserved_state_bytes =
         target_kv_cache_cap.linear_cache_size_in_bytes() +
@@ -301,11 +262,9 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
       << "no memory for target kv cache";
   CHECK_GT(draft_kv_cache_cap.cache_size_in_bytes(), 0)
       << "no memory for draft kv cache";
-  CHECK_EQ(target_kv_cache_cap.block_size(), draft_kv_cache_cap.block_size())
-      << "target and draft kv cache block size must be the same";
-
   const int64_t block_size = target_kv_cache_cap.block_size();
-  CHECK_GT(block_size, 0) << "kv cache block size must be greater than 0";
+  CHECK_EQ(block_size, draft_kv_cache_cap.block_size())
+      << "target and draft kv cache block size must be the same";
 
   const int64_t cache_size_in_bytes =
       std::min(target_kv_cache_cap.cache_size_in_bytes(),
@@ -350,12 +309,10 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
       draft_kv_cache_cap.num_indexer_layers() *
           draft_kv_cache_cap.index_block_bytes();
   const int32_t layerwise_split_size =
-      options_.is_draft_engine()
-          ? 1
-          : ParallelConfig::get_instance().layerwise_split_size();
+      options_.is_draft_engine() ? 1 : options_.layerwise_split_size();
   if (layerwise_split_size > 1) {
     return estimate_layerwise_split_block_count(
-        model_args_,
+        *target_kv_cache_cap.model_layout(),
         layerwise_split_size,
         target_kv_cache_cap,
         cache_size_in_bytes - linear_cache_size_in_bytes,

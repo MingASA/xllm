@@ -20,7 +20,7 @@ limitations under the License.
 #include <tuple>
 
 #include "core/kv_cache/storage/kv_cache.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "layers/common/attention_metadata.h"
 
 namespace xllm {
@@ -52,8 +52,6 @@ class AttentionImpl : public torch::nn::Module {
       KVCache& kv_cache);
 
   void prefill_forward(torch::Tensor& query,
-                       torch::Tensor& key,
-                       torch::Tensor& value,
                        torch::Tensor& output,
                        const torch::Tensor& k_cache,
                        const std::optional<torch::Tensor>& v_cache,

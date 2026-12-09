@@ -24,7 +24,7 @@ limitations under the License.
 #include "core/transport/worker_transport.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_args.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/quantization/quant_args.h"
 #include "framework/state_dict/state_dict.h"
 #include "runtime/executor.h"
@@ -45,6 +45,8 @@ class RemoteWorker : public WorkerClient {
   virtual ~RemoteWorker() = default;
 
   bool wait_for_server_ready(const std::string& server_address);
+
+  void get_store_key_layout(proto::StoreKeyLayout* layout) override;
 
   void get_cache_info(uint64_t& cluster_id,
                       std::string& addr,
@@ -83,7 +85,9 @@ class RemoteWorker : public WorkerClient {
   folly::SemiFuture<uint32_t> transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info) override;
 
-  folly::SemiFuture<uint32_t> transfer_kv_blocks(
+  folly::SemiFuture<bool> wait_for_host_writeback(uint64_t batch_id) override;
+
+  HostRestoreReceipt transfer_kv_blocks(
       const uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info) override;
 
@@ -94,15 +98,11 @@ class RemoteWorker : public WorkerClient {
 
   // Run the model and return the output.
   folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
-      const LlmForwardInput& inputs,
+      const ForwardInput& inputs,
       std::shared_ptr<ForwardInputEncoding> encoding = nullptr) override;
 
   folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
       const DiTForwardInput& inputs) override;
-
-  folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
-      const VlmForwardInput& inputs,
-      std::shared_ptr<ForwardInputEncoding> encoding = nullptr) override;
 
   folly::SemiFuture<folly::Unit> process_group_test_async() override;
 
@@ -141,6 +141,9 @@ class RemoteWorker : public WorkerClient {
   ThreadPool copy_threadpool_{/*num_threads=*/4,
                               /*cpu_binding=*/false,
                               /*pool_name=*/"RemoteWorker.copy"};
+  ThreadPool store_threadpool_{/*num_threads=*/4,
+                               /*cpu_binding=*/false,
+                               /*pool_name=*/"RemoteWorker.store"};
   ThreadPool threadpool_{/*num_threads=*/1,
                          /*cpu_binding=*/false,
                          /*pool_name=*/"RemoteWorker.request"};

@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "api_service/embedding_output_builder.h"
@@ -103,22 +104,8 @@ MMData make_mm_data(const std::vector<XXH3Key>& keys) {
 
 class MMEmbeddingRoundtripTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    ModelConfig& config = ModelConfig::get_instance();
-    original_task_ = config.task();
-    original_return_full_embeddings_ =
-        config.enable_return_mm_full_embeddings();
-    config.task("mm_embed").enable_return_mm_full_embeddings(false);
-  }
-
-  void TearDown() override {
-    ModelConfig::get_instance()
-        .task(std::move(original_task_))
-        .enable_return_mm_full_embeddings(original_return_full_embeddings_);
-  }
-
-  SequenceOutput generate_output(const std::vector<XXH3Key>& keys,
-                                 const std::vector<torch::Tensor>& embeddings) {
+  std::unique_ptr<Sequence> make_sequence(const std::vector<XXH3Key>& keys,
+                                          EmbeddingOutputLayout layout) {
     sampling_param_.is_embeddings = true;
     const std::vector<int32_t> tokens =
         keys.empty() ? std::vector<int32_t>{17, 18} : make_tokens(keys.size());
@@ -126,18 +113,26 @@ class MMEmbeddingRoundtripTest : public ::testing::Test {
     params.seq_capacity = tokens.size() + 8;
     params.sampling_param = &sampling_param_;
     params.stopping_checker = &stopping_checker_;
+    params.embedding_output_layout = layout;
     IncrementalDecoder decoder("",
                                tokens.size(),
                                /*echo=*/false,
                                /*skip_special_tokens=*/true);
-    Sequence sequence(/*index=*/0,
-                      tokens,
-                      torch::Tensor(),
-                      keys.empty() ? MMData() : make_mm_data(keys),
-                      decoder,
-                      params);
-    sequence.update_mm_embeddings(embeddings);
-    return sequence.generate_output(Tokenizer());
+    return std::make_unique<Sequence>(
+        /*index=*/0,
+        tokens,
+        torch::Tensor(),
+        keys.empty() ? MMData() : make_mm_data(keys),
+        std::move(decoder),
+        params);
+  }
+
+  SequenceOutput generate_output(const std::vector<XXH3Key>& keys,
+                                 const std::vector<torch::Tensor>& embeddings,
+                                 EmbeddingOutputLayout layout) {
+    std::unique_ptr<Sequence> sequence = make_sequence(keys, layout);
+    sequence->update_mm_embeddings(embeddings);
+    return sequence->generate_output(Tokenizer());
   }
 
   SequenceOutput generate_output(const std::vector<XXH3Key>& keys) {
@@ -147,20 +142,16 @@ class MMEmbeddingRoundtripTest : public ::testing::Test {
       embeddings.emplace_back(
           torch::full({4, 8}, image_index, torch::kFloat32));
     }
-    return generate_output(keys, embeddings);
+    return generate_output(keys, embeddings, EmbeddingOutputLayout::PER_ITEM);
   }
 
  private:
-  std::string original_task_;
-  bool original_return_full_embeddings_ = false;
   RequestSamplingParam sampling_param_;
   StoppingChecker stopping_checker_;
 };
 
 TEST_F(MMEmbeddingRoundtripTest,
        FullSequenceEmbeddingsDoNotRequirePerImageKeys) {
-  ModelConfig::get_instance().task("embed").enable_return_mm_full_embeddings(
-      true);
   const std::vector<XXH3Key> all_keys = {hash_string("first"),
                                          hash_string("second")};
   for (size_t image_count = 0; image_count <= all_keys.size(); ++image_count) {
@@ -172,11 +163,58 @@ TEST_F(MMEmbeddingRoundtripTest,
     const torch::Tensor full_embeddings =
         torch::arange(token_count * 8, torch::kFloat32)
             .reshape({token_count, 8});
-    const SequenceOutput output = generate_output(keys, {full_embeddings});
+    const SequenceOutput output = generate_output(
+        keys, {full_embeddings}, EmbeddingOutputLayout::PER_SEQUENCE);
     ASSERT_TRUE(output.mm_embeddings.has_value());
     ASSERT_EQ(output.mm_embeddings->size(), 1u);
     EXPECT_TRUE(output.mm_embeddings->front().embedding.equal(full_embeddings));
     EXPECT_TRUE(output.mm_embeddings->front().hash_key.empty());
+  }
+}
+
+TEST_F(MMEmbeddingRoundtripTest, OutputLayoutIgnoresGlobalTaskChanges) {
+  ModelConfig& config = ModelConfig::get_instance();
+  const std::string original_task = config.task();
+  auto restore_task = absl::MakeCleanup(
+      [&config, original_task] { config.task(original_task); });
+  config.task("embed");
+
+  const std::vector<XXH3Key> keys = {hash_string("first"),
+                                     hash_string("second")};
+  std::unique_ptr<Sequence> full_sequence =
+      make_sequence(keys, EmbeddingOutputLayout::PER_SEQUENCE);
+  std::unique_ptr<Sequence> per_item_sequence =
+      make_sequence(keys, EmbeddingOutputLayout::PER_ITEM);
+  const torch::Tensor full_embeddings =
+      torch::arange(16 * 8, torch::kFloat32).reshape({16, 8});
+
+  config.task("mm_embed");
+  full_sequence->update_mm_embeddings({full_embeddings});
+  const SequenceOutput full_output =
+      full_sequence->generate_output(Tokenizer());
+  ASSERT_TRUE(full_output.mm_embeddings.has_value());
+  ASSERT_EQ(full_output.mm_embeddings->size(), 1u);
+  EXPECT_TRUE(
+      full_output.mm_embeddings->front().embedding.equal(full_embeddings));
+  EXPECT_TRUE(full_output.mm_embeddings->front().hash_key.empty());
+
+  config.task("embed");
+  const std::vector<torch::Tensor> item_embeddings = {
+      torch::zeros({4, 8}, torch::kFloat32),
+      torch::ones({4, 8}, torch::kFloat32)};
+  per_item_sequence->update_mm_embeddings(item_embeddings);
+  const SequenceOutput item_output =
+      per_item_sequence->generate_output(Tokenizer());
+  ASSERT_TRUE(item_output.mm_embeddings.has_value());
+  ASSERT_EQ(item_output.mm_embeddings->size(), keys.size());
+  for (size_t image_index = 0; image_index < keys.size(); ++image_index) {
+    const EmbeddingOutput& embedding =
+        (*item_output.mm_embeddings)[image_index];
+    EXPECT_TRUE(embedding.embedding.equal(item_embeddings[image_index]));
+    MMInputItem input;
+    ASSERT_TRUE(load_embedding(embedding, input));
+    ASSERT_TRUE(input.hash_key.has_value());
+    EXPECT_EQ(*input.hash_key, keys[image_index]);
   }
 }
 
@@ -188,16 +226,15 @@ TEST_F(MMEmbeddingRoundtripTest, RoundTripsPreserveImageKeysAndPrefixHashes) {
   ASSERT_EQ(output.mm_embeddings->size(), keys.size());
   const std::vector<int32_t> tokens = make_tokens(keys.size());
   std::vector<XXH3Key> expected_hashes;
-  extend_prefix_hashes(BlockHasherType::MM,
-                       make_mm_data(keys),
+  extend_prefix_hashes(make_mm_data(keys),
                        tokens,
                        /*block_size=*/4,
-                       tokens.size() / 4,
                        expected_hashes);
   ModelArgs args;
   args.vision_start_token_id(kVisionStart)
       .vision_end_token_id(kVisionEnd)
-      .image_token_id(kImageToken);
+      .image_token_id(kImageToken)
+      .mm_image_merge_size(2);
   MultimodalProcessor<Qwen3VLPromptProcessor> processor(
       args, nullptr, TokenizerArgs{});
   Qwen3VLPromptProcessor prompt_processor(args);
@@ -228,13 +265,11 @@ TEST_F(MMEmbeddingRoundtripTest, RoundTripsPreserveImageKeysAndPrefixHashes) {
     MMInput inputs(std::move(items));
     MMData received;
     ASSERT_TRUE(processor.process_multimodal(inputs, received));
-    prompt_processor.find_mm_spans(tokens, received);
+    ASSERT_TRUE(prompt_processor.find_mm_spans(tokens, received));
     std::vector<XXH3Key> actual_hashes;
-    extend_prefix_hashes(BlockHasherType::MM,
-                         received,
+    extend_prefix_hashes(received,
                          tokens,
                          /*block_size=*/4,
-                         tokens.size() / 4,
                          actual_hashes);
     EXPECT_EQ(actual_hashes, expected_hashes);
   }
@@ -332,7 +367,8 @@ TEST_F(MMEmbeddingRoundtripTest,
   ModelArgs args;
   args.vision_start_token_id(kVisionStart)
       .vision_end_token_id(kVisionEnd)
-      .image_token_id(kImageToken);
+      .image_token_id(kImageToken)
+      .mm_image_merge_size(2);
   MultimodalProcessor<Qwen3VLPromptProcessor> processor(
       args, nullptr, TokenizerArgs{});
   MMData data;
@@ -344,20 +380,16 @@ TEST_F(MMEmbeddingRoundtripTest,
 
   const std::vector<int32_t> tokens = make_tokens(items.size());
   Qwen3VLPromptProcessor prompt_processor(args);
-  prompt_processor.find_mm_spans(tokens, data);
+  ASSERT_TRUE(prompt_processor.find_mm_spans(tokens, data));
   std::vector<XXH3Key> first_hashes;
   std::vector<XXH3Key> repeated_hashes;
-  extend_prefix_hashes(BlockHasherType::MM,
-                       data,
+  extend_prefix_hashes(data,
                        tokens,
                        /*block_size=*/4,
-                       tokens.size() / 4,
                        first_hashes);
-  extend_prefix_hashes(BlockHasherType::MM,
-                       data,
+  extend_prefix_hashes(data,
                        tokens,
                        /*block_size=*/4,
-                       tokens.size() / 4,
                        repeated_hashes);
   EXPECT_EQ(first_hashes.size(), tokens.size() / 4);
   EXPECT_EQ(first_hashes, repeated_hashes);

@@ -64,7 +64,7 @@ class Glm52ModelImpl : public Glm5ModelImpl {
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& /*positions*/,
-                                      ModelParamsView& input_params) const {
+                                      ModelParams& input_params) const {
     CHECK(state != nullptr)
         << "GLM-5.2 DCP graph metadata state must be initialized";
     auto* graph_state = dynamic_cast<Glm52GraphMetadataState*>(state);
@@ -132,7 +132,7 @@ class Glm52ModelImpl : public Glm5ModelImpl {
           layer::localize_kv_shard_context_lens(attn_metadata.kv_seq_lens,
                                                 layout);
     }
-    if (attn_metadata.is_prefill) {
+    if (attn_metadata.is_prefill()) {
       std::tie(metadata->prefill_sorted_slots, metadata->prefill_sorted_rows) =
           layer::build_prefill_slot_order(attn_metadata.slot_mapping);
       metadata->prefill_sorted_slots =
@@ -141,7 +141,7 @@ class Glm52ModelImpl : public Glm5ModelImpl {
     // The causal selector is consumed only by DCP prefill paths. Decode graph
     // buckets pad sequence metadata independently of token rows, so building it
     // there is both unnecessary and can produce a non-token-shaped selector.
-    if ((attn_metadata.is_prefill || attn_metadata.is_chunked_prefill) &&
+    if ((attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill()) &&
         attn_metadata.q_cu_seq_lens.defined() &&
         attn_metadata.kv_cu_seq_lens.defined() &&
         attn_metadata.block_table.defined() &&
@@ -166,7 +166,7 @@ class Glm52ModelImpl : public Glm5ModelImpl {
       torch::Tensor& positions,
       layer::AttentionMetadata& attn_metadata,
       KVCache& kv_cache,
-      const ModelParamsView& input_params) override {
+      const ModelParams& input_params) override {
     if (layer_id == 0) {
       topk_relay_.reset();
     }
@@ -232,7 +232,7 @@ class Glm52ForCausalLMImpl : public LlmForCausalLMImplBase<Glm52Model> {
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
-                                      ModelParamsView& input_params) const {
+                                      ModelParams& input_params) const {
     model_->prepare_graph_forward_metadata(state, positions, input_params);
   }
 

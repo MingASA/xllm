@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/framework/batch/batch_input_data.h"
 #include "core/runtime/forward_params.h"
 
 namespace xllm {
@@ -33,8 +34,9 @@ class SharedKVMappingTracker;
 struct ForwardInputFactoryOptions {
   uint32_t dp_size = 1;
   uint32_t cp_size = 1;
+  ForwardInputOptions input_options;
   int64_t max_tokens_per_batch = 0;
-  bool enable_dp_global_json_object_active = false;
+  bool enable_graph = false;
   // Requires acknowledgment after every target worker accepts the input.
   bool enable_shared_kv_cache_deltas = false;
 };
@@ -51,29 +53,27 @@ class ForwardInputFactory final {
   ForwardInputFactory& operator=(ForwardInputFactory&&) noexcept;
 
   // Advances Batch/Sequence preparation state; prepare each group only once.
-  void create_inputs(BatchGroup& batches,
+  // Returns whether this step contains graph warmup input.
+  bool create_inputs(BatchGroup& batches,
                      const ModelArgs& model_args,
-                     std::vector<LlmForwardInput>& inputs,
-                     bool& is_graph_warmup);
+                     std::vector<ForwardInput>& inputs);
 
   // Call only after every TP/CP worker has successfully accepted its DP input.
   void acknowledge_shared_kv_cache();
   // Reset after allocating/replacing worker cache storage.
   void reset_shared_kv_mapping_tracker();
 
-  // The controller remains owned by LLMEngine and must outlive this factory.
+  // The controller remains owned by the engine and must outlive this factory.
   void set_eplb_controller(EplbController* controller);
 
  private:
   struct PreparationState {
-    std::vector<LlmForwardInput> inputs;
+    std::vector<ForwardInput> inputs;
     std::vector<int32_t> dp_token_counts;
     std::vector<int32_t> dp_sequence_counts;
     std::vector<int32_t> dp_kv_max_seq_lens;
-    std::vector<int32_t> dp_global_json_object_active;
     std::vector<int32_t> dp_is_decode;
     BatchForwardType batch_forward_type;
-    bool has_non_empty_batch = false;
     bool all_non_empty_batches_are_decode = true;
     bool is_graph_warmup = false;
   };
@@ -87,11 +87,8 @@ class ForwardInputFactory final {
   ForwardInputFactoryOptions options_;
   std::vector<std::unique_ptr<SharedKVMappingTracker>>
       dp_shared_kv_mapping_trackers_;
-  std::vector<std::vector<int32_t>> dp_batch_embedding_ids_;
-  std::vector<std::vector<std::string>> dp_batch_request_ids_;
-  std::vector<uint64_t> dp_batch_generations_;
   std::unique_ptr<ThreadPool> threadpool_;
-  EplbController* eplb_controller_ = nullptr;  // Owned by LLMEngine.
+  EplbController* eplb_controller_ = nullptr;  // Owned by the engine.
 };
 
 }  // namespace xllm

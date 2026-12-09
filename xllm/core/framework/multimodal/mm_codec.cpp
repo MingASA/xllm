@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <type_traits>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -1102,6 +1104,27 @@ class MemoryAudioWriter final {
   int32_t channels_ = 0;
 };
 
+template <typename Pixel>
+void interleave_rgb_frame(const torch::TensorAccessor<Pixel, 3>& frame,
+                          int64_t height,
+                          int64_t width,
+                          std::vector<uint8_t>& rgb) {
+  size_t offset = 0;
+  for (int64_t y = 0; y < height; ++y) {
+    for (int64_t x = 0; x < width; ++x) {
+      for (int64_t channel = 0; channel < 3; ++channel) {
+        const Pixel value = frame[channel][y][x];
+        if constexpr (std::is_same_v<Pixel, float>) {
+          rgb[offset++] =
+              static_cast<uint8_t>(std::clamp(value * 255.0f, 0.0f, 255.0f));
+        } else {
+          rgb[offset++] = value;
+        }
+      }
+    }
+  }
+}
+
 class MemoryVideoWriter final : public MemoryMediaWriter {
  public:
   MemoryVideoWriter() = default;
@@ -1142,19 +1165,24 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
         return false;
       }
     }
-    if (video.dim() != 4 || video.size(1) != 3) {
-      LOG(ERROR) << "MemoryVideoWriter: expects [T,C,H,W] with C=3, got "
-                 << video.sizes();
+    const bool packed_rgb = FFmpegVideoEncoder::is_packed_rgb24(video);
+    if (video.dim() != 4 || video.size(packed_rgb ? 3 : 1) != 3) {
+      LOG(ERROR)
+          << "MemoryVideoWriter: expects [T,3,H,W] or packed [T,H,W,3], got "
+          << video.sizes();
       return false;
     }
-    if (video.scalar_type() != torch::kFloat32 || !video.device().is_cpu()) {
-      LOG(ERROR) << "MemoryVideoWriter: expects cpu float32 tensor";
+    const bool is_rgb8 = video.scalar_type() == torch::kUInt8;
+    if ((!is_rgb8 && video.scalar_type() != torch::kFloat32) ||
+        !video.device().is_cpu() || (packed_rgb && !video.is_contiguous())) {
+      LOG(ERROR) << "MemoryVideoWriter: expects CPU float32 or uint8 frames "
+                    "with contiguous packed RGB";
       return false;
     }
 
     const int64_t T = video.size(0);
-    const int64_t H = video.size(2);
-    const int64_t W = video.size(3);
+    const int64_t H = video.size(packed_rgb ? 1 : 2);
+    const int64_t W = video.size(packed_rgb ? 2 : 3);
     if (T == 0 || H == 0 || W == 0) {
       LOG(ERROR) << "MemoryVideoWriter: empty dimensions T=" << T << " H=" << H
                  << " W=" << W;
@@ -1235,27 +1263,32 @@ class MemoryVideoWriter final : public MemoryMediaWriter {
       return false;
     }
 
-    auto video_acc = video.accessor<float, 4>();
     const int64_t stride = W * 3;
-    std::vector<uint8_t> rgb_buf(static_cast<size_t>(H * stride));
+    const int64_t frame_bytes = H * stride;
+    // swscale may read up to 16 bytes beyond the input plane.
+    constexpr int64_t kRgbPlanePadding = 16;
+    std::vector<uint8_t> rgb_buf(
+        static_cast<size_t>(frame_bytes + kRgbPlanePadding));
+    const uint8_t* packed_data =
+        packed_rgb ? video.const_data_ptr<uint8_t>() : nullptr;
     int64_t pts = 0;
 
     for (int64_t t = 0; t < T; ++t) {
-      for (int64_t y = 0; y < H; ++y) {
-        for (int64_t x = 0; x < W; ++x) {
-          rgb_buf[static_cast<size_t>(y * stride + x * 3 + 0)] =
-              static_cast<uint8_t>(
-                  std::clamp(video_acc[t][0][y][x] * 255.0f, 0.0f, 255.0f));
-          rgb_buf[static_cast<size_t>(y * stride + x * 3 + 1)] =
-              static_cast<uint8_t>(
-                  std::clamp(video_acc[t][1][y][x] * 255.0f, 0.0f, 255.0f));
-          rgb_buf[static_cast<size_t>(y * stride + x * 3 + 2)] =
-              static_cast<uint8_t>(
-                  std::clamp(video_acc[t][2][y][x] * 255.0f, 0.0f, 255.0f));
+      const uint8_t* rgb_data = rgb_buf.data();
+      if (packed_rgb) {
+        rgb_data = packed_data + t * frame_bytes;
+        if (t == T - 1) {
+          std::memcpy(
+              rgb_buf.data(), rgb_data, static_cast<size_t>(frame_bytes));
+          rgb_data = rgb_buf.data();
         }
+      } else if (is_rgb8) {
+        interleave_rgb_frame(video.accessor<uint8_t, 4>()[t], H, W, rgb_buf);
+      } else {
+        interleave_rgb_frame(video.accessor<float, 4>()[t], H, W, rgb_buf);
       }
 
-      const uint8_t* src_data[1] = {rgb_buf.data()};
+      const uint8_t* src_data[1] = {rgb_data};
       int32_t src_linesize[1] = {static_cast<int32_t>(stride)};
 
       if (av_frame_make_writable(yuv_frame_) < 0) {

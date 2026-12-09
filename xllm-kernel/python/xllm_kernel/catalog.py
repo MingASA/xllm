@@ -40,6 +40,7 @@ class BackendModule:
 class Operation:
     contract: OpContract
     backends: tuple[BackendModule, ...]
+    include_by_default: bool = True
     prepared: PreparedKernel | None = field(default=None, init=False, repr=False)
 
     @property
@@ -60,15 +61,23 @@ _BUILTINS = (
     "xllm_kernel.ops.gemm",
     "xllm_kernel.ops.quantization",
     "xllm_kernel.ops.hyper_connection",
+    "xllm_kernel.ops.engram",
     "xllm_kernel.ops.kv_cache",
     "xllm_kernel.ops.moe",
+    "xllm_kernel.ops.moe.mega",
+    "xllm_kernel.ops.collectives",
+    "xllm_kernel.ops.speculative",
+    "xllm_kernel.ops.sampling",
     "xllm_kernel.ops.attention.fia",
     "xllm_kernel.ops.attention.gdn",
     "xllm_kernel.ops.attention.gdn.mega",
     "xllm_kernel.ops.attention.kda",
+    "xllm_kernel.ops.attention.laser",
     "xllm_kernel.ops.attention.mla",
+    "xllm_kernel.ops.attention.rainfusion",
     "xllm_kernel.ops.attention.dsa.indexer",
     "xllm_kernel.ops.attention.dsv4",
+    "xllm_kernel.ops.attention.dsv41",
     "xllm_kernel.ops.attention.dsa",
     "xllm_kernel.ops.positional_encoding",
 )

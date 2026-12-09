@@ -9,9 +9,16 @@ cc_test(
 
 cc_test(
   NO_NPU_RUNTIME
+  NAME vlm_executor_impl_test
+  SRCS vlm_executor_impl_test.cpp
+  DEPS :runtime GTest::gtest_main
+)
+
+cc_test(
+  NO_NPU_RUNTIME
   NAME graph_execution_input_test
   SRCS graph_execution_input_test.cpp
-  DEPS :model GTest::gtest_main
+  DEPS :model :runtime GTest::gtest_main
 )
 
 cc_test(
@@ -185,10 +192,10 @@ if(USE_NPU)
     "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
     "-Wl,--no-whole-archive")
 
-  # This case captures and replays three ACL graphs on NPU 0. Running it
+  # This case captures and replays six ACL graphs on NPU 0. Running it
   # alongside hundreds of torch_npu test processes can stall graph cleanup.
   set_tests_properties(
-    AclGraphTaskUpdateTest.StaticMtpPrepareReplaysFiaSpecVerifyWidths
+    AclGraphTaskUpdateTest.SpecVerifyReplayWithAndWithoutFia
     PROPERTIES RUN_SERIAL TRUE)
 endif()
 

@@ -184,9 +184,9 @@ pytest process has its own initialization state.
 ### Build time: `setup.py` and AOT compilation
 
 On NPU, `setup.py build` runs TileLang AOT compilation before the C++ build.
-AOT adapters import DSL modules such as `kernels_npu.tilelang.rope`. Python
-executes the parent packages first, but none initializes the runtime on this
-path. The build then compiles the engine, stages Python packages and platform
+AOT adapters import DSL modules such as
+`kernels_npu.tilelang.fused_gdn_gating`. Python executes the parent packages
+first, but none initializes the runtime on this path. The build then compiles the engine, stages Python packages and platform
 resources, and builds `export_module`. `bdist_wheel` packages the staged files.
 
 The NPU package must defer semantic imports here: modules such as `activation`
@@ -262,6 +262,73 @@ does not replace the loaded code; start a new process to use the new build.
 With `--python_model_path` pointing to the checkout root, a service restart
 picks up Python model and layer edits. Changes to C++ or Python DSL kernels
 compiled into native AOT artifacts require rebuilding those artifacts.
+
+## Decode input layout
+
+`num_speculative_tokens` describes the speculative candidate budget. Workers
+resolve each forward's query rows per request as `num_decode_tokens_per_req`.
+The Python executor receives the target width as `num_decode_tokens_per_req` for
+verification and context KV graph sizing.
+For a candidate budget of `K`, the current producers use:
+
+| Execution role | Query width | Attention semantics | Logits selection |
+| --- | --- | --- | --- |
+| Ordinary decode | 1 | Causal decode | One position per request. |
+| Target verify | K + 1 | Causal verification | All verification positions. |
+| MTP/Eagle draft decode | 1 | Causal decode | One proposal per iteration. |
+| MTP tail repair | Up to 2 | Causal repair | Existing repair selection. |
+| DFlash/DFlash2 draft | K + 1 | Non-causal block | Last K query positions. |
+| DSpark draft | K | Non-causal block | All K query positions. |
+
+The worker retains responsibility for the execution role and sampling indices.
+
+`execution_batch.num_scheduled_tokens` preserves logical request widths when
+attention has expanded to single-token rows. Target verification derives the
+request groups from host query lengths or the configured width to pad complete requests.
+Block draft graphs derive their query width from `max_query_len` and validate
+the Host query boundaries once before capture or replay.
+
+### Decode graph preparation
+
+`DecodeAclGraphRunner` handles ordinary, expanded verification and request-row
+multi-token decode through the same entry allocation and replay path. The call
+sequence is `prepare_execution` → `warmup` → `execute`. Admission returns `None` for an
+unsupported layout before graph capture or replay starts. An admitted
+step returns `DecodeAclGraphPreparation`, which borrows the normalized attention
+metadata, records the padded physical token count, and retains any resolved
+expanded/KV metadata. The executor passes this result to both later calls and
+keeps it local to that execution; callers must prepare again after scheduler
+metadata changes.
+
+The runner's `max_batch` always counts physical token rows, including every
+query token of a multi-token request. The executor rounds the per-rank request
+budget before expanding it to token capacity. Request-row graph keys include the
+padded token count, query width and page capacity; DP padding preserves complete
+requests. Their KV tables retain one row per request; token-row decode keeps
+its existing per-token KV representation. Request-row layouts can serve either
+causal or non-causal attention. Both layouts share graph preparation,
+capture, replay and DP coordination, with layout-specific buffer filling.
+
+Python draft decode metadata keeps both prefill flags false, including for
+multi-token requests. The native metadata can retain kernel-routing flags;
+the Python metadata view removes that convention at the bridge. Request
+admission uses host query boundaries and the KV tensor shapes to resolve the
+layout without reading query lengths back from the device.
+`DecodeAclGraphPreparation` retains the padded token count and request page
+capacity. One runner can capture both KV row layouts, with buffer and output
+ownership attached to each graph entry. Attention mask semantics stay
+with the attention layer and backend. Genuine prefill and chunked prefill
+remain separate phases and are rejected by the decode graph runner.
+
+The runner owns its KV capacity tiers and uses `is_graph_warmup` to select
+startup pre-capture. Request-row decode pre-captures power-of-two capacity tiers
+covering the full model context. The minimum profile context and query lookahead
+are shared by runtime bucket selection and startup tiers; DP ranks capture
+model-wide tiers in the same order before their local shape. Token-row decode
+keeps its existing capacity tiers and startup-only capture rules. The existing
+`disable_graph_warmup` option skips synthetic startup warmup and retains lazy
+capture from real requests. Context KV writes use eager execution for buckets
+that startup warmup did not capture.
 
 ## Adding an operator
 

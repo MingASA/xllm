@@ -94,6 +94,10 @@ class WorkerService : public proto::DistributeWorker {
                            proto::Status* resp,
                            google::protobuf::Closure* done) override;
 
+  void GetStoreKeyLayout(::google::protobuf::RpcController* controller,
+                         const proto::Empty* req,
+                         proto::StoreKeyLayout* resp,
+                         ::google::protobuf::Closure* done) override;
   void GetCacheInfo(::google::protobuf::RpcController* controller,
                     const proto::Empty* req,
                     proto::CacheInfo* resp,
@@ -168,11 +172,11 @@ class WorkerService : public proto::DistributeWorker {
   friend class WorkerServiceOutputTest;
 
   void step_llm_model(
-      LlmForwardInput& input,
+      ForwardInput& input,
       ForwardOutput& cpu_output,
       std::vector<SpeculativeTokenStats>& speculative_token_stats);
   void step_vlm_model(
-      VlmForwardInput& input,
+      ForwardInput& input,
       ForwardOutput& cpu_output,
       std::vector<SpeculativeTokenStats>& speculative_token_stats);
   void step_dit_model(const DiTForwardInput& input, ForwardOutput& cpu_output);
@@ -210,6 +214,9 @@ class WorkerService : public proto::DistributeWorker {
   ThreadPool copy_threadpool_{/*num_threads=*/5,
                               /*cpu_binding=*/false,
                               /*pool_name=*/"WorkerService.copy"};
+  ThreadPool store_threadpool_{/*num_threads=*/5,
+                               /*cpu_binding=*/false,
+                               /*pool_name=*/"WorkerService.store"};
 };
 
 }  // namespace xllm

@@ -53,7 +53,7 @@ TEST(MluMlaDecodeLseTest, ReturnsFloat32NaturalLogNormalizer) {
                       kHeadSize,
                       /*num_kv_heads=*/1,
                       kValueHeadSize,
-                      /*sliding_window=*/-1,
+                      /*sliding_window=*/0,
                       scale,
                       /*use_fused_mla_qkv=*/true,
                       /*enable_lighting_indexer=*/false,
@@ -74,9 +74,7 @@ TEST(MluMlaDecodeLseTest, ReturnsFloat32NaturalLogNormalizer) {
   metadata.slot_mapping = torch::full({1}, -1, int_options);
   metadata.max_seq_len = kContextLength;
   metadata.compute_dtype = "float";
-  metadata.is_prefill = false;
-  metadata.is_chunked_prefill = false;
-  metadata.is_dummy = false;
+  metadata.batch_forward_type = BatchForwardType::DECODE;
   torch::Tensor unused_key = torch::empty({1, 1, kHeadSize}, options);
   torch::Tensor unused_value;
 
@@ -122,7 +120,7 @@ TEST(MluMlaDecodeLseTest, ArtificialShardMergeMatchesFullCacheDecode) {
                       kHeadSize,
                       /*num_kv_heads=*/1,
                       kValueHeadSize,
-                      /*sliding_window=*/-1,
+                      /*sliding_window=*/0,
                       scale,
                       /*use_fused_mla_qkv=*/true,
                       /*enable_lighting_indexer=*/false,
@@ -152,9 +150,7 @@ TEST(MluMlaDecodeLseTest, ArtificialShardMergeMatchesFullCacheDecode) {
     metadata.slot_mapping = torch::full({1}, -1, int_options);
     metadata.max_seq_len = context_length;
     metadata.compute_dtype = "float";
-    metadata.is_prefill = false;
-    metadata.is_chunked_prefill = false;
-    metadata.is_dummy = false;
+    metadata.batch_forward_type = BatchForwardType::DECODE;
     torch::Tensor query_input = query.clone();
     torch::Tensor unused_key = torch::empty({1, 1, kHeadSize}, options);
     torch::Tensor unused_value;
@@ -200,7 +196,7 @@ TEST(MluMlaDecodeLseTest, SupportsInt8CacheAndUnequalBatchContexts) {
                       kHeadSize,
                       /*num_kv_heads=*/1,
                       kValueHeadSize,
-                      /*sliding_window=*/-1,
+                      /*sliding_window=*/0,
                       scale,
                       /*use_fused_mla_qkv=*/true,
                       /*enable_lighting_indexer=*/false,
@@ -227,9 +223,7 @@ TEST(MluMlaDecodeLseTest, SupportsInt8CacheAndUnequalBatchContexts) {
   metadata.slot_mapping = torch::full({kBatchSize}, -1, int_options);
   metadata.max_seq_len = 4;
   metadata.compute_dtype = "float";
-  metadata.is_prefill = false;
-  metadata.is_chunked_prefill = false;
-  metadata.is_dummy = false;
+  metadata.batch_forward_type = BatchForwardType::DECODE;
   torch::Tensor unused_key = torch::empty({kBatchSize, 1, kHeadSize}, options);
   torch::Tensor unused_value;
 

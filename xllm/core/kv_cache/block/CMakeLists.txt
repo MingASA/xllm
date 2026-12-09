@@ -3,22 +3,11 @@ include(cc_library)
 
 cc_library(
   NAME
-    virtual_kv_page_state
+    vmm_kv_page_state
   HDRS
-    virtual_kv_page_state.h
+    vmm_kv_page_state.h
   SRCS
-    virtual_kv_page_state.cpp
-  DEPS
-    glog::glog
-)
-
-cc_library(
-  NAME
-    block_utils
-  HDRS
-    block_utils.h
-  SRCS
-    block_utils.cpp
+    vmm_kv_page_state.cpp
   DEPS
     glog::glog
 )
@@ -28,9 +17,11 @@ cc_library(
     kv_cache_block_types
   HDRS
     block.h
+    cache_growth_reservation.h
   SRCS
     block.cpp
   DEPS
+    :prefix_cache_producer
     :common
     glog::glog
     torch
@@ -39,15 +30,30 @@ cc_library(
 
 cc_library(
   NAME
+    shared_slab_allocator
+  HDRS
+    shared_slab_allocator.h
+  SRCS
+    shared_slab_allocator.cpp
+  DEPS
+    :kv_cache_block_types
+    :static_kv_layout
+    glog::glog
+)
+
+cc_library(
+  NAME
     kv_cache_block
   HDRS
     static_kv_block_pool.h
     block_manager.h
+    cache_partition_binding.h
     linear_state_block_manager.h
     block_manager_impl.h
     concurrent_block_manager_impl.h
     sliding_window_block_manager.h
   SRCS
+    block_manager.cpp
     static_kv_block_pool.cpp
     linear_state_block_manager.cpp
     concurrent_block_manager_impl.cpp
@@ -55,7 +61,12 @@ cc_library(
     sliding_window_block_manager.cpp
   DEPS
     :kv_cache_block_types
-    :block_utils
+    :shared_slab_allocator
+    :history_growth_plan
+    :cache_allocation_snapshots
+    :recurrent_state_growth_plan
+    :cache_restore
+    :sliding_window_retention
     :static_kv_layout
     $<$<BOOL:${USE_NPU}>:torch_npu>
     $<$<BOOL:${USE_NPU}>:graph>
@@ -69,3 +80,23 @@ cc_library(
     torch
 )
 target_link_libraries(kv_cache_block PRIVATE Folly::folly)
+
+# Partition allocation composes resource leaves without request admission or
+# cross-tier prefix operations.
+cc_library(
+  NAME
+    composite_block_manager
+  HDRS
+    composite_block_manager.h
+  SRCS
+    composite_block_manager.cpp
+  DEPS
+    :block
+    :kv_cache_block
+    :cache_allocation_snapshots
+    :cache_restore
+    :static_kv_layout
+    :request
+    glog::glog
+    torch
+)

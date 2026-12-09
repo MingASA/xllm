@@ -37,7 +37,6 @@ limitations under the License.
 #include "core/layers/common/add_matmul.h"
 #include "core/layers/common/linear.h"
 #include "core/layers/common/rms_norm.h"
-#include "models/dit/utils/dit_cache_mixin.h"
 #include "models/dit/utils/dit_parallel_linear.h"
 #include "models/dit/utils/sparse_attention.h"
 #include "models/dit/utils/timestep_embedding.h"
@@ -500,14 +499,15 @@ class WanAttentionImpl : public torch::nn::Module {
     dim_ = model_args.head_dim() * model_args.n_heads();
     heads_ = model_args.n_heads();
     dim_head_ = model_args.head_dim();
-    added_kv_proj_dim_ = model_args.added_kv_proj_dim();
+    added_kv_proj_dim_ =
+        cross_attention_dim_head > 0 ? model_args.added_kv_proj_dim() : -1;
     eps_ = 1e-6f;
     dropout_ = 0.0f;
 
     int64_t cross_dim_head = (cross_attention_dim_head > 0)
                                  ? cross_attention_dim_head
                                  : model_args.head_dim();
-    is_cross_attention_ = cross_dim_head > 0;
+    is_cross_attention_ = cross_attention_dim_head > 0;
 
     if (is_cross_attention_) {
       kv_inner_dim_ = cross_dim_head * heads_;
@@ -893,7 +893,7 @@ class WanAttentionImpl : public torch::nn::Module {
 };
 TORCH_MODULE(WanAttention);
 
-// for wan2.2 I2V, actually not used
+// CLIP image conditioning for Wan2.1 I2V.
 class WanImageEmbeddingImpl : public torch::nn::Module {
  public:
   explicit WanImageEmbeddingImpl(const ModelContext& context)
@@ -905,7 +905,7 @@ class WanImageEmbeddingImpl : public torch::nn::Module {
     pos_embed_seq_len_ = model_args.pos_embed_seq_len();
 
     norm1_ =
-        register_module("norm1", FP32LayerNorm(context, in_features_, 1e-6));
+        register_module("norm1", FP32LayerNorm(context, in_features_, 1e-5));
     ff_ = register_module("ff",
                           WanFeedForward(context,
                                          parallel_args,
@@ -918,7 +918,7 @@ class WanImageEmbeddingImpl : public torch::nn::Module {
                                          -1,
                                          true));
     norm2_ =
-        register_module("norm2", FP32LayerNorm(context, out_features_, 1e-6));
+        register_module("norm2", FP32LayerNorm(context, out_features_, 1e-5));
 
     if (pos_embed_seq_len_ > 0) {
       pos_embed_ = register_parameter(
@@ -1016,9 +1016,7 @@ class WanTimeTextImageEmbeddingImpl : public torch::nn::Module {
     torch::Tensor timestep_proj = timesteps_proj_->forward(timestep);
     int64_t seq_len = timestep_seq_len.value_or(1);
     if (seq_len > 1) {
-      auto ts = timestep.expand({1, seq_len}).flatten();
-      timestep_proj =
-          timesteps_proj_->forward(ts).view({-1, seq_len, time_freq_dim_});
+      timestep_proj = timestep_proj.view({-1, seq_len, time_freq_dim_});
     }
     // Keeping this in bf16 instead of the fp32 round-trip makes distilled
     // weights ~5% faster.
@@ -1412,8 +1410,7 @@ class WanTransformerBlockImpl : public torch::nn::Module {
 };
 TORCH_MODULE(WanTransformerBlock);
 
-class WanTransformer3DModelImpl : public torch::nn::Module,
-                                  public dit::DiTCacheMixin {
+class WanTransformer3DModelImpl : public torch::nn::Module {
  public:
   explicit WanTransformer3DModelImpl(
       const ModelContext& context,
@@ -1493,9 +1490,7 @@ class WanTransformer3DModelImpl : public torch::nn::Module,
                         const torch::Tensor& encoder_hidden_states_image,
                         xllm::dit::SparseAttnState& sparse_attn_state,
                         std::function<void(int32_t)> before_layer_cb = nullptr,
-                        std::function<void(int32_t)> after_layer_cb = nullptr,
-                        int64_t step_idx = 0,
-                        bool use_cfg = false) {
+                        std::function<void(int32_t)> after_layer_cb = nullptr) {
     int64_t batch_size = hidden_states_in.size(0);
     int64_t num_frames = hidden_states_in.size(2);
     int64_t height = hidden_states_in.size(3);
@@ -1529,9 +1524,9 @@ class WanTransformer3DModelImpl : public torch::nn::Module,
     sparse_attn_state.seq_len = seq_len;
 
     torch::Tensor timestep_input = timestep;
-    int64_t ts_seq_len_val = hidden_states.size(1);
-    std::optional<int64_t> ts_seq_len = ts_seq_len_val;
+    std::optional<int64_t> ts_seq_len;
     if (timestep.dim() == 2) {
+      ts_seq_len = timestep.size(1);
       timestep_input = timestep.flatten();
     }
 
@@ -1567,35 +1562,21 @@ class WanTransformer3DModelImpl : public torch::nn::Module,
       }
     }
 
-    torch::Tensor original_hidden_states = hidden_states;
-    exec_cache_step(
-        step_idx,
-        hidden_states,
-        original_hidden_states,
-        [&]() {
-          exec_cached_single_blocks(
-              transformer_layers_.size(),
-              hidden_states,
-              original_hidden_states,
-              [&](int64_t i, torch::Tensor& h) -> torch::Tensor {
-                if (before_layer_cb) {
-                  before_layer_cb(static_cast<int32_t>(i));
-                }
-                torch::Tensor out = transformer_layers_[i]->forward(
-                    h,
-                    encoder_hidden_states_embedded,
-                    timestep_proj,
-                    rotary_emb,
-                    sparse_attn_state);
-                if (after_layer_cb) {
-                  after_layer_cb(static_cast<int32_t>(i));
-                }
-                return out;
-              },
-              /*block_id_offset=*/0,
-              use_cfg);
-        },
-        use_cfg);
+    for (int64_t i = 0; i < static_cast<int64_t>(transformer_layers_.size());
+         ++i) {
+      if (before_layer_cb) {
+        before_layer_cb(static_cast<int32_t>(i));
+      }
+      hidden_states =
+          transformer_layers_[i]->forward(hidden_states,
+                                          encoder_hidden_states_embedded,
+                                          timestep_proj,
+                                          rotary_emb,
+                                          sparse_attn_state);
+      if (after_layer_cb) {
+        after_layer_cb(static_cast<int32_t>(i));
+      }
+    }
 
     if (::xllm::ParallelConfig::get_instance().sp_size() > 1) {
       hidden_states =

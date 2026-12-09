@@ -100,23 +100,8 @@ void check_decode_head_geometry(int64_t key_heads, int64_t value_heads) {
          "head.";
 }
 
-int64_t compute_num_matrices(const std::vector<int32_t>& query_lengths,
-                             int64_t num_value_heads) {
-  int64_t num_chunks = 0;
-  for (const int32_t query_length : query_lengths) {
-    CHECK_GT(query_length, 0) << "prefill query lengths must be positive.";
-    num_chunks +=
-        util::ceil_div<int64_t>(query_length, kernel::npu::kMegaGdnChunkSize);
-  }
-  return num_chunks * num_value_heads;
-}
-
 void check_live_slots(const std::vector<int32_t>& live_slots,
-                      int64_t batch_size,
                       int64_t num_slots) {
-  CHECK_EQ(static_cast<int64_t>(live_slots.size()), batch_size)
-      << "linear_state_ids must be sequence-scoped.";
-  CHECK_GT(num_slots, 0) << "GDN cache must contain at least one slot.";
   std::unordered_set<int32_t> unique_slots;
   unique_slots.reserve(live_slots.size());
   for (const int32_t slot : live_slots) {
@@ -131,18 +116,15 @@ void check_live_slots(const std::vector<int32_t>& live_slots,
   }
 }
 
-}  // namespace
-
-namespace qwen3_5_gdn_internal {
-
 const MegaGdnPrefillIndicesCache& get_or_build_prefill_indices(
     const AttentionMetadata& attn_metadata,
-    const std::vector<int32_t>& live_slots,
-    const std::vector<int64_t>& validity_mask,
-    const std::vector<int32_t>& read_slots,
+    const ModelParams& input_params,
     int64_t checkpoint_stride,
     int64_t num_slots,
     const torch::Device& device) {
+  const auto& live_slots = input_params.embedding.linear_state_ids;
+  const auto& validity_mask = input_params.linear_state_validity_mask;
+  const auto& read_slots = input_params.embedding.linear_state_read_ids;
   const int64_t batch_size = static_cast<int64_t>(live_slots.size());
   CHECK_EQ(static_cast<int64_t>(validity_mask.size()), batch_size)
       << "linear_state_validity_mask must be sequence-scoped.";
@@ -169,15 +151,20 @@ const MegaGdnPrefillIndicesCache& get_or_build_prefill_indices(
     return cache.value();
   }
 
-  check_live_slots(live_slots, batch_size, num_slots);
-  for (size_t row = 0; row < read_ids.size(); ++row) {
-    CHECK_GE(read_ids[row], kPaddingLinearStateId);
-    CHECK_LT(static_cast<int64_t>(read_ids[row]), num_slots)
+  check_live_slots(live_slots, num_slots);
+  for (size_t row = 0; row < read_slots.size(); ++row) {
+    const int32_t read_slot = read_slots[row];
+    const int32_t live_slot = live_slots[row];
+    if (read_slot == live_slot) {
+      continue;
+    }
+    CHECK_GE(read_slot, kPaddingLinearStateId);
+    CHECK_LT(static_cast<int64_t>(read_slot), num_slots)
         << "linear-state source exceeds cache capacity.";
-    CHECK((read_ids[row] == kPaddingLinearStateId) ==
-          (live_slots[row] == kPaddingLinearStateId))
+    CHECK(read_slot != kPaddingLinearStateId &&
+          live_slot != kPaddingLinearStateId)
         << "padding must not be used as a real linear-state source or target";
-    CHECK(read_ids[row] == live_slots[row] || validity_mask[row] == 1)
+    CHECK_EQ(validity_mask[row], 1)
         << "linear-state direct-read row must be warm.";
   }
   CHECK_GT(checkpoint_stride, 0) << "checkpoint stride must be positive.";
@@ -223,7 +210,7 @@ const MegaGdnPrefillIndicesCache& get_or_build_prefill_indices(
   return attn_metadata.mega_gdn_prefill_indices.value();
 }
 
-}  // namespace qwen3_5_gdn_internal
+}  // namespace
 
 Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
     const ModelArgs& args,
@@ -288,12 +275,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
-    const ModelParamsView& input_params) {
-  if (kv_cache.is_static_shared()) {
-    return Qwen3GatedDeltaNetBaseImpl::forward(
-        hidden_states, attn_metadata, kv_cache, input_params);
-  }
-
+    const ModelParams& input_params) {
   if (attn_metadata.is_dummy) {
     return torch::zeros_like(hidden_states);
   }
@@ -304,11 +286,8 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     gathered_hidden_states = gather_sequence(hidden_states, *fc1_context);
   }
   const int64_t original_num_tokens = gathered_hidden_states.size(0);
-  const bool use_spec_verify =
-      input_params.meta.batch_forward_type.is_decode() &&
-      input_params.meta.q_max_seq_len > 1;
   const bool is_any_prefill =
-      attn_metadata.is_prefill || attn_metadata.is_chunked_prefill;
+      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
 
   auto split_inputs =
       project_split_inputs(gathered_hidden_states, attn_metadata);
@@ -363,15 +342,18 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   CHECK_EQ(b.size(2), local_value_heads);
   CHECK_EQ(a.size(2), local_value_heads);
 
-  const int64_t num_slots = conv_cache.size(0);
+  const int64_t num_slots = kv_cache.linear_state_slot_count();
   CHECK_GT(num_slots, 0) << "GDN cache must contain at least one slot.";
-  CHECK_EQ(ssm_cache.size(0) % num_slots, 0)
-      << "SSM cache rows must be divisible by conv cache slots.";
-  const int64_t checkpoint_stride = ssm_cache.size(0) / num_slots;
-  const std::vector<int32_t>& live_slots =
-      input_params.embedding.linear_state_ids;
-  if (use_spec_verify || !is_any_prefill) {
-    check_live_slots(live_slots, batch_size, num_slots);
+  const int64_t checkpoint_stride = kv_cache.linear_checkpoint_stride();
+  const bool checkpointed_decode =
+      checkpoint_stride > 1 && sequence_length > 1 &&
+      input_params.meta.batch_forward_type.is_decode();
+  const auto& query_lengths = attn_metadata.q_seq_lens_vec();
+  const auto& live_slots = input_params.embedding.linear_state_ids;
+  CHECK_EQ(static_cast<int64_t>(live_slots.size()), batch_size)
+      << "linear_state_ids must be sequence-scoped.";
+  if (checkpointed_decode || !is_any_prefill) {
+    check_live_slots(live_slots, num_slots);
     CHECK_EQ(
         static_cast<int64_t>(input_params.linear_state_validity_mask.size()),
         batch_size)
@@ -393,33 +375,32 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   const auto& read_slots = input_params.embedding.linear_state_read_ids.empty()
                                ? live_slots
                                : input_params.embedding.linear_state_read_ids;
-  // Route order is semantic: spec verify is also decode-shaped and must win.
-  if (use_spec_verify) {
+  if (checkpointed_decode) {
     CHECK_EQ(checkpoint_stride, sequence_length)
         << "MegaGdnMtpDecode requires one checkpoint per verify token.";
-    CHECK_EQ(conv_cache.size(1), sequence_length + 2)
-        << "MegaGdnMtpDecode requires an S+2 conv history.";
-    CHECK_EQ(static_cast<int64_t>(attn_metadata.q_seq_lens_vec.size()),
-             batch_size)
-        << "MTP query lengths must be sequence-scoped.";
-    CHECK_EQ(static_cast<int64_t>(input_params.num_accepted_tokens_host.size()),
-             batch_size)
-        << "MTP accepted-token values must be sequence-scoped host data.";
-    CHECK_GE(sequence_length, 2)
-        << "MegaGdnMtpDecode requires at least two verify tokens.";
     CHECK_LE(sequence_length, 17)
         << "MegaGdnMtpDecode supports at most 17 verify tokens.";
+    CHECK_EQ(conv_cache.size(1), sequence_length + 2)
+        << "MegaGdnMtpDecode requires an S+2 conv history.";
+    CHECK_EQ(static_cast<int64_t>(query_lengths.size()), batch_size)
+        << "MTP query lengths must be sequence-scoped.";
+    const auto& accepted_host = input_params.num_accepted_tokens_host;
+    const bool use_default_accepted = accepted_host.empty();
+    if (!use_default_accepted) {
+      CHECK_EQ(static_cast<int64_t>(accepted_host.size()), batch_size)
+          << "MTP accepted-token counts must be sequence-scoped.";
+    }
     std::vector<int32_t> accepted_tokens;
     accepted_tokens.reserve(batch_size);
     int64_t valid_verify_tokens = 0;
     for (int64_t i = 0; i < batch_size; ++i) {
-      const int32_t query_length = attn_metadata.q_seq_lens_vec[i];
+      const int32_t query_length = query_lengths[i];
       CHECK_GT(query_length, 0)
           << "MTP query lengths must be positive, including padded graph rows.";
       CHECK_LE(query_length, sequence_length)
           << "MTP query length exceeds the dense operator width.";
       valid_verify_tokens += query_length;
-      const int64_t accepted = input_params.num_accepted_tokens_host[i];
+      const int64_t accepted = use_default_accepted ? 1 : accepted_host[i];
       CHECK_GE(accepted, 1) << "MTP accepted-token count must be in [1, S].";
       CHECK_LE(accepted, sequence_length)
           << "MTP accepted-token count must be in [1, S].";
@@ -479,14 +460,22 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
                             ? std::move(chunk_outputs.front())
                             : torch::cat(chunk_outputs, 0);
   } else if (is_any_prefill) {
-    CHECK_EQ(static_cast<int64_t>(attn_metadata.q_seq_lens_vec.size()),
-             batch_size)
+    CHECK_EQ(static_cast<int64_t>(query_lengths.size()), batch_size)
         << "prefill query lengths must be sequence-scoped.";
     CHECK_EQ(attn_metadata.q_cu_seq_lens.numel(), batch_size + 1)
         << "prefill cu_seqlens must contain B+1 entries.";
     CHECK_EQ(conv_cache.size(1), checkpoint_stride + 2)
         << "MegaGdnPrefill conv history must be R+2.";
+    CHECK_LE(attn_metadata.max_query_len(), sequence_length);
+    int64_t num_chunks = 0;
+    for (const int32_t query_length : query_lengths) {
+      CHECK_GT(query_length, 0) << "prefill query lengths must be positive.";
+      num_chunks += util::ceil_div<int64_t>(
+          query_length, /*divisor=*/kernel::npu::kMegaGdnChunkSize);
+    }
 
+    const MegaGdnPrefillIndicesCache& indices = get_or_build_prefill_indices(
+        attn_metadata, input_params, checkpoint_stride, num_slots, device);
     torch::Tensor packed_qkv = reshape_qkvz_unpad(
         attn_metadata,
         mixed_qkv.reshape({batch_size * sequence_length, local_conv_dim}));
@@ -501,24 +490,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
         attn_metadata,
         a.reshape({batch_size * sequence_length, local_value_heads}));
     const int64_t total_tokens = packed_qkv.size(0);
-    int64_t expected_tokens = 0;
-    for (const int32_t query_length : attn_metadata.q_seq_lens_vec) {
-      CHECK_GT(query_length, 0);
-      CHECK_LE(query_length, sequence_length);
-      expected_tokens += query_length;
-    }
-    CHECK_EQ(total_tokens, expected_tokens)
-        << "packed prefill token count does not match host sequence lengths.";
 
-    const MegaGdnPrefillIndicesCache& indices =
-        qwen3_5_gdn_internal::get_or_build_prefill_indices(
-            attn_metadata,
-            live_slots,
-            input_params.linear_state_validity_mask,
-            input_params.embedding.linear_state_read_ids,
-            checkpoint_stride,
-            num_slots,
-            device);
     xllm::kernel::MegaGdnPrefillParams params;
     params.mixed_qkv = packed_qkv.contiguous();
     params.b = packed_b.view({total_tokens, local_value_heads}).contiguous();
@@ -529,16 +501,19 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     params.conv_state = conv_cache;
     params.a_log = contiguous_a_log;
     params.dt_bias = contiguous_dt_bias;
-    params.conv_state_read_indices = indices.conv_read;
-    params.conv_state_write_indices = indices.conv_write;
-    params.ssm_state_read_indices = indices.ssm_read;
-    params.ssm_state_write_indices = indices.ssm_write;
+    params.conv_state_read_indices = kv_cache.physical_row_indices(
+        indices.conv_read, KVCacheTensorRole::CONV);
+    params.conv_state_write_indices = kv_cache.physical_row_indices(
+        indices.conv_write, KVCacheTensorRole::CONV);
+    params.ssm_state_read_indices =
+        kv_cache.physical_row_indices(indices.ssm_read, KVCacheTensorRole::SSM);
+    params.ssm_state_write_indices = kv_cache.physical_row_indices(
+        indices.ssm_write, KVCacheTensorRole::SSM);
     params.ssm_cache = ssm_cache;
     params.cu_seqlens =
         attn_metadata.q_cu_seq_lens.to(torch::kInt).contiguous();
     params.norm_weight = contiguous_norm_weight;
-    params.num_matrices =
-        compute_num_matrices(attn_metadata.q_seq_lens_vec, local_value_heads);
+    params.num_matrices = num_chunks * local_value_heads;
     std::tie(fused_norm_output, std::ignore, std::ignore) =
         xllm::kernel::mega_gdn_prefill(params);
   } else {
@@ -589,9 +564,47 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
           state_indices.slice(0, start, end).contiguous();
       params.norm_weight = contiguous_norm_weight;
       params.fla_ssm_state_layout = use_fla_ssm_state_layout();
+      if (kv_cache.is_static_shared()) {
+        // MegaGdnDecode uses the same index for Conv and SSM. Shared storage
+        // assigns each role independently, so execute on sequence-local state
+        // and publish each result to its own destination after the operator.
+        const torch::Tensor conv_read = kv_cache.physical_row_indices(
+            params.read_state_indices, KVCacheTensorRole::CONV);
+        const torch::Tensor ssm_read = kv_cache.physical_row_indices(
+            params.read_state_indices, KVCacheTensorRole::SSM);
+        params.conv_state =
+            conv_cache.index_select(0, conv_read.to(torch::kLong));
+        params.ssm_state = ssm_cache.index_select(0, ssm_read.to(torch::kLong));
+        params.read_state_indices =
+            torch::arange(end - start, state_indices.options());
+        params.write_state_indices = params.read_state_indices;
+      }
       torch::Tensor chunk_output;
       std::tie(std::ignore, std::ignore, std::ignore, chunk_output) =
           xllm::kernel::mega_gdn_decode(params);
+      if (kv_cache.is_static_shared()) {
+        const torch::Tensor logical_write = state_indices.slice(0, start, end);
+        std::vector<int64_t> active_positions;
+        active_positions.reserve(end - start);
+        for (int64_t index = start; index < end; ++index) {
+          if (live_slots[index] != kPaddingLinearStateId) {
+            active_positions.emplace_back(index - start);
+          }
+        }
+        const torch::Tensor active =
+            make_cpu_tensor(active_positions).to(device);
+        const torch::Tensor write_ids = logical_write.index_select(0, active);
+        const torch::Tensor conv_write =
+            kv_cache.physical_row_indices(write_ids, KVCacheTensorRole::CONV);
+        const torch::Tensor ssm_write =
+            kv_cache.physical_row_indices(write_ids, KVCacheTensorRole::SSM);
+        conv_cache.index_copy_(0,
+                               conv_write.to(torch::kLong),
+                               params.conv_state.index_select(0, active));
+        ssm_cache.index_copy_(0,
+                              ssm_write.to(torch::kLong),
+                              params.ssm_state.index_select(0, active));
+      }
       chunk_outputs.emplace_back(std::move(chunk_output));
     }
     fused_norm_output = chunk_outputs.size() == 1
@@ -608,7 +621,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   // chunked prefill by the ACL executor, so remove padding per sequence rather
   // than truncating the flattened output (which would retain an earlier row's
   // padding and drop a later row's valid tokens for ragged metadata).
-  if (use_spec_verify) {
+  if (checkpointed_decode) {
     projected_input = reshape_qkvz_unpad(attn_metadata, projected_input);
   }
   CHECK_EQ(projected_input.size(0), original_num_tokens)

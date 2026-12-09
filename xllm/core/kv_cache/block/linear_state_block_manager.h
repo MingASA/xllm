@@ -20,6 +20,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/block/block_manager_impl.h"
+#include "core/kv_cache/layout/recurrent_state_growth_plan.h"
 #include "util/hash_util.h"
 
 namespace xllm {
@@ -44,43 +45,48 @@ class LinearStateBlockManager final : public BlockManagerImpl {
   explicit LinearStateBlockManager(BlockManager::Options options);
   ~LinearStateBlockManager() override = default;
 
-  std::optional<std::vector<Block>> allocate_for_sequence(
+  CacheBlockGrowthRequirements cache_growth_requirements(
+      const Sequence& sequence,
+      const KVCacheState& kv_state,
+      size_t num_tokens) const override;
+
+  std::optional<CacheGrowthReservation> reserve_for_sequence(
       Sequence* seq,
-      KVCacheState& kv_state,
+      const KVCacheState& kv_state,
       size_t num_tokens) override;
 
-  using BlockManagerImpl::allocate;
-  Block allocate() override;
+  void commit_for_sequence(Sequence* seq,
+                           KVCacheState& kv_state,
+                           const CacheGrowthReservation& reserved) override;
 
   std::vector<Block> allocate_shared(
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks = {},
       const MMData& mm_data = MMData(),
-      const Slice<XXH3Key>& block_hashes = {}) override;
-  void cache(const Slice<int32_t>& token_ids,
-             std::vector<Block>& blocks,
-             size_t existed_shared_blocks_num = 0,
-             const MMData& mm_data = MMData(),
-             const Slice<XXH3Key>& block_hashes = {}) override;
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& consumer = {}) override;
+  void cache(
+      const Slice<int32_t>& token_ids,
+      std::vector<Block>& blocks,
+      size_t existed_shared_blocks_num = 0,
+      const MMData& mm_data = MMData(),
+      const Slice<XXH3Key>& block_hashes = {},
+      const std::shared_ptr<PrefixCacheProducer>& producer = {}) override;
   // The pre-hashed cache(const std::vector<Block>&) primitive is reused
   // verbatim for checkpoint insertion, so keep the base version instead of a
   // bespoke one.
   using BlockManagerImpl::cache;
 
  private:
-  // Grants the test peer access to the inherited prefix_cache_ so unit tests
-  // can assert by-hash checkpoint presence/lookup directly, mirroring how KV
-  // unit tests assert against PrefixCache::find / contains. Production never
-  // probes by hash here -- the composite mounts restore sources through
-  // allocate_shared -- so no by-hash probe method is exposed on this leaf.
-  friend class BlockManagerPoolTestPeer;
+  RecurrentStateGrowthPlan plan_state_growth(
+      const Sequence& sequence,
+      const KVCacheState& kv_state) const;
 };
 
 class HostLinearStateBlockManager final : public BlockManagerImpl {
  public:
   explicit HostLinearStateBlockManager(BlockManager::Options options);
 
-  bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
 };
 

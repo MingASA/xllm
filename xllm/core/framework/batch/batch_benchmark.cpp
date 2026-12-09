@@ -13,10 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Hop 4 of the request path: Batch -> LlmForwardInput -> worker -> output.
+// Hop 4 of the request path: Batch -> ForwardInput -> worker -> output.
 //
 // Once the scheduler has built a Batch, LLMEngine::step turns it into a
-// LlmForwardInput (ForwardInputBuilder), serialises that for the remote worker
+// ForwardInput (ForwardInputBuilder), serialises that for the remote worker
 // (packed proto), the worker unpacks it before the H2D copy, and after the
 // model + sampler have run the worker serialises the sampled tokens back
 // (proto::LLMForwardResponse), which the engine turns into a RawForwardOutput
@@ -27,7 +27,7 @@ limitations under the License.
 // the separate batch_factory_benchmark target to measure batch creation without
 // Python or device initialization.
 //
-//   * BM_BlockManagerPool_AllocateRelease - prefix match + block allocation
+//   * BM_KVCacheManager_AllocateRelease - prefix match + block allocation
 //                                           + release for one prompt.
 //   * BM_BatchFactory_CreateLLM - scheduler-side grouping of LLM sequences by
 //                                data-parallel rank.
@@ -38,8 +38,8 @@ limitations under the License.
 //                                            swept over prompt length.
 //   * BM_Batch_PrepareForwardInput_Decode  - ForwardInputBuilder for N decode
 //                                            sequences.
-//   * BM_ForwardInput_ToPackedProto   - engine side: LlmForwardInput -> proto.
-//   * BM_ForwardInput_FromPackedProto - worker side: proto -> LlmForwardInput
+//   * BM_ForwardInput_ToPackedProto   - engine side: ForwardInput -> proto.
+//   * BM_ForwardInput_FromPackedProto - worker side: proto -> ForwardInput
 //                                       (lazy) -> unpacked host tensors.
 //   * BM_ForwardOutput_ToProto        - worker side: sampled tensors -> proto.
 //   * BM_ForwardOutput_FromProto      - engine side: proto -> RawForwardOutput.
@@ -71,7 +71,6 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/worker_model_codec.h"
 #include "core/framework/batch/batch.h"
-#include "core/framework/block/block_manager_pool.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/incremental_decoder.h"
@@ -79,6 +78,7 @@ limitations under the License.
 #include "core/framework/request/stopping_checker.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/kv_cache/block/block.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #if defined(USE_NPU)
 #include "core/platform/npu/startup.h"
 #endif
@@ -94,7 +94,7 @@ namespace {
 // local resolves to the deprecated one. Sinking the value into a non-const
 // parameter first selects the supported overload.
 template <typename T>
-inline BENCHMARK_ALWAYS_INLINE void do_not_optimize(T value) {
+[[gnu::always_inline]] inline void do_not_optimize(T value) {
   benchmark::DoNotOptimize(value);
 }
 
@@ -123,8 +123,8 @@ std::vector<int32_t> next_prompt_tokens(size_t num_tokens) {
 // several times per argument while sizing the run, and tearing down a pool
 // with the prefix cache enabled sleeps for seconds in PrefixCache's
 // destructor; every benchmark releases its blocks, so sharing is safe.
-BlockManagerPool::Options make_block_manager_options() {
-  BlockManagerPool::Options options;
+KVCacheManager::Options make_block_manager_options() {
+  KVCacheManager::Options options;
   options.num_blocks(kNumBlocks)
       .block_size(kBlockSize)
       .max_seqs_per_batch(kMaxSeqsPerBatch)
@@ -132,8 +132,8 @@ BlockManagerPool::Options make_block_manager_options() {
   return options;
 }
 
-BlockManagerPool& shared_block_manager_pool() {
-  static BlockManagerPool pool(make_block_manager_options(), /*dp_size=*/1);
+KVCacheManager& shared_kv_cache_manager() {
+  static KVCacheManager pool(make_block_manager_options(), /*dp_size=*/1);
   return pool;
 }
 
@@ -179,7 +179,7 @@ class SequenceFixture final {
 
 // Allocates KV blocks for the whole prompt the way the scheduler does for a
 // prefill: prefix match first, then fresh blocks for the remainder.
-void allocate_prefill(BlockManagerPool& pool, Sequence& sequence) {
+void allocate_prefill(KVCacheManager& pool, Sequence& sequence) {
   pool.allocate_shared(&sequence);
   const bool allocated = pool.allocate(&sequence);
   CHECK(allocated) << "block manager pool ran out of blocks";
@@ -187,7 +187,7 @@ void allocate_prefill(BlockManagerPool& pool, Sequence& sequence) {
 
 // Moves a prefilled sequence into the decode stage: KV cache covers the prompt
 // and one token has been sampled.
-void advance_to_decode(BlockManagerPool& pool, Sequence& sequence) {
+void advance_to_decode(KVCacheManager& pool, Sequence& sequence) {
   sequence.kv_state().set_kv_cache_tokens_num(sequence.num_prompt_tokens());
   sequence.append_token(Token(/*id=*/1));
   const bool allocated = pool.allocate(&sequence);
@@ -200,7 +200,7 @@ void advance_to_decode(BlockManagerPool& pool, Sequence& sequence) {
 class DecodeBatchFixture final {
  public:
   DecodeBatchFixture(SequenceFixture& sequence_fixture,
-                     BlockManagerPool* pool,
+                     KVCacheManager* pool,
                      size_t batch_size)
       : pool_(pool) {
     sequences_.reserve(batch_size);
@@ -234,14 +234,14 @@ class DecodeBatchFixture final {
   }
 
  private:
-  BlockManagerPool* pool_ = nullptr;
+  KVCacheManager* pool_ = nullptr;
   std::vector<std::unique_ptr<Sequence>> sequences_;
   Batch batch_;
 };
 
-LlmForwardInput build_decode_forward_input(size_t batch_size) {
+ForwardInput build_decode_forward_input(size_t batch_size) {
   SequenceFixture sequence_fixture;
-  BlockManagerPool& pool = shared_block_manager_pool();
+  KVCacheManager& pool = shared_kv_cache_manager();
   DecodeBatchFixture fixture(sequence_fixture, &pool, batch_size);
   ThreadPool thread_pool(kForwardInputThreads);
   return fixture.batch().prepare_forward_input(ModelArgs(), &thread_pool);
@@ -267,10 +267,10 @@ RawForwardOutput make_raw_output(size_t batch_size, bool logprobs) {
 // Scheduler-side block allocation
 // --------------------------------------------------------------------------
 
-void BM_BlockManagerPool_AllocateRelease(benchmark::State& state) {
+void BM_KVCacheManager_AllocateRelease(benchmark::State& state) {
   const size_t num_prompt_tokens = static_cast<size_t>(state.range(0));
   SequenceFixture sequence_fixture;
-  BlockManagerPool& pool = shared_block_manager_pool();
+  KVCacheManager& pool = shared_kv_cache_manager();
 
   for (auto _ : state) {
     state.PauseTiming();
@@ -291,13 +291,13 @@ void BM_BlockManagerPool_AllocateRelease(benchmark::State& state) {
 }
 
 // --------------------------------------------------------------------------
-// Engine side: Batch -> LlmForwardInput -> packed proto
+// Engine side: Batch -> ForwardInput -> packed proto
 // --------------------------------------------------------------------------
 
 void BM_Batch_PrepareForwardInput_Prefill(benchmark::State& state) {
   const size_t num_prompt_tokens = static_cast<size_t>(state.range(0));
   SequenceFixture sequence_fixture;
-  BlockManagerPool& pool = shared_block_manager_pool();
+  KVCacheManager& pool = shared_kv_cache_manager();
   std::unique_ptr<Sequence> sequence =
       sequence_fixture.make_sequence(/*index=*/0, num_prompt_tokens);
   allocate_prefill(pool, *sequence);
@@ -309,7 +309,7 @@ void BM_Batch_PrepareForwardInput_Prefill(benchmark::State& state) {
     // iteration builds the same full prefill.
     sequence->kv_state().set_kv_cache_tokens_num(0);
     Batch batch(sequence.get());
-    LlmForwardInput forward_input =
+    ForwardInput forward_input =
         batch.prepare_forward_input(args, &thread_pool);
     do_not_optimize(forward_input.token_ids.data_ptr());
   }
@@ -322,14 +322,14 @@ void BM_Batch_PrepareForwardInput_Prefill(benchmark::State& state) {
 void BM_Batch_PrepareForwardInput_Decode(benchmark::State& state) {
   const size_t batch_size = static_cast<size_t>(state.range(0));
   SequenceFixture sequence_fixture;
-  BlockManagerPool& pool = shared_block_manager_pool();
+  KVCacheManager& pool = shared_kv_cache_manager();
   DecodeBatchFixture fixture(sequence_fixture, &pool, batch_size);
   ThreadPool thread_pool(kForwardInputThreads);
   const ModelArgs args{};
 
   for (auto _ : state) {
     fixture.rewind_kv_cache();
-    LlmForwardInput forward_input =
+    ForwardInput forward_input =
         fixture.batch().prepare_forward_input(args, &thread_pool);
     do_not_optimize(forward_input.token_ids.data_ptr());
   }
@@ -339,7 +339,7 @@ void BM_Batch_PrepareForwardInput_Decode(benchmark::State& state) {
 
 void BM_ForwardInput_ToPackedProto(benchmark::State& state) {
   const size_t batch_size = static_cast<size_t>(state.range(0));
-  const LlmForwardInput forward_input = build_decode_forward_input(batch_size);
+  const ForwardInput forward_input = build_decode_forward_input(batch_size);
   proto::PackedForwardInput packed_input;
 
   for (auto _ : state) {
@@ -353,30 +353,25 @@ void BM_ForwardInput_ToPackedProto(benchmark::State& state) {
 }
 
 // --------------------------------------------------------------------------
-// Worker side: packed proto -> LlmForwardInput (host tensors)
+// Worker side: packed proto -> ForwardInput (host tensors)
 // --------------------------------------------------------------------------
 
 void BM_ForwardInput_FromPackedProto(benchmark::State& state) {
   const size_t batch_size = static_cast<size_t>(state.range(0));
-  const LlmForwardInput forward_input = build_decode_forward_input(batch_size);
+  const ForwardInput forward_input = build_decode_forward_input(batch_size);
   proto::PackedForwardInput packed_input;
   CHECK(forward_input.to_packed_proto(&packed_input));
-  const torch::Device cpu(torch::kCPU);
 
   for (auto _ : state) {
-    // WorkerService::ExecuteLLMModel: proto -> lazily unpacked LlmForwardInput
+    // WorkerService::ExecuteLLMModel: proto -> lazily unpacked ForwardInput
     // ...
-    LlmForwardInput lazy_input;
+    ForwardInput lazy_input;
     CHECK(lazy_input.from_packed_proto(packed_input));
     // ... which the worker materialises into individual host tensors before
     // the (device-only, not benchmarked) H2D copy.
-    LlmForwardInput unpacked_input;
-    const bool ok = detail::unpack_from_input_host_buffer(
-        lazy_input,
-        cpu,
-        torch::kFloat32,
-        unpacked_input,
-        /*materialize_device_buffer=*/false);
+    ForwardInput unpacked_input;
+    const bool ok =
+        detail::unpack_from_input_host_buffer(lazy_input, unpacked_input);
     do_not_optimize(ok);
     do_not_optimize(unpacked_input.token_ids.data_ptr());
   }
@@ -444,7 +439,7 @@ void BM_Batch_ProcessSampleOutput(benchmark::State& state) {
   const bool logprobs = state.range(1) != 0;
   const RawForwardOutput raw_output = make_raw_output(batch_size, logprobs);
   SequenceFixture sequence_fixture(logprobs);
-  BlockManagerPool& pool = shared_block_manager_pool();
+  KVCacheManager& pool = shared_kv_cache_manager();
   ThreadPool thread_pool(kForwardInputThreads);
   const ModelArgs args{};
 
@@ -470,7 +465,7 @@ void BM_Batch_ProcessSampleOutput(benchmark::State& state) {
 }
 
 // Prompt length in tokens.
-BENCHMARK(BM_BlockManagerPool_AllocateRelease)
+BENCHMARK(BM_KVCacheManager_AllocateRelease)
     ->RangeMultiplier(8)
     ->Range(128, 128 << 10)
     ->Unit(benchmark::kMicrosecond);

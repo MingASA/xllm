@@ -19,23 +19,10 @@ limitations under the License.
 
 namespace xllm {
 
-class ProcessGroup;
-
 namespace layer {
 
-struct DcpAttentionResult {
-  torch::Tensor output;
-  torch::Tensor lse;
-};
-
-DcpAttentionResult merge_dcp_attention_shards(
-    const torch::Tensor& partial_outputs,
-    const torch::Tensor& partial_lse);
-
-DcpAttentionResult all_gather_and_merge_dcp_attention(
-    const torch::Tensor& local_output,
-    const torch::Tensor& local_lse,
-    ProcessGroup& dcp_group);
+torch::Tensor merge_dcp_attention_shards(const torch::Tensor& partial_outputs,
+                                         const torch::Tensor& partial_lse);
 
 }  // namespace layer
 }  // namespace xllm

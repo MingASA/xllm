@@ -26,7 +26,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/config/service_config.h"
-#include "runtime/vlm_forward_params.h"
+#include "runtime/forward_params.h"
 
 namespace xllm {
 
@@ -65,6 +65,10 @@ bool RemoteWorker::wait_for_server_ready(const std::string& server_address) {
   }
 
   return true;
+}
+
+void RemoteWorker::get_store_key_layout(proto::StoreKeyLayout* layout) {
+  transport_->get_store_key_layout(layout);
 }
 
 void RemoteWorker::get_cache_info(uint64_t& cluster_id,
@@ -117,7 +121,7 @@ RemoteWorker::estimate_kv_cache_capacity_async() {
 
 folly::SemiFuture<std::optional<RawForwardOutput>>
 RemoteWorker::step_remote_async(
-    const LlmForwardInput& input,
+    const ForwardInput& input,
     std::shared_ptr<ForwardInputEncoding> encoding) {
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
@@ -125,7 +129,11 @@ RemoteWorker::step_remote_async(
                         input = input.clone(),
                         encoding = std::move(encoding),
                         promise = std::move(promise)]() mutable {
-    transport_->execute_llm_model_async(input, promise, encoding.get());
+    if (input.has_multimodal()) {
+      transport_->execute_vlm_model_async(input, promise, encoding.get());
+    } else {
+      transport_->execute_llm_model_async(input, promise, encoding.get());
+    }
   });
   return future;
 }
@@ -138,21 +146,6 @@ RemoteWorker::step_remote_async(const DiTForwardInput& input) {
       [this, input = input, promise = std::move(promise)]() mutable {
         transport_->execute_dit_model_async(input, promise);
       });
-  return future;
-}
-
-folly::SemiFuture<std::optional<RawForwardOutput>>
-RemoteWorker::step_remote_async(
-    const VlmForwardInput& input,
-    std::shared_ptr<ForwardInputEncoding> encoding) {
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-  auto future = promise.getSemiFuture();
-  threadpool_.schedule([this,
-                        input = input.clone(),
-                        encoding = std::move(encoding),
-                        promise = std::move(promise)]() mutable {
-    transport_->execute_vlm_model_async(input, promise, encoding.get());
-  });
   return future;
 }
 
@@ -220,26 +213,47 @@ folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
     const std::vector<BlockTransferInfo>& block_transfer_info) {
   folly::Promise<uint32_t> promise;
   auto future = promise.getSemiFuture();
-  copy_threadpool_.schedule([this,
-                             block_transfer_info = block_transfer_info,
-                             promise = std::move(promise)]() mutable {
+  auto& executor =
+      !block_transfer_info.empty() &&
+              block_transfer_info.front().transfer_type == TransferType::H2G
+          ? store_threadpool_
+          : copy_threadpool_;
+  executor.schedule([this,
+                     block_transfer_info = block_transfer_info,
+                     promise = std::move(promise)]() mutable {
     transport_->transfer_kv_blocks(block_transfer_info, promise);
   });
   return future;
 }
 
-folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
+folly::SemiFuture<bool> RemoteWorker::wait_for_host_writeback(
+    uint64_t batch_id) {
+  folly::Promise<bool> promise;
+  auto future = promise.getSemiFuture();
+  copy_threadpool_.schedule(
+      [this, batch_id, promise = std::move(promise)]() mutable {
+        promise.setValue(transport_->wait_for_kv_blocks_transfer(
+            batch_id, /*writeback=*/true));
+      });
+  return future;
+}
+
+HostRestoreReceipt RemoteWorker::transfer_kv_blocks(
     const uint64_t batch_id,
     const std::vector<BlockTransferInfo>& block_transfer_info) {
+  folly::Promise<folly::Unit> accepted;
+  auto registration = accepted.getSemiFuture();
   folly::Promise<uint32_t> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this,
                         batch_id = batch_id,
                         block_transfer_info = block_transfer_info,
+                        accepted = std::move(accepted),
                         promise = std::move(promise)]() mutable {
     // Registration must finish before this queue can submit the matching
     // forward. Device completion waits independently to preserve overlap.
     transport_->transfer_kv_blocks(batch_id, block_transfer_info);
+    accepted.setValue(folly::unit);
     const uint32_t block_count =
         static_cast<uint32_t>(block_transfer_info.size());
     copy_threadpool_.schedule([this,
@@ -252,14 +266,14 @@ folly::SemiFuture<uint32_t> RemoteWorker::transfer_kv_blocks(
       promise.setValue(block_count);
     });
   });
-  return future;
+  return {std::move(registration), std::move(future)};
 }
 
 void RemoteWorker::prefetch_from_storage(
     const std::shared_ptr<const StoragePrefetchRequest>& request,
     std::shared_ptr<PrefetchResult> result,
     size_t worker_index) {
-  copy_threadpool_.schedule(
+  store_threadpool_.schedule(
       [this, request, result = std::move(result), worker_index]() mutable {
         transport_->prefetch_from_storage(
             *request, std::move(result), worker_index);

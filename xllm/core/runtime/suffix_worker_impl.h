@@ -25,21 +25,23 @@ namespace xllm {
 // Suffix-based speculative decoding worker.
 // Uses a suffix tree cache to generate draft tokens from previously seen
 // patterns, without requiring a separate draft model.
-class SuffixWorkerImpl : public SpeculativeWorkerImpl<LlmForwardInput> {
+class SuffixWorkerImpl : public SpeculativeWorkerImpl {
  public:
   SuffixWorkerImpl(const ParallelArgs& parallel_args,
                    const torch::Device& device,
-                   const runtime::Options& options);
+                   const runtime::Options& options,
+                   WorkerType worker_type = WorkerType::LLM);
 
   ~SuffixWorkerImpl() override = default;
 
  protected:
-  std::optional<ForwardOutput> step_prefill(
-      const LlmForwardInput& input) override;
-  std::optional<ForwardOutput> step_decode(
-      const LlmForwardInput& inputs) override;
-  std::optional<ForwardOutput> step_empty(
-      const LlmForwardInput& inputs) override;
+  bool prepare_model_decode_continuation(
+      ForwardInput& inputs,
+      const ForwardOutput& prior_output) override;
+
+  std::optional<ForwardOutput> step_prefill(const ForwardInput& input) override;
+  std::optional<ForwardOutput> step_decode(const ForwardInput& inputs) override;
+  std::optional<ForwardOutput> step_empty(const ForwardInput& inputs) override;
 
  private:
   SuffixDecodingCache suffix_cache_;

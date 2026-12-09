@@ -29,8 +29,7 @@ limitations under the License.
 #include "core/common/extension_registry.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/storage/kv_cache.h"
-#include "core/platform/platform.h"
-#include "framework/model/model_params_view.h"
+#include "framework/model/model_params.h"
 #include "framework/state_dict/state_dict.h"
 #include "runtime/dflash2_worker_impl.h"
 #include "runtime/dflash_worker_impl.h"
@@ -39,11 +38,11 @@ limitations under the License.
 #include "runtime/eagle3_worker_impl.h"
 #include "runtime/embed_vlm_worker_impl.h"
 #include "runtime/embed_worker_impl.h"
+#include "runtime/forward_params.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/mm_embed_vlm_worker_impl.h"
 #include "runtime/mtp_worker_impl.h"
 #include "runtime/suffix_worker_impl.h"
-#include "runtime/vlm_forward_params.h"
 #include "runtime/vlm_worker_impl.h"
 #include "util/timer.h"
 
@@ -56,36 +55,22 @@ Worker::Worker(const ParallelArgs& parallel_args,
   CHECK(extension_impl.empty() ||
         ExtensionRegistry::get_instance().has_implementation(extension_impl))
       << "Unknown extension implementation: " << extension_impl;
-  if (options.enable_speculative_decode()) {
+  if (options.num_speculative_tokens() > 0) {
     const std::string& algorithm = options.speculative_algorithm();
     LOG(INFO) << "Speculative decode is enabled, algorithm: " << algorithm;
     if (SpeculativeConfig::is_eagle3_algorithm(algorithm)) {
-      if (worker_type == WorkerType::VLM) {
-        impl_ = new Eagle3WorkerImpl<VlmForwardInput>(
-            parallel_args, device, options, worker_type);
-      } else {
-        impl_ = new Eagle3WorkerImpl<LlmForwardInput>(
-            parallel_args, device, options, worker_type);
-      }
+      impl_ = new Eagle3WorkerImpl(parallel_args, device, options, worker_type);
     } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
-      impl_ = new DFlashWorkerImpl(parallel_args, device, options);
+      impl_ = new DFlashWorkerImpl(parallel_args, device, options, worker_type);
     } else if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
-#if !defined(USE_NPU)
-      LOG(FATAL) << "DFlash2 speculative decoding is only supported on NPU.";
-#endif
-      impl_ = new DFlash2WorkerImpl(parallel_args, device, options);
+      impl_ =
+          new DFlash2WorkerImpl(parallel_args, device, options, worker_type);
     } else if (SpeculativeConfig::is_dspark_algorithm(algorithm)) {
-      impl_ = new DSparkWorkerImpl(parallel_args, device, options);
+      impl_ = new DSparkWorkerImpl(parallel_args, device, options, worker_type);
     } else if (SpeculativeConfig::is_suffix_algorithm(algorithm)) {
-      impl_ = new SuffixWorkerImpl(parallel_args, device, options);
+      impl_ = new SuffixWorkerImpl(parallel_args, device, options, worker_type);
     } else if (SpeculativeConfig::is_mtp_algorithm(algorithm)) {
-      if (worker_type == WorkerType::VLM) {
-        impl_ = new MTPWorkerImpl<VlmForwardInput>(
-            parallel_args, device, options, worker_type);
-      } else {
-        impl_ = new MTPWorkerImpl<LlmForwardInput>(
-            parallel_args, device, options, worker_type);
-      }
+      impl_ = new MTPWorkerImpl(parallel_args, device, options, worker_type);
     } else {
       LOG(FATAL) << "Unsupported speculative decoding algorithm: " << algorithm;
     }
@@ -137,6 +122,10 @@ bool Worker::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
   return impl_->allocate_kv_cache(kv_cache_shape);
 }
 
+void Worker::get_store_key_layout(proto::StoreKeyLayout* layout) {
+  impl_->get_hierarchy_kv_transfer()->get_store_key_layout(layout);
+}
+
 void Worker::get_cache_info(uint64_t& cluster_id,
                             std::string& addr,
                             uint16_t& port) {
@@ -167,21 +156,9 @@ std::tuple<int64_t, int64_t> Worker::estimate_kv_cache_capacity() {
   return impl_->estimate_kv_cache_capacity();
 }
 
-std::optional<ForwardOutput> Worker::step(const VlmForwardInput& inputs) {
-  return impl_->step(inputs);
-}
-
 folly::SemiFuture<std::optional<ForwardOutput>> Worker::step_async(
-    const VlmForwardInput& inputs) {
+    const ForwardInput& inputs) {
   return impl_->step_async(inputs);
-}
-
-std::optional<ForwardOutput> Worker::step(const LlmForwardInput& inputs) {
-  return impl_->step(inputs);
-}
-
-std::optional<ForwardOutput> Worker::step(const DiTForwardInput& inputs) {
-  return impl_->step(inputs);
 }
 
 folly::SemiFuture<std::optional<ForwardOutput>> Worker::step_async(
@@ -194,11 +171,6 @@ const bool Worker::is_driver() { return impl_->is_driver(); }
 folly::SemiFuture<std::tuple<int64_t, int64_t>>
 Worker::estimate_kv_cache_capacity_async() {
   return impl_->estimate_kv_cache_capacity_async();
-}
-
-folly::SemiFuture<std::optional<ForwardOutput>> Worker::step_async(
-    const LlmForwardInput& inputs) {
-  return impl_->step_async(inputs);
 }
 
 folly::SemiFuture<folly::Unit> Worker::process_group_test_async() {
@@ -237,8 +209,8 @@ uint32_t Worker::transfer_kv_blocks(
   return impl_->transfer_kv_blocks(batch_id, block_transfer_info);
 }
 
-bool Worker::wait_for_kv_blocks_transfer(uint64_t batch_id) {
-  return impl_->wait_for_kv_blocks_transfer(batch_id);
+bool Worker::wait_for_kv_blocks_transfer(uint64_t batch_id, bool writeback) {
+  return impl_->wait_for_kv_blocks_transfer(batch_id, writeback);
 }
 
 uint32_t Worker::transfer_kv_blocks(
@@ -247,7 +219,7 @@ uint32_t Worker::transfer_kv_blocks(
   return impl_->transfer_kv_blocks(batch_id, block_transfer_info);
 }
 
-std::vector<uint8_t> Worker::prefetch_kv_blocks(
+StoreKeyHits Worker::prefetch_kv_blocks(
     Slice<BlockTransferInfo>& block_transfer_info) {
   return impl_->prefetch_kv_blocks(block_transfer_info);
 }

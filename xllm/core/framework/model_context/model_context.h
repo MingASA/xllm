@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -27,6 +28,13 @@ limitations under the License.
 namespace xllm {
 
 class ModelStreamRegistry;
+
+// Full batch capacities for model buffers and communication resources. Worker
+// startup supplies effective limits; standalone contexts keep legacy defaults.
+struct ModelBatchLimits {
+  int32_t max_tokens_per_batch = 10240;
+  int32_t max_seqs_per_batch = 200;
+};
 
 // Internal optimization configuration.
 // This struct holds all optimization techniques that are automatically
@@ -54,7 +62,12 @@ class ModelContext {
                const ModelArgs& model_args,
                const QuantArgs& quant_args,
                const torch::TensorOptions& tensor_options,
-               int32_t num_speculative_tokens = 0);
+               int32_t num_speculative_tokens = 0,
+               bool enable_chunked_prefill = true,
+               ModelBatchLimits batch_limits = {},
+               bool enable_fia_decode = false,
+               bool is_draft_engine = false,
+               std::string speculative_algorithm = {});
 
   const ModelArgs& get_model_args() const { return model_args_; }
 
@@ -82,7 +95,27 @@ class ModelContext {
     flash_comm1_options_ = options;
   }
 
+  int32_t num_decode_tokens_per_req() const;
+
   int32_t num_speculative_tokens() const { return num_speculative_tokens_; }
+
+  const std::string& speculative_algorithm() const {
+    return speculative_algorithm_;
+  }
+
+  bool is_draft_engine() const { return is_draft_engine_; }
+
+  bool enable_chunked_prefill() const { return enable_chunked_prefill_; }
+
+  bool enable_fia_decode() const { return enable_fia_decode_; }
+
+  bool enable_dsa_multi_stream() const { return enable_dsa_multi_stream_; }
+
+  void set_enable_dsa_multi_stream(bool enabled) {
+    enable_dsa_multi_stream_ = enabled;
+  }
+
+  const ModelBatchLimits& batch_limits() const { return batch_limits_; }
 
   ModelContext with_parallel_args(const ParallelArgs& parallel_args) const;
 
@@ -94,6 +127,11 @@ class ModelContext {
 
   const std::string& get_model_id() const { return model_id_; }
   void set_model_id(const std::string& model_id) { model_id_ = model_id; }
+
+  const std::string& get_model_path() const { return model_path_; }
+  void set_model_path(std::string model_path) {
+    model_path_ = std::move(model_path);
+  }
 
   const std::string& get_model_impl() const { return model_impl_; }
   void set_model_impl(const std::string& model_impl) {
@@ -112,10 +150,17 @@ class ModelContext {
 
   std::string
       model_id_;  // Model identifier for VirtualMemory multi-model support
+  std::string model_path_;
   std::string model_impl_;
   std::string extension_impl_;
   ModelArgs model_args_;
   int32_t num_speculative_tokens_ = 0;
+  std::string speculative_algorithm_;
+  bool is_draft_engine_ = false;
+  bool enable_chunked_prefill_ = true;
+  bool enable_fia_decode_ = false;
+  bool enable_dsa_multi_stream_ = false;
+  ModelBatchLimits batch_limits_;
   QuantArgs quant_args_;
   ParallelArgs parallel_args_;
   torch::TensorOptions tensor_options_;

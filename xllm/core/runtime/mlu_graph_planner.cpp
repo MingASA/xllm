@@ -29,52 +29,32 @@ limitations under the License.
 #include "core/common/constants.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/seq_lens.h"
+#include "core/util/utils.h"
 #include "runtime/decode_graph_bucket.h"
 
 namespace {
 using xllm::mlu::get_block_capacity;
 using xllm::mlu::GraphLayout;
 
-uint32_t get_bucket_num_tokens(uint32_t num_tokens,
-                               const xllm::runtime::Options& options) {
-  return static_cast<uint32_t>(xllm::runtime::get_decode_graph_token_bucket(
-      num_tokens, options.enable_graph_mode_decode_no_padding()));
-}
-
-uint32_t align_tokens(uint32_t tokens, uint32_t align) {
-  uint32_t rem = tokens % align;
-  return rem == 0 ? tokens : tokens + align - rem;
-}
-
-bool has_zero_tokens(const std::vector<int32_t>& dp_token_nums) {
-  return std::any_of(dp_token_nums.begin(),
-                     dp_token_nums.end(),
-                     [](int32_t token_num) { return token_num == 0; });
-}
-
-bool dp_tokens_equal(const std::vector<int32_t>& dp_token_nums) {
-  return dp_token_nums.empty() ||
-         std::all_of(
-             dp_token_nums.begin(),
-             dp_token_nums.end(),
-             [first_token_num = dp_token_nums.front()](int32_t token_num) {
-               return token_num == first_token_num;
-             });
+int64_t get_bucket_num_tokens(int64_t num_tokens,
+                              const xllm::runtime::Options& options) {
+  return xllm::runtime::get_decode_graph_token_bucket(
+      num_tokens, options.enable_graph_mode_decode_no_padding());
 }
 
 bool allows_graph_mode(const xllm::runtime::Options& options,
-                       const xllm::MtpModelCapabilities& capabilities,
-                       const xllm::ModelParamsView& params) {
+                       xllm::mlu::GraphContextPolicy context_policy,
+                       const xllm::ModelParams& params) {
   if (!params.meta.batch_forward_type.is_decode()) {
     return false;
   }
   if (options.is_draft_engine()) {
     return true;
   }
-  if (options.enable_speculative_decode() &&
+  if (options.num_speculative_tokens() > 0 &&
       xllm::SpeculativeConfig::is_mtp_algorithm(
           options.speculative_algorithm()) &&
-      capabilities.supports_grouped_graph) {
+      context_policy != xllm::mlu::GraphContextPolicy::MAX_CONTEXT) {
     return params.meta.q_max_seq_len > 1;
   }
   return params.meta.q_max_seq_len <= 1;
@@ -90,29 +70,28 @@ uint32_t get_tp_size(const xllm::runtime::Options& options) {
   return static_cast<uint32_t>(world_size / dp_size);
 }
 
-uint32_t get_graph_dp_tokens(int64_t actual_tokens,
-                             const std::vector<int32_t>& token_nums,
-                             const xllm::runtime::Options& options) {
+int64_t get_graph_dp_tokens(int64_t actual_tokens,
+                            const std::vector<int32_t>& token_nums,
+                            const xllm::runtime::Options& options) {
   if (token_nums.size() <= 1) {
-    return get_bucket_num_tokens(static_cast<uint32_t>(actual_tokens), options);
+    return get_bucket_num_tokens(actual_tokens, options);
   }
-  const auto max_token_num =
+  const int32_t max_token_num =
       *std::max_element(token_nums.begin(), token_nums.end());
   const uint32_t tp_size = get_tp_size(options);
-  return align_tokens(
-      std::max(
-          get_bucket_num_tokens(static_cast<uint32_t>(max_token_num), options),
-          tp_size),
+  return xllm::util::align_up(
+      std::max<int64_t>(get_bucket_num_tokens(max_token_num, options), tp_size),
       tp_size);
 }
 
 bool supports_ordinary_graph(const xllm::runtime::Options& options,
-                             const xllm::ModelParamsView& params) {
+                             const xllm::ModelParams& params) {
+  const auto& token_nums = params.parallel.dp_global_token_nums;
   if (options.is_draft_engine() ||
-      has_zero_tokens(params.parallel.dp_global_token_nums)) {
+      std::find(token_nums.begin(), token_nums.end(), /*value=*/0) !=
+          token_nums.end()) {
     return false;
   }
-  const auto& token_nums = params.parallel.dp_global_token_nums;
   const auto& decode_flags = params.parallel.dp_is_decode;
   if (options.dp_size() > 1 &&
       token_nums.size() != static_cast<std::size_t>(options.dp_size())) {
@@ -127,23 +106,25 @@ bool supports_ordinary_graph(const xllm::runtime::Options& options,
 }
 
 bool supports_grouped_graph(const xllm::runtime::Options& options,
-                            const xllm::ModelParamsView& params) {
+                            const xllm::ModelParams& params) {
   if (options.cp_size() > 1 || params.meta.q_max_seq_len <= 0 ||
       params.meta.num_sequences <= 0 || params.prefill_without_cache) {
     return false;
   }
-  if (!dp_tokens_equal(params.parallel.dp_global_token_nums) ||
-      has_zero_tokens(params.parallel.dp_global_token_nums)) {
+  const auto& token_nums = params.parallel.dp_global_token_nums;
+  if (!token_nums.empty() &&
+      (token_nums.front() == 0 ||
+       std::adjacent_find(token_nums.begin(),
+                          token_nums.end(),
+                          std::not_equal_to<int32_t>()) != token_nums.end())) {
     return false;
   }
+  const auto& decode_flags = params.parallel.dp_is_decode;
   if (options.dp_size() > 1 &&
-      (params.parallel.dp_global_token_nums.size() !=
-           static_cast<std::size_t>(options.dp_size()) ||
-       params.parallel.dp_is_decode.size() !=
-           params.parallel.dp_global_token_nums.size() ||
-       std::find(params.parallel.dp_is_decode.begin(),
-                 params.parallel.dp_is_decode.end(),
-                 0) != params.parallel.dp_is_decode.end())) {
+      (token_nums.size() != static_cast<std::size_t>(options.dp_size()) ||
+       decode_flags.size() != token_nums.size() ||
+       std::find(decode_flags.begin(), decode_flags.end(), /*value=*/0) !=
+           decode_flags.end())) {
     return false;
   }
   return params.attention.device.block_tables.defined() &&
@@ -152,7 +133,7 @@ bool supports_grouped_graph(const xllm::runtime::Options& options,
          params.attention.device.new_cache_slots.defined();
 }
 
-bool supports_graph_history(const xllm::ModelParamsView& params,
+bool supports_graph_history(const xllm::ModelParams& params,
                             int64_t graph_max_kv_seq_len,
                             int32_t block_size) {
   if (!params.attention.device.block_tables.defined()) {
@@ -169,7 +150,7 @@ bool supports_graph_history(const xllm::ModelParamsView& params,
 
 std::optional<GraphLayout> get_graph_layout(
     int64_t tokens,
-    const xllm::ModelParamsView& params,
+    const xllm::ModelParams& params,
     const xllm::runtime::Options& options,
     bool grouped,
     bool state_required) {
@@ -183,14 +164,6 @@ std::optional<GraphLayout> get_graph_layout(
   if (tokens_per_request <= 0 || tokens % tokens_per_request != 0) {
     return std::nullopt;
   }
-  const int64_t bucket_units =
-      grouped ? get_bucket_num_tokens(
-                    static_cast<uint32_t>(tokens / tokens_per_request), options)
-              : get_graph_dp_tokens(
-                    tokens, params.parallel.dp_global_token_nums, options);
-  const int64_t tp = grouped && params.parallel.dp_global_token_nums.size() > 1
-                         ? get_tp_size(options)
-                         : 1;
   GraphLayout layout;
   layout.tokens_per_request = tokens_per_request;
   layout.attention_row_query_len = q_seq_lens.front();
@@ -216,44 +189,44 @@ std::optional<GraphLayout> get_graph_layout(
            }))) {
     return std::nullopt;
   }
+  const auto& state_ids = params.embedding.linear_state_ids;
+  if (grouped && (((state_required || !state_ids.empty()) &&
+                   static_cast<int64_t>(state_ids.size()) != layout.num_reqs) ||
+                  (layout.attention_row_query_len > 1 &&
+                   params.num_accepted_tokens.defined() &&
+                   params.num_accepted_tokens.numel() != layout.num_reqs))) {
+    return std::nullopt;
+  }
+  const auto& attention = params.attention.device;
+  const int64_t num_attention_sequences =
+      static_cast<int64_t>(q_seq_lens.size());
+  if (grouped &&
+      (attention.q_seq_lens.numel() != num_attention_sequences ||
+       attention.kv_seq_lens.numel() != num_attention_sequences ||
+       attention.block_tables.size(/*dim=*/0) != num_attention_sequences ||
+       attention.new_cache_slots.numel() != tokens ||
+       (params.embedding.linear_state_indices.defined() &&
+        params.embedding.linear_state_indices.numel() != layout.num_reqs))) {
+    return std::nullopt;
+  }
   if (grouped) {
+    const int64_t bucket_requests =
+        get_bucket_num_tokens(layout.num_reqs, options);
+    const int64_t tp = params.parallel.dp_global_token_nums.size() > 1
+                           ? get_tp_size(options)
+                           : 1;
     const int64_t alignment = tp / std::gcd(tp, tokens_per_request);
-    layout.padded_num_reqs =
-        ((std::max(layout.num_reqs, bucket_units) + alignment - 1) /
-         alignment) *
-        alignment;
+    layout.padded_num_reqs = xllm::util::align_up(bucket_requests, alignment);
     layout.padded_num_tokens = layout.padded_num_reqs * tokens_per_request;
     layout.cache_pad_slot = xllm::kPadSlotId;
   } else {
-    layout.padded_num_tokens = bucket_units;
+    layout.padded_num_tokens = get_graph_dp_tokens(
+        tokens, params.parallel.dp_global_token_nums, options);
     if (layout.padded_num_tokens < tokens ||
         layout.padded_num_tokens % tokens_per_request != 0) {
       return std::nullopt;
     }
     layout.padded_num_reqs = layout.padded_num_tokens / tokens_per_request;
-  }
-  if (grouped &&
-      ((state_required && params.embedding.linear_state_ids.empty()) ||
-       (!params.embedding.linear_state_ids.empty() &&
-        params.embedding.linear_state_ids.size() !=
-            static_cast<std::size_t>(layout.num_reqs)) ||
-       (!options.is_draft_engine() && params.meta.q_max_seq_len > 1 &&
-        (!params.num_accepted_tokens.defined() ||
-         params.num_accepted_tokens.numel() != layout.num_reqs)))) {
-    return std::nullopt;
-  }
-  const auto& attention = params.attention.device;
-  if (grouped &&
-      (attention.q_seq_lens.numel() !=
-           static_cast<int64_t>(q_seq_lens.size()) ||
-       attention.kv_seq_lens.numel() !=
-           static_cast<int64_t>(q_seq_lens.size()) ||
-       attention.block_tables.size(0) !=
-           tokens / layout.attention_row_query_len ||
-       attention.new_cache_slots.numel() != tokens ||
-       (params.embedding.linear_state_indices.defined() &&
-        params.embedding.linear_state_indices.numel() != layout.num_reqs))) {
-    return std::nullopt;
   }
   return layout;
 }
@@ -263,7 +236,6 @@ std::optional<GraphLayout> get_graph_layout(
 namespace xllm::mlu {
 
 int64_t get_block_capacity(int64_t max_kv_seq_len, int32_t block_size) {
-  CHECK_GT(block_size, 0);
   return (max_kv_seq_len + block_size - 1) / block_size;
 }
 
@@ -286,17 +258,17 @@ std::size_t GraphKeyHash::operator()(const GraphKey& key) const {
 }
 
 int64_t get_graph_token_capacity(const runtime::Options& options,
-                                 const MtpModelCapabilities& capabilities) {
+                                 GraphContextPolicy context_policy) {
   int64_t width =
       options.is_draft_engine() ? 1 : options.num_speculative_tokens() + 1;
   const int64_t max_requests =
       std::max<int64_t>(options.max_seqs_per_batch(), 1);
-  int64_t capacity = get_bucket_num_tokens(
-      static_cast<uint32_t>(max_requests * width), options);
   const uint32_t tp_size = get_tp_size(options);
-  capacity = align_tokens(
-      static_cast<uint32_t>(std::max<int64_t>(capacity, tp_size)), tp_size);
-  if (!capabilities.supports_grouped_graph) {
+  int64_t capacity = util::align_up(
+      std::max<int64_t>(get_bucket_num_tokens(max_requests * width, options),
+                        tp_size),
+      tp_size);
+  if (context_policy == GraphContextPolicy::MAX_CONTEXT) {
     return capacity;
   }
   width = options.num_speculative_tokens() + 1;
@@ -304,28 +276,32 @@ int64_t get_graph_token_capacity(const runtime::Options& options,
       !SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm())) {
     width = 1;
   }
-  const uint32_t requests =
-      get_bucket_num_tokens(static_cast<uint32_t>(max_requests), options);
+  const int64_t requests = get_bucket_num_tokens(max_requests, options);
   for (uint32_t span = 1; span <= static_cast<uint32_t>(width); ++span) {
     const uint32_t alignment = tp_size / std::gcd(tp_size, span);
-    capacity =
-        std::max<int64_t>(capacity, align_tokens(requests, alignment) * span);
+    capacity = std::max(capacity, util::align_up(requests, alignment) * span);
   }
   return capacity;
 }
 
 MluGraphPlanner::MluGraphPlanner(GraphPlannerConfig config)
-    : config_(std::move(config)) {}
+    : config_(std::move(config)),
+      max_tokens_(std::min<int64_t>(
+          std::max<int64_t>(config_.options.max_tokens_for_graph_mode(),
+                            config_.options.max_seqs_per_batch()),
+          get_graph_token_capacity(config_.options, config_.context_policy_))) {
+}
 
 GraphDecision MluGraphPlanner::plan(int64_t tokens,
-                                    const ModelParamsView& params) const {
+                                    const ModelParams& params) const {
   const runtime::Options& options = config_.options;
-  if (!allows_graph_mode(options, config_.capabilities, params)) {
+  if (!allows_graph_mode(options, config_.context_policy_, params)) {
     return EagerReason::NON_DECODE;
   }
-  const bool grouped = config_.capabilities.supports_grouped_graph &&
-                       (config_.state_required || options.is_draft_engine() ||
-                        params.meta.q_max_seq_len > 1);
+  const bool grouped =
+      config_.context_policy_ != GraphContextPolicy::MAX_CONTEXT &&
+      (config_.state_required || options.is_draft_engine() ||
+       params.meta.q_max_seq_len > 1);
   if (params.mtp_topk_state != nullptr ||
       (grouped ? !supports_grouped_graph(options, params)
                : !supports_ordinary_graph(options, params))) {
@@ -336,11 +312,10 @@ GraphDecision MluGraphPlanner::plan(int64_t tokens,
   if (!layout) {
     return EagerReason::INVALID_LAYOUT;
   }
-  if (layout->padded_num_tokens > config_.max_tokens) {
+  if (layout->padded_num_tokens > max_tokens_) {
     return EagerReason::TOKEN_LIMIT;
   }
-  if (config_.capabilities.graph_context_policy ==
-      GraphContextPolicy::QWEN_FULL_ATTENTION) {
+  if (config_.context_policy_ == GraphContextPolicy::QWEN_FULL_ATTENTION) {
     layout->cache_pad_slot = xllm::kPadSlotId;
   }
   const int64_t capacity = params.attention.device.block_tables.defined()
@@ -362,7 +337,7 @@ GraphDecision MluGraphPlanner::plan(int64_t tokens,
   }
   const int64_t main_columns =
       capacity > 0 ? get_block_capacity(capacity, options.block_size()) +
-                         (config_.capabilities.graph_context_policy ==
+                         (config_.context_policy_ ==
                                   GraphContextPolicy::QWEN_FULL_ATTENTION
                               ? 1
                               : 0)

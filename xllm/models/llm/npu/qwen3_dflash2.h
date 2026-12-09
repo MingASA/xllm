@@ -137,14 +137,14 @@ class DFlash2Qwen3DecoderLayerImpl final : public layer::Qwen3DecoderLayerImpl {
         layer::DFlash2GroupedConv(args.hidden_size(),
                                   args.dflash2_conv_kernel_size(),
                                   args.dflash2_conv_group_size(),
-                                  context.num_speculative_tokens(),
+                                  context.num_decode_tokens_per_req(),
                                   options));
     mlp_conv_ = register_module(
         /*name=*/"mlp_conv",
         layer::DFlash2GroupedConv(args.hidden_size(),
                                   args.dflash2_conv_kernel_size(),
                                   args.dflash2_conv_group_size(),
-                                  context.num_speculative_tokens(),
+                                  context.num_decode_tokens_per_req(),
                                   options));
   }
 
@@ -210,8 +210,7 @@ class DFlash2Qwen3ModelImpl final
  public:
   explicit DFlash2Qwen3ModelImpl(const ModelContext& context)
       : Base(context.get_model_args()),
-        parallel_args_(context.get_parallel_args()),
-        num_speculative_tokens_(context.num_speculative_tokens()) {
+        parallel_args_(context.get_parallel_args()) {
     const ModelArgs& args = context.get_model_args();
     norm_ = register_module(/*name=*/"norm", layer::RMSNorm(context));
     layers_.reserve(args.n_layers());
@@ -222,8 +221,6 @@ class DFlash2Qwen3ModelImpl final
     tensor_options_ = context.get_tensor_options();
     head_dim_ = args.head_dim();
     rms_norm_eps_ = args.rms_norm_eps();
-    sliding_window_ = args.sliding_window();
-    CHECK_GT(sliding_window_, 0);
 
     fc_ = register_module("fc",
                           layer::AddMatmul(args.hidden_size() * args.n_layers(),
@@ -246,16 +243,13 @@ class DFlash2Qwen3ModelImpl final
   ModelOutput forward(torch::Tensor tokens,
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
-                      const ModelParamsView& input_params) override {
-    auto local_params = input_params.clone().view();
+                      const ModelParams& input_params) override {
+    auto local_params = input_params.clone();
     if (!local_params.attn_metadata) {
       auto metadata = std::make_shared<layer::AttentionMetadata>(
           layer::AttentionMetadataBuilder::build(local_params,
                                                  model_args_.enable_mla()));
-      metadata->is_causal = false;
-      metadata->fia_sparse_mode = 4;
-      metadata->fia_pre_tokens = sliding_window_ - 1;
-      metadata->fia_next_tokens = num_speculative_tokens_;
+      metadata->sliding_window = model_args_.sliding_window();
       local_params.attn_metadata = std::move(metadata);
     }
     return forward_impl(tokens, positions, kv_caches, local_params);
@@ -350,7 +344,7 @@ class DFlash2Qwen3ModelImpl final
                                const torch::Tensor& positions,
                                const torch::Tensor& device_cache_slots,
                                std::vector<KVCache>& kv_caches,
-                               const ModelParamsView& input_params) {
+                               const ModelParams& input_params) {
     const int64_t num_layers = static_cast<int64_t>(layers_.size());
     CHECK_EQ(static_cast<int64_t>(kv_caches.size()), num_layers);
     CHECK_EQ(device_cache_slots.numel(), target_hidden.size(0));
@@ -421,8 +415,6 @@ class DFlash2Qwen3ModelImpl final
   int64_t head_dim_ = 0;
   int64_t local_kv_heads_ = 0;
   double rms_norm_eps_ = 1e-6;
-  int32_t sliding_window_ = -1;
-  int32_t num_speculative_tokens_ = 0;
 };
 TORCH_MODULE(DFlash2Qwen3Model);
 
@@ -452,7 +444,7 @@ class DFlash2Qwen3ForCausalLMImpl final
                                const torch::Tensor& positions,
                                const torch::Tensor& device_cache_slots,
                                std::vector<KVCache>& kv_caches,
-                               const ModelParamsView& input_params) {
+                               const ModelParams& input_params) {
     return model_->write_context_kv(
         target_hidden, positions, device_cache_slots, kv_caches, input_params);
   }

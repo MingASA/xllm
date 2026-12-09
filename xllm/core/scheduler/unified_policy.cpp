@@ -21,7 +21,7 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
-#include "core/framework/config/kv_cache_store_config.h"
+#include "core/kv_cache/connector/prefill_restore_batch.h"
 #include "core/scheduler/request_output_dispatcher.h"
 #include "framework/request/priority_comparator.h"
 #include "scheduler/scheduler_policy.h"
@@ -98,8 +98,7 @@ void UnifiedPolicy::schedule_from_unified_queue(
 
   size_t remaining_copy_units_budget =
       (options_.enable_latency_aware_schedule() &&
-       ::xllm::KVCacheStoreConfig::get_instance()
-           .enable_control_h2d_block_num())
+       options_.enable_control_h2d_block_num())
           ? get_max_copy_block_num(unified, budget, state)
           : std::numeric_limits<int32_t>::max();
 
@@ -107,7 +106,7 @@ void UnifiedPolicy::schedule_from_unified_queue(
   const auto preempt_request = [&](auto it) {
     std::shared_ptr<Request> request = *it;
     ++budget.num_preempted_requests;
-    clear_mtp_bootstrap(request.get(), state);
+    clear_mtp_bootstrap(*request, state.options);
     state.kv_cache_manager->deallocate(request.get());
     unified.erase(it);
     request->set_preempted();
@@ -128,7 +127,7 @@ void UnifiedPolicy::schedule_from_unified_queue(
     }
 
     if (request->finished() || request->cancelled()) {
-      clear_mtp_bootstrap(request.get(), state);
+      clear_mtp_bootstrap(*request, state.options);
       state.kv_cache_manager->deallocate(request.get());
       finished.emplace_back(request);
       unified.pop_front();
@@ -144,10 +143,13 @@ void UnifiedPolicy::schedule_from_unified_queue(
         candidate->is_prefill_stage()
             ? candidate->num_tokens()
             : candidate->num_tokens() + state.min_speculative_tokens_required;
-    if (state.kv_cache_manager->exceeds_total_capacity(candidate,
-                                                       total_target_tokens)) {
+    const std::vector<KVCacheManager::KVCacheReservation> admission = {
+        {candidate, total_target_tokens}};
+    if (state.kv_cache_manager->check_cache_capacity(
+            admission, CacheCapacityCheck::TOTAL_CAPACITY) ==
+        CacheCapacityStatus::EXCEEDS_CAPACITY) {
       unified.pop_front();
-      clear_mtp_bootstrap(request.get(), state);
+      clear_mtp_bootstrap(*request, state.options);
       state.kv_cache_manager->deallocate(request.get());
       state.output_dispatcher->process_failed_request(
           request,
@@ -194,7 +196,7 @@ void UnifiedPolicy::schedule_from_unified_queue(
       HostCacheRestorePoint selected_restore{
           /*restore_target_tokens=*/sequence->kv_cache_tokens_num(),
           /*copy_units=*/full_copy_units};
-      if (unallocated_copy_units < full_copy_units) {
+      if (host_cache_enabled && full_copy_units > 0) {
         selected_restore = state.kv_cache_manager->select_host_cache_restore(
             sequence.get(), unallocated_copy_units);
       }
@@ -336,7 +338,7 @@ void UnifiedPolicy::schedule_from_unified_queue(
                    << " is too long, please set a larger "
                       "max_tokens value via --max_tokens_per_batch.";
         unified.pop_front();
-        clear_mtp_bootstrap(request.get(), state);
+        clear_mtp_bootstrap(*request, state.options);
         state.kv_cache_manager->deallocate(request.get());
         state.output_dispatcher->process_failed_request(
             request,
@@ -506,14 +508,15 @@ size_t UnifiedPolicy::get_max_copy_block_num(
     const SchedulerState& state) {
   double min_total_exec_time = state.profile_manager->get_constant_overhead();
   size_t full_copy_units = 0;
+  PrefillRestoreEstimate estimate;
   std::vector<size_t> per_request_copy_units;
   std::vector<std::shared_ptr<Request>> requests_with_host_restore;
 
   for (auto& request : queue) {
     auto& sequence = request->sequences()[0];
     const HostCacheRestorePoint full_restore =
-        state.kv_cache_manager->select_host_cache_restore(
-            sequence.get(), std::numeric_limits<size_t>::max());
+        state.kv_cache_manager->estimate_host_cache_restore(sequence.get(),
+                                                            estimate);
     const size_t candidate_prefix = std::max(
         sequence->kv_cache_tokens_num(), full_restore.restore_target_tokens);
     const size_t usable_prefix =
@@ -526,7 +529,8 @@ size_t UnifiedPolicy::get_max_copy_block_num(
         /*if_need_add_constant_term=*/false);
 
     full_copy_units += full_restore.copy_units;
-    if (full_restore.copy_units > 0) {
+    if (full_restore.restore_target_tokens >
+        sequence->kv_state().kv_cache_tokens_num()) {
       per_request_copy_units.push_back(full_restore.copy_units);
       requests_with_host_restore.push_back(request);
     }
@@ -542,6 +546,7 @@ size_t UnifiedPolicy::get_max_copy_block_num(
     if (full_h2d_transfer_time > min_total_exec_time) {
       max_copy_units = get_needed_copy_block_num(requests_with_host_restore,
                                                  per_request_copy_units,
+                                                 estimate,
                                                  full_h2d_transfer_time,
                                                  min_total_exec_time,
                                                  full_copy_units,
@@ -558,6 +563,7 @@ size_t UnifiedPolicy::get_max_copy_block_num(
 size_t UnifiedPolicy::get_needed_copy_block_num(
     const std::vector<std::shared_ptr<Request>>& requests,
     const std::vector<size_t>& per_request_copy_units,
+    const PrefillRestoreEstimate& estimate,
     double full_h2d_transfer_time,
     double full_restore_exec_time,
     size_t full_copy_units,
@@ -578,7 +584,7 @@ size_t UnifiedPolicy::get_needed_copy_block_num(
     Sequence* sequence = (*it)->sequences()[0].get();
     const HostCacheRestorePoint full_restore =
         state.kv_cache_manager->select_host_cache_restore(
-            sequence, std::numeric_limits<size_t>::max());
+            sequence, std::numeric_limits<size_t>::max(), &estimate);
     CHECK_EQ(full_restore.copy_units, per_request_copy_units[index]);
 
     const size_t full_prefix =
@@ -597,7 +603,8 @@ size_t UnifiedPolicy::get_needed_copy_block_num(
 
     HostCacheRestorePoint selected_restore =
         state.kv_cache_manager->select_host_cache_restore(sequence,
-                                                          /*max_copy_units=*/0);
+                                                          /*max_copy_units=*/0,
+                                                          &estimate);
     double selected_exec_time = 0;
     double selected_total_exec_time = 0;
     double selected_total_h2d_time = 0;
@@ -635,11 +642,12 @@ size_t UnifiedPolicy::get_needed_copy_block_num(
     for (size_t copy_units = 1; copy_units <= full_restore.copy_units;
          ++copy_units) {
       evaluate_restore(state.kv_cache_manager->select_host_cache_restore(
-          sequence, copy_units));
+          sequence, copy_units, &estimate));
     }
 
     needed_copy_units += selected_restore.copy_units;
-    if (selected_restore.copy_units > 0 ||
+    if (selected_restore.restore_target_tokens >
+            sequence->kv_state().kv_cache_tokens_num() ||
         selected_total_h2d_time <= selected_total_exec_time) {
       return needed_copy_units;
     }
