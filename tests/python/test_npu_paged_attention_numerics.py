@@ -22,6 +22,7 @@ reject stale cache state, an incorrect selected row, and an unmasked tail.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from itertools import accumulate
 from math import prod
 from types import SimpleNamespace
@@ -1852,3 +1853,137 @@ def test_int8_bulk_scatter_mixes_contiguous_and_fragmented_pages() -> None:
     copy_quantized_kv(device_indices, *inputs, *pages, runs=runs)
     for result, reference in zip(pages, expected, strict=True):
         torch.testing.assert_close(result.cpu(), reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("int8", [True, False], ids=["int8", "bf16"])
+@torch.inference_mode()
+def test_qwen_mrope_decode_graph_matches_eager(int8: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("tilelang")
+    from xllm_kernel.ops.positional_encoding import tilelang as mrope_ops
+    from xllm_kernel.platform import current_platform
+
+    from xllm.python.attention.backend import LayerCache
+    from xllm.python.attention.npu_int8_attention import NpuInt8AttentionBackend
+    from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+    from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_metadata
+    from xllm.python.layers.npu.qwen3_5.attention import NpuQwen3_5Attention
+    from xllm.python.layers.qwen3_5.common import PartialRotaryEmbedding
+    from xllm.python.model_executor.forward_context import ForwardContext, forward_context
+    from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata
+    from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
+    from xllm.python.models.qwen3_5 import Qwen3_5Config
+
+    if current_platform.get_ascend_soc_generation() != "a3":
+        pytest.skip("requires A3 INT8 GQA and mRoPE kernels")
+    monkeypatch.setattr("xllm.python.model_executor.runners.acl_graph._GRAPH_POOL", None)
+    device = torch.device("npu:0")
+    heads, kv_heads, dim, page, blocks = 8, 1, 256, 128, 12
+    dtype = torch.bfloat16
+    rng = torch.Generator().manual_seed(965)
+    cfg = Qwen3_5Config.from_dict(
+        {
+            "dtype": "bfloat16",
+            "hidden_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": dim,
+            "rope_scaling_mrope_section": [11, 11, 10],
+            "rope_scaling_mrope_interleaved": True,
+        },
+        {},
+    )
+    rotary = PartialRotaryEmbedding(
+        dim,
+        64,
+        3 * page,
+        cfg.rope_theta,
+        dtype,
+        device,
+        mrope_section=cfg.rope_scaling_mrope_section,
+        mrope_interleaved=cfg.rope_scaling_mrope_interleaved,
+    )
+    attn = NpuQwen3_5Attention(cfg, 0, dtype, device, rotary)
+    assert attn.use_fused_qkv
+    for parameter in attn.parameters():
+        parameter.copy_(torch.randn(parameter.shape, generator=rng) * 0.125)
+    attn._finish_loading()
+
+    class Model(torch.nn.Module):
+        def forward(
+            self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor
+        ) -> torch.Tensor:
+            return attn(positions, input_embedding)
+
+    def setup() -> tuple[NpuPagedAttentionBackend, LayerCache]:
+        backend_cls = NpuInt8AttentionBackend if int8 else NpuPagedAttentionBackend
+        backend = backend_cls(heads, kv_heads, dim, dim**-0.5, 0, False, device, dtype)
+        shape = (blocks, kv_heads, page, dim)
+        page_dtype = torch.int8 if int8 else dtype
+        cache = LayerCache(
+            key=torch.full(shape, 2, dtype=page_dtype, device=device).transpose(1, 2),
+            value=torch.full(shape, 3, dtype=page_dtype, device=device).transpose(1, 2),
+            key_scale=torch.full(shape[:-1], 0.02, device=device) if int8 else None,
+            value_scale=torch.full(shape[:-1], 0.03, device=device) if int8 else None,
+        )
+        backend.bind_kv_caches([cache])
+        return backend, cache
+
+    rows = [[4, 6, 1], [2, 7, 8], [5, 3, 9], [10, 0, 11]]
+
+    def inputs(
+        tables: list[list[int]], lengths: list[int], *, write: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, StaticGraphAttentionMetadata]:
+        slots = [row[(n - 1) // page] * page + (n - 1) % page if write else -1 for row, n in zip(tables, lengths)]
+        entries = len(lengths)
+        ids = torch.zeros(entries, dtype=torch.int32, device=device)
+        pos = torch.tensor(lengths, dtype=torch.int32, device=device) - 1
+        hidden = torch.randn(entries, cfg.hidden_size, generator=rng).to(device=device, dtype=dtype)
+        table = torch.tensor(tables, dtype=torch.int32, device=device)
+        indptr, indices, last = build_row_aligned_paged_kv_metadata(table, lengths, page)
+        return (
+            ids,
+            pos,
+            hidden,
+            StaticGraphAttentionMetadata(
+                slot_mapping=torch.tensor(slots, dtype=torch.int32, device=device),
+                block_table=table,
+                kv_seq_lens=pos + 1,
+                kv_seq_lens_host_values=lengths,
+                q_seq_lens=torch.ones_like(ids),
+                q_cu_seq_lens=torch.arange(entries + 1, dtype=torch.int32, device=device),
+                q_cu_seq_lens_host_values=list(range(entries + 1)),
+                paged_kv_indptr=indptr,
+                paged_kv_indices=indices,
+                paged_kv_last_page_len=last,
+            ),
+        )
+
+    launched: list[bool] = []
+    fuse: Callable[..., tuple[torch.Tensor, torch.Tensor] | None] = mrope_ops.try_split_qkv_rmsnorm_mrope_to_int8_cache
+
+    def track_fusion(*args: object, **kwargs: object) -> tuple[torch.Tensor, torch.Tensor] | None:
+        projected = fuse(*args, **kwargs)
+        if projected is not None:
+            launched.append(torch.npu.is_current_stream_capturing())
+        return projected
+
+    monkeypatch.setattr(mrope_ops, "try_split_qkv_rmsnorm_mrope_to_int8_cache", track_fusion)
+    model = Model()
+    eager_backend, eager_cache = setup()
+    graph_backend, graph_cache = setup()
+    graph = DecodeAclGraphRunner(model, graph_backend, device, 4, 3 * page)
+    graph.bind_layer_caches([graph_cache])
+
+    ids, pos, hidden, metadata = inputs(rows, [7] * 4, write=False)
+    key = graph.warmup(ids, pos, metadata, hidden, is_graph_warmup=True)
+    assert any(launched) if int8 else not launched
+    for tables, lengths in ((rows[:3], [127, 129, 5]), (rows[::-1], [259, 7, 142, 384])):
+        ids, pos, hidden, metadata = inputs(tables, lengths)
+        with forward_context(ForwardContext(eager_backend, device, metadata, [eager_cache])):
+            eager_backend.prepare(metadata)
+            reference = model(ids, pos, hidden)
+        actual = graph.execute(ids, pos, metadata, hidden, graph_key=key)
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    for name in ("key", "value", "key_scale", "value_scale") if int8 else ("key", "value"):
+        torch.testing.assert_close(getattr(graph_cache, name), getattr(eager_cache, name), rtol=0, atol=0)

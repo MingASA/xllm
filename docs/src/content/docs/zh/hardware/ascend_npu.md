@@ -145,6 +145,8 @@ NNODES=2
 
 910C 上的批量 INT8 Prefill 使用 CANN DynamicQuant，每步检查一次物理缓存槽的连续性。各全注意力层按 KV 头连续写入有序区段，并逐个写入分散的缓存槽。[DeepInfer 分页写入设计](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/layers/tilelang_ops/asc/store_kv_cache.py)
 
+910C 上受支持的 Qwen GQA 解码图将 BF16 Q/K 归一化、部分 mRoPE 与 INT8 KV 写入合并。当解码批次最多有两个 token，且每 rank 的 KV 头数大于两个时，使用单独的按头并行写入算子。[DeepInfer 融合变换设计](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/layers/tilelang_ops/asc/fused_transform.py)
+
 ## 验证服务
 
 在另一个 shell 中，等待模型加载完成后查询 rank 0 的服务（本例端口为 `8010`）：

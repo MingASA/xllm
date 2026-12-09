@@ -910,6 +910,19 @@ class AttentionBackend(ABC):
     ) -> torch.Tensor:
         pass
 
+    def try_execute_qkv_mrope(
+        self,
+        qkvg: torch.Tensor,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        cos_sin: torch.Tensor,
+        gather_pattern: torch.Tensor,
+        eps: float,
+        layer: Attention,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Execute attention directly from the packed projection and return output and gate when supported."""
+        return None
+
     @property
     @abstractmethod
     def num_kv_blocks(self) -> int:
