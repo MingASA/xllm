@@ -1554,3 +1554,251 @@ def test_non_causal_decode_matches_live_prefix_without_prefill_flags(width: int,
         expected = torch.tensor([(lengths[0] - 1) / 2, 10 + (lengths[1] - 1) / 2])
         expected = expected.repeat_interleave(width).view(-1, 1).expand(2 * width, heads * dimension)
         torch.testing.assert_close(actual.float().cpu(), expected, rtol=_OUTPUT_RTOL, atol=_OUTPUT_ATOL)
+
+
+@pytest.mark.parametrize(("dimension", "ratio"), [(128, 2), (128, 6), (256, 8)])
+@torch.inference_mode()
+def test_int8_gqa_eager_paged_decode(dimension: int, ratio: int) -> None:
+    from xllm.python.attention.backend import LayerCache
+    from xllm.python.attention.npu_int8_attention import NpuInt8AttentionBackend
+    from xllm.python.platform import current_platform
+
+    if current_platform.get_ascend_soc_generation() != "a3":
+        pytest.skip("requires Ascend 910C paged per-token/head antiquantization")
+
+    device = torch.device("npu:0")
+    kv_heads, page = 4, 128
+    heads = kv_heads * ratio
+    lengths = [132, 73] if dimension == 128 else [768, 260]
+    pages_per_row = [length // page + 2 for length in lengths]
+    num_pages = 1 + sum(pages_per_row)
+    rng = torch.Generator().manual_seed(2026)
+    physical = iter((torch.randperm(num_pages - 1, generator=rng) + 1).tolist())
+    blocks = [[next(physical) for _ in range(n)] + [0] * (max(pages_per_row) - n) for n in pages_per_row]
+    backend = NpuInt8AttentionBackend(heads, kv_heads, dimension, dimension**-0.5, 0, False, device, torch.bfloat16)
+    caches = [
+        torch.full((num_pages, kv_heads, page, dimension), -11, dtype=torch.int8, device=device).transpose(1, 2)
+        for _ in range(2)
+    ]
+    scales = [torch.full((num_pages, kv_heads, page), -11.0, device=device) for _ in range(2)]
+    backend.bind_kv_caches([LayerCache(*caches, key_scale=scales[0], value_scale=scales[1])])
+    layer = SimpleNamespace(layer_id=0)
+
+    def step(
+        counts: list[int],
+        lengths: list[int],
+        prefill: bool,
+        replacement_slots: list[int] | None = None,
+        *,
+        chunk: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
+        slots = [
+            row[pos // page] * page + pos % page
+            for row, count, length in zip(blocks, counts, lengths)
+            for pos in range(length - count, length)
+        ]
+        ends = list(accumulate(counts, initial=0))
+        metadata = SimpleNamespace(
+            slot_mapping=torch.tensor(
+                slots if replacement_slots is None else replacement_slots, dtype=torch.int32, device=device
+            ),
+            block_table=torch.tensor(blocks, dtype=torch.int32, device=device),
+            q_seq_lens=torch.tensor(counts, dtype=torch.int32, device=device),
+            q_cu_seq_lens=torch.tensor(ends, dtype=torch.int32, device=device),
+            q_cu_seq_lens_host_values=ends,
+            kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
+            kv_seq_lens_host_values=lengths,
+            is_prefill=prefill,
+            is_chunked_prefill=chunk,
+            has_kv_shard=False,
+            max_query_len=max(counts),
+        )
+        backend.prepare(metadata)
+        packed = torch.randn((sum(counts), heads + 2 * kv_heads, dimension), generator=rng).bfloat16()
+        query, key, value = packed.to(device).split([heads, kv_heads, kv_heads], 1)
+        output = backend.execute(query.flatten(1), key.flatten(1), value.flatten(1), layer)
+        return *(tensor.float().cpu() for tensor in (query, key, value)), output.view_as(query).float().cpu()
+
+    _, keys, values, prefill_output = step(lengths, lengths, True)
+    query, new_keys, new_values, decode_output = step([1, 1], [length + 1 for length in lengths], False)
+    start = 0
+    for row, length in enumerate(lengths):
+        torch.testing.assert_close(prefill_output[start], values[start].repeat_interleave(heads // kv_heads, 0))
+        history_k = torch.cat([keys[start : start + length], new_keys[row : row + 1]])
+        history_v = torch.cat([values[start : start + length], new_values[row : row + 1]])
+        weights = torch.einsum("hd,shd->hs", query[row], history_k.repeat_interleave(heads // kv_heads, 1))
+        reference = torch.einsum(
+            "hs,shd->hd", (weights * dimension**-0.5).softmax(-1), history_v.repeat_interleave(heads // kv_heads, 1)
+        )
+        torch.testing.assert_close(decode_output[row], reference, rtol=0.025, atol=0.014)
+        start += length
+    for tensor in [*caches, *scales]:
+        assert torch.all(tensor[0] == -11).item()
+
+    # A cross-page continuation can share a ragged batch with a fresh request.
+    recycled = blocks[1][0]
+    for shared in (False, True):
+        histories = [lengths[0], 0]
+        if shared:
+            # Both sequences read the same complete prefix page and append to distinct pages.
+            blocks[1][:2] = [blocks[0][0], recycled]
+            histories = [page, page]
+        boundary = page - histories[0] % page
+        counts = [boundary + 5, 5]
+        totals = [hist + count for hist, count in zip(histories, counts)]
+        query, chunk_k, chunk_v, output = step(counts, totals, shared, chunk=not shared)
+        for i, (count, hist) in enumerate(zip(counts, histories)):
+            offset = sum(counts[:i])
+            positions = (0, boundary - 1, boundary, count - 1) if i == 0 else range(count)
+            for j in positions:
+                last = offset + j + 1
+                k = torch.cat([keys[:hist], chunk_k[offset:last]]).repeat_interleave(heads // kv_heads, 1)
+                v = torch.cat([values[:hist], chunk_v[offset:last]]).repeat_interleave(heads // kv_heads, 1)
+                scores = torch.einsum("hd,shd->hs", query[last - 1], k) * dimension**-0.5
+                expected = torch.einsum("hs,shd->hd", scores.softmax(-1), v)
+                torch.testing.assert_close(output[last - 1], expected, rtol=0.025, atol=0.014)
+        # The short request rewrites its recycled physical page in each batch.
+        # Check both scale rows and the bytes these scales describe.
+        for cache, scale, source in zip(caches, scales, (chunk_k, chunk_v)):
+            rows = source[-counts[1] :]
+            resident_scale = scale[recycled, :, : counts[1]].cpu().T
+            torch.testing.assert_close(resident_scale, rows.abs().amax(-1) / 127, rtol=1e-6, atol=0)
+            resident = cache[recycled, : counts[1]].float().cpu() * resident_scale.unsqueeze(-1)
+            torch.testing.assert_close(resident, rows, rtol=0, atol=0.018)
+
+    if sum(lengths) * kv_heads >= 4096:
+        # Bulk prefill still attends all prompt tokens when padding omits their cache writes.
+        for valid in (False, True):
+            for tensor in [*caches, *scales]:
+                tensor.fill_(-11)
+            slots = [-1] * sum(lengths)
+            if valid:
+                slots[0], slots[-1] = num_pages * page, 19
+            _, _, values, output = step(lengths, lengths, True, slots)
+            torch.testing.assert_close(output[0], values[0].repeat_interleave(heads // kv_heads, 0))
+            for tensor in caches:
+                if valid:
+                    assert (tensor[0, 19] != -11).any().item()
+                    tensor[0, 19].fill_(-11)
+                assert (tensor == -11).all().item()
+            for tensor in scales:
+                if valid:
+                    assert (tensor[0, :, 19] > 0).all().item()
+                    tensor[0, :, 19].fill_(-11)
+                assert (tensor == -11).all().item()
+
+
+@torch.inference_mode()
+def test_int8_decode_graph_refreshes_pages_and_scales(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python.attention.backend import LayerCache
+    from xllm.python.attention.npu_int8_attention import NpuInt8AttentionBackend
+    from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata
+    from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
+    from xllm.python.platform import current_platform
+
+    if current_platform.get_ascend_soc_generation() != "a3":
+        pytest.skip("requires Ascend 910C paged per-token/head antiquantization")
+    monkeypatch.setattr("xllm.python.model_executor.runners.acl_graph._GRAPH_POOL", None)
+    device = torch.device("npu:0")
+    heads, kv_heads, dim, page, blocks = 12, 2, 256, 128, 13
+    rng = torch.Generator().manual_seed(8109)
+    initial_pages = [
+        torch.randint(-60, 61, (blocks, kv_heads, page, dim), dtype=torch.int8, generator=rng) for _ in range(2)
+    ]
+    initial_scales = [torch.rand((blocks, kv_heads, page), generator=rng) * 0.04 for _ in range(2)]
+    layer = SimpleNamespace(layer_id=0)
+
+    class Layer(torch.nn.Module):
+        def __init__(self, backend: NpuInt8AttentionBackend) -> None:
+            super().__init__()
+            self.backend = backend
+
+        def forward(
+            self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor
+        ) -> torch.Tensor:
+            q, k, v = input_embedding.split([heads * dim, kv_heads * dim, kv_heads * dim], dim=-1)
+            return self.backend.execute(q, k, v, layer)
+
+    def setup():
+        backend = NpuInt8AttentionBackend(heads, kv_heads, dim, dim**-0.5, 0, False, device, torch.bfloat16)
+        cache = LayerCache(
+            *(x.to(device).transpose(1, 2) for x in initial_pages),
+            key_scale=initial_scales[0].to(device),
+            value_scale=initial_scales[1].to(device),
+        )
+        backend.bind_kv_caches([cache])
+        return Layer(backend), cache
+
+    eager, eager_cache = setup()
+    captured, graph_cache = setup()
+    graph = DecodeAclGraphRunner(captured, captured.backend, device, 4, 3 * page)
+    graph.bind_layer_caches([graph_cache])
+
+    def inputs(rows, lengths, write):
+        table = torch.tensor(rows, dtype=torch.int32, device=device)
+        slots = [row[(n - 1) // page] * page + (n - 1) % page if write else -1 for row, n in zip(rows, lengths)]
+        n = len(rows)
+        ids = torch.zeros(n, dtype=torch.int32, device=device)
+        qkv = torch.randn(n, (heads + 2 * kv_heads) * dim, generator=rng).bfloat16().to(device)
+        meta = StaticGraphAttentionMetadata(
+            slot_mapping=torch.tensor(slots, dtype=torch.int32, device=device),
+            block_table=table,
+            kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
+            kv_seq_lens_host_values=lengths,
+            q_seq_lens=torch.ones_like(ids),
+            q_cu_seq_lens=torch.arange(n + 1, dtype=torch.int32, device=device),
+            q_cu_seq_lens_host_values=list(range(n + 1)),
+            num_requests=n,
+            max_query_len=1,
+        )
+        return ids, qkv, meta
+
+    rows = [[4, 6, 1], [2, 7, 8], [5, 3, 9], [10, 12, 11]]
+    ids, qkv, meta = inputs(rows, [7] * 4, False)
+    graph.warmup(ids, ids, meta, qkv, is_graph_warmup=True)
+    for tables, lengths in ((rows[:3], [127, 129, 5]), (rows[::-1], [259, 7, 142, 384]), (rows[1:], [128, 1, 260])):
+        ids, qkv, meta = inputs(tables, lengths, True)
+        eager.backend.prepare(meta)
+        reference = eager(ids, ids, qkv)
+        actual = graph.execute(ids, ids, meta, qkv)
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    for name in ("key", "value", "key_scale", "value_scale"):
+        torch.testing.assert_close(getattr(graph_cache, name), getattr(eager_cache, name), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("batch", "heads", "dim", "gap"), [(32, 2, 256, 0), (7, 3, 96, 2)])
+@torch.inference_mode()
+def test_int8_graph_writer_preserves_eager_rounding(batch: int, heads: int, dim: int, gap: int) -> None:
+    from xllm_kernel.ops.kv_cache import write_int8_kv
+
+    from xllm.python.platform import current_platform
+
+    if current_platform.get_ascend_soc_generation() != "a3":
+        pytest.skip("requires Ascend 910C INT8 cache writes")
+
+    device = torch.device("npu:0")
+    key, value = [torch.zeros(batch, heads + gap, dim, dtype=torch.bfloat16, device=device)[:, gap:] for _ in range(2)]
+    slots = torch.arange(batch, device=device, dtype=torch.int32)
+    pages = [torch.empty((2, heads, 128, dim), dtype=torch.int8, device=device) for _ in range(2)]
+    pages += [torch.empty((2, heads, 128), dtype=torch.float32, device=device) for _ in range(2)]
+    reference = [torch.empty_like(page) for page in pages]
+    write_int8_kv(key, value, slots, *reference)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        write_int8_kv(key, value, slots, *pages)
+
+    # These BF16 peaks distinguish an IEEE division from multiplication by a rounded reciprocal.
+    peaks = torch.tensor([143, 144, 175, 207, 208, 239, 254, 0], dtype=torch.float32) / 128
+    peaks = peaks[torch.arange(batch * heads).reshape(batch, heads) % peaks.numel()]
+    data = (torch.linspace(-1, 1, dim) * peaks[:, :, None]).bfloat16().to(device)
+    for step in (0, 1):
+        key.copy_(data.roll(step, 0))
+        value.copy_(-key.roll(1, 0))
+        slots.copy_((torch.arange(batch, dtype=torch.int32) * 7 + 41 * step) % 256)
+        slots[-2:] = -1
+        for page in (*reference, *pages):
+            page.fill_(-117)
+        write_int8_kv(key, value, slots, *reference)
+        graph.replay()
+        for actual, expected in zip(pages, reference):
+            torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)

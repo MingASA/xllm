@@ -87,7 +87,9 @@ py::list build_python_kv_caches(const std::vector<KVCache>& kv_caches) {
             : py::none(),
         kv_cache.shared_bank_bytes() > 0
             ? py::cast(kv_cache.shared_full_read_padding_page())
-            : py::none()));
+            : py::none(),
+        optional_tensor(kv_cache.get_k_cache_scale()),
+        optional_tensor(kv_cache.get_v_cache_scale())));
   }
   return python_caches;
 }
@@ -142,17 +144,20 @@ void ensure_embedded_python() {
   });
 }
 
-void ensure_python_interpreter() {
+void ensure_python_interpreter(std::string_view kv_cache_dtype) {
   ensure_embedded_python();
-  static std::once_flag flag;
-  std::call_once(flag, []() {
-    py::gil_scoped_acquire gil;
-    try {
-      py::module_::import("xllm.python").attr("initialize_runtime")();
-    } catch (const py::error_already_set& e) {
-      LOG(FATAL) << "Failed to initialize Python model kernels: " << e.what();
+  py::gil_scoped_acquire gil;
+  try {
+    const auto initialize =
+        py::module_::import("xllm.python").attr("initialize_runtime");
+    if (kv_cache_dtype == "int8") {
+      initialize(py::arg("kv_cache_dtype") = kv_cache_dtype);
+    } else {
+      initialize();
     }
-  });
+  } catch (const py::error_already_set& e) {
+    LOG(FATAL) << "Failed to initialize Python model kernels: " << e.what();
+  }
 }
 
 // ---------------------------------------------------------------------------

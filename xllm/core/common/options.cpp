@@ -138,6 +138,25 @@ void Options::validate(std::string_view model_type) const {
   if (model_type.empty()) {
     return;
   }
+#if defined(USE_NPU)
+  if (kv_cache_dtype() == "int8" &&
+      !util::supports_mla_kv_cache_quant(model_type)) {
+    CHECK(Platform::is_ascend_a3() && is_python &&
+          !is_mla_model_type(model_type) && !is_deepseek_v4_family(model_type))
+        << "GQA INT8 KV cache requires the Ascend 910C Python Executor.";
+    const auto& cache = KVCacheConfig::get_instance();
+    CHECK(!cache.enable_vmm_kvcache() && !cache.enable_shared_kv_cache() &&
+          !enable_kvcache_store() && host_blocks_factor() <= 1.0 &&
+          !enable_disagg_pd())
+        << "GQA INT8 KV cache requires resident per-layer pages and scales.";
+    CHECK(!enable_torch_compile() && num_speculative_tokens() == 0 &&
+          !has_draft_model && cp_size() == 1 && kv_split_size_effective() == 1)
+        << "GQA INT8 KV cache requires autoregressive decoding with local "
+           "pages.";
+    CHECK(block_size() >= 32 && block_size() <= 512 && block_size() % 32 == 0)
+        << "GQA INT8 FIA requires a block size divisible by 32, at most 512.";
+  }
+#endif
   if (model_type == "deepseek_v41") {
     CHECK_EQ(num_speculative_tokens(), 0)
         << "DeepSeek-V4.1 does not support speculative decoding: grouped KV "

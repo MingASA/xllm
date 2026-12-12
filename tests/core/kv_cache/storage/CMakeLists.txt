@@ -62,6 +62,7 @@ cc_test(
 target_link_libraries(kv_cache_test
                       PUBLIC
                       Python::Python
+                      $<$<BOOL:${USE_NPU}>:models>
                       $<$<BOOL:${USE_NPU}>:ascendcl>
                       $<$<BOOL:${USE_NPU}>:hccl>
                       $<$<BOOL:${USE_NPU}>:c_sec>

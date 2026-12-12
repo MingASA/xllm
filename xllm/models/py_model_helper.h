@@ -16,9 +16,11 @@ limitations under the License.
 #pragma once
 
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 #include <torch/types.h>
 
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -31,7 +33,7 @@ namespace xllm {
 void ensure_embedded_python();
 
 // Starts embedded Python and prepares the Python LLM kernel runtime.
-void ensure_python_interpreter();
+void ensure_python_interpreter(std::string_view kv_cache_dtype = "auto");
 
 // Makes the internal StateDict binding importable as xllm_weight_loader.
 // The caller must hold the Python GIL.
