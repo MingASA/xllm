@@ -643,6 +643,10 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
     const std::vector<KVTransferMapping>& mappings) {
+  if (local_cache_layout_.layout_family == kHeadMajorInt8Layout) {
+    return mooncake_te_->pull_registered_buffers(
+        src_cluster_id, src_addr, mappings);
+  }
   std::vector<int64_t> layer_ids;
   std::vector<MooncakeTransferEngine::BufferTransferMapping> buffer_mappings;
   if (!append_buffer_mappings(
@@ -654,13 +658,8 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
           spec_layout_, layer_ids, mappings, &buffer_mappings)) {
     return false;
   }
-  const bool success = local_cache_layout_.layout_family == kHeadMajorInt8Layout
-                           ? mooncake_te_->pull_registered_buffers(
-                                 src_cluster_id, src_addr, buffer_mappings)
-                           : mooncake_te_->move_memory_groups(
-                                 src_addr,
-                                 buffer_mappings,
-                                 MooncakeTransferEngine::MoveOpcode::READ);
+  const bool success = mooncake_te_->move_memory_groups(
+      src_addr, buffer_mappings, MooncakeTransferEngine::MoveOpcode::READ);
   if (!success) {
     LOG(ERROR) << "Pull KV cache mappings failed.";
     return false;

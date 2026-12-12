@@ -449,15 +449,14 @@ bool MooncakeTransferEngine::close_session(const std::string& control_endpoint,
   return false;
 }
 
-namespace {
-
 // Merge the source and destination block ids into a single block when both are
 // consecutive.
-void merge_block_ids(const std::vector<uint64_t>& src_blocks,
-                     const std::vector<uint64_t>& dst_blocks,
-                     std::vector<uint64_t>& merged_src_blocks,
-                     std::vector<uint64_t>& merged_dst_blocks,
-                     std::vector<uint64_t>& block_lengths) {
+void MooncakeTransferEngine::merge_block_ids(
+    const std::vector<uint64_t>& src_blocks,
+    const std::vector<uint64_t>& dst_blocks,
+    std::vector<uint64_t>& merged_src_blocks,
+    std::vector<uint64_t>& merged_dst_blocks,
+    std::vector<uint64_t>& block_lengths) {
   size_t block_num = src_blocks.size();
   if (block_num == 0) {
     return;
@@ -502,8 +501,6 @@ void merge_block_ids(const std::vector<uint64_t>& src_blocks,
   merged_dst_blocks.emplace_back(current_dst_id);
   block_lengths.emplace_back(current_length);
 }
-
-}  // namespace
 
 bool MooncakeTransferEngine::move_memory_blocks(
     const std::string& remote_addr,

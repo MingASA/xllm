@@ -173,6 +173,13 @@ class MooncakeTransferEngine {
   bool close_session(const std::string& control_endpoint,
                      const std::string& remote_addr);
 
+ protected:
+  static void merge_block_ids(const std::vector<uint64_t>& src_blocks,
+                              const std::vector<uint64_t>& dst_blocks,
+                              std::vector<uint64_t>& merged_src_blocks,
+                              std::vector<uint64_t>& merged_dst_blocks,
+                              std::vector<uint64_t>& block_lengths);
+
  private:
   uint16_t listen_port_;
   std::vector<uint64_t> buf_bytes_;

@@ -2770,7 +2770,7 @@ TEST(MooncakeKVTransferDefaultTest, PullUsesRegisteredInt8PagesAndScaleViews) {
   KVTransferMapping mapping;
   mapping.group_id = cache_group_id(BlockType::KV);
   mapping.local_ids = {1, 0};
-  mapping.remote_ids = {2, 3};
+  mapping.remote_ids = {3, 2};
   EXPECT_FALSE(
       transfer.pull_kv_blocks(/*src_cluster_id=*/1, "peer", {mapping}));
   auto& peer = observer->remote_layouts["peer"];
@@ -2781,16 +2781,23 @@ TEST(MooncakeKVTransferDefaultTest, PullUsesRegisteredInt8PagesAndScaleViews) {
   ASSERT_TRUE(observer->link_sessions({1}, {"peer"}));
   EXPECT_FALSE(
       transfer.pull_kv_blocks(/*src_cluster_id=*/2, "peer", {mapping}));
-  EXPECT_TRUE(observer->move_calls.empty());
+  EXPECT_FALSE(transfer.pull_kv_blocks(1, "peer", {mapping, mapping}));
+  mapping.remote_ids[0] = 4;
+  EXPECT_FALSE(transfer.pull_kv_blocks(1, "peer", {mapping}));
+  mapping.remote_ids[0] = 3;
+  EXPECT_TRUE(observer->region_move_calls.empty());
   ASSERT_TRUE(transfer.pull_kv_blocks(/*src_cluster_id=*/1, "peer", {mapping}));
   EXPECT_TRUE(observer->close_session(/*cluster_id=*/1, "peer"));
-  ASSERT_EQ(observer->move_calls.size(), 1U);
-  const auto& moves = observer->move_calls.front().mappings;
+  EXPECT_TRUE(observer->move_calls.empty());
+  ASSERT_EQ(observer->region_move_calls.size(), 1U);
+  const auto& moves = observer->region_move_calls.front().regions;
   ASSERT_EQ(moves.size(), 4U);
   for (size_t index = 0; index < moves.size(); ++index) {
-    EXPECT_EQ(moves[index].buf_id, index);
-    EXPECT_EQ(moves[index].local_ids, mapping.local_ids);
-    EXPECT_EQ(moves[index].remote_ids, mapping.remote_ids);
+    EXPECT_EQ(moves[index].local_buffer_id, index);
+    EXPECT_EQ(moves[index].remote_buffer_id, index);
+    EXPECT_EQ(moves[index].local_offset, 0U);
+    EXPECT_EQ(moves[index].remote_offset, index < 2 ? 16384U : 512U);
+    EXPECT_EQ(moves[index].length, index < 2 ? 16384U : 512U);
   }
 }
 #endif

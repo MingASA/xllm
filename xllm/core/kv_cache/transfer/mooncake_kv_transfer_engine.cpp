@@ -1255,9 +1255,10 @@ void MooncakeKVTransferEngine::record_pending_remote_unlink(
 bool MooncakeKVTransferEngine::pull_registered_buffers(
     uint64_t cluster_id,
     const std::string& remote_addr,
-    const std::vector<BufferTransferMapping>& mappings) {
+    const std::vector<KVTransferMapping>& mappings) {
   std::lock_guard<std::mutex> operation_lock(peer_operation_mutex_);
   bool needs_session = false;
+  const LocalCachePeer* link = nullptr;
   {
     std::lock_guard<std::mutex> lock(peer_mutex_);
     const auto peer = cache_peers_.find(remote_addr);
@@ -1267,7 +1268,50 @@ bool MooncakeKVTransferEngine::pull_registered_buffers(
                  << remote_addr;
       return false;
     }
-    needs_session = !peer->second.holds_session;
+    link = &peer->second;
+    needs_session = !link->holds_session;
+  }
+  // The operation lock pins both manifests. Sort the block pairs once per
+  // resource group, then apply the same runs to all its layers and scales.
+  std::vector<ByteRegion> regions;
+  const auto& local = link->destination_manifest.tensors;
+  const auto& remote = link->source_manifest.tensors;
+  std::unordered_set<int32_t> groups;
+  size_t bound = 0;
+  for (const auto& mapping : mappings) {
+    if (!groups.insert(mapping.group_id).second ||
+        mapping.local_ids.size() != mapping.remote_ids.size()) {
+      return false;
+    }
+    std::vector<uint64_t> local_ids, remote_ids, lengths;
+    merge_block_ids(
+        mapping.local_ids, mapping.remote_ids, local_ids, remote_ids, lengths);
+    for (size_t i = 0; i < local.size(); ++i) {
+      const auto& tensor = local[i];
+      if (tensor.group_id != mapping.group_id) {
+        continue;
+      }
+      ++bound;
+      const auto id = static_cast<uint64_t>(tensor.mooncake_buffer_id);
+      const auto bytes = tensor.resource_stride_bytes;
+      for (size_t j = 0; j < lengths.size(); ++j) {
+        if (local_ids[j] >= tensor.resource_count ||
+            lengths[j] > tensor.resource_count - local_ids[j] ||
+            remote_ids[j] >= remote[i].resource_count ||
+            lengths[j] > remote[i].resource_count - remote_ids[j]) {
+          return false;
+        }
+        regions.push_back(ByteRegion{id,
+                                     local_ids[j] * bytes,
+                                     id,
+                                     remote_ids[j] * bytes,
+                                     lengths[j] * bytes});
+      }
+    }
+  }
+  if (bound != local.size()) {
+    LOG(ERROR) << "Missing INT8 PULL cache group";
+    return false;
   }
   // A PLAN_ONLY replica did not open a data session during PUSH negotiation.
   if (needs_session) {
@@ -1277,7 +1321,7 @@ bool MooncakeKVTransferEngine::pull_registered_buffers(
     std::lock_guard<std::mutex> lock(peer_mutex_);
     cache_peers_.at(remote_addr).holds_session = true;
   }
-  return move_memory_groups(remote_addr, mappings, MoveOpcode::READ);
+  return move_memory_regions(remote_addr, regions, MoveOpcode::READ);
 }
 
 bool MooncakeKVTransferEngine::move_memory_regions_with_session(
