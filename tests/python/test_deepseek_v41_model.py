@@ -28,6 +28,7 @@ import torch
 from tests.python._engram_reference import _tiny_engram_hash_state
 from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import distributed
+from xllm.python.attention import csa2_attention
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa2_attention import (
     Csa2AttentionBackend,
@@ -35,6 +36,7 @@ from xllm.python.attention.csa2_attention import (
     CSA2SharedRuntime,
     _cache_slots,
     _indexer_score,
+    _indexer_topk,
     _select_candidate_blocks,
     _window_visible_idxs,
     apply_interleaved_rope,
@@ -92,6 +94,15 @@ npu_only = pytest.mark.skipif(
 
 def _active_device() -> torch.device:
     return torch.device("npu:0") if _npu_available() else torch.device("cpu")
+
+
+@pytest.fixture(params=["cpu", "npu"])
+def csa2_a3_test_device(request: pytest.FixtureRequest) -> torch.device:
+    if request.param == "npu":
+        if not _npu_available() or current_platform.get_ascend_soc_generation() != "a3":
+            pytest.skip("requires Ascend A3")
+        return _active_device()
+    return torch.device("cpu")
 
 
 _DSV41_CONFIG = {
@@ -677,6 +688,29 @@ def test_ascend_load_maps_compressor_and_indexer(tmp_path: Path, monkeypatch: py
 _E2M1_GRID = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
+@npu_only
+def test_large_a3_e2m1_matches_lookup_at_rounding_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    if current_platform.get_ascend_soc_generation() != "a3":
+        pytest.skip("requires Ascend A3")
+
+    grid = torch.tensor(_E2M1_GRID)
+    midpoints = (grid[:-1] + grid[1:]) / 2
+    below = torch.nextafter(midpoints, torch.zeros_like(midpoints))
+    above = torch.nextafter(midpoints, torch.full_like(midpoints, float("inf")))
+    positive = torch.cat((grid, midpoints, below, above, torch.tensor([8.0, float("inf")])))
+    values = torch.cat((positive, -positive, torch.tensor([float("nan")])))
+    size = 128 * 1024
+    values = values.repeat((size + values.numel() - 1) // values.numel())[:size]
+    expected = dq._round_e2m1(values)
+
+    def reject_lookup(device: torch.device) -> None:
+        pytest.fail(f"large A3 input unexpectedly used lookup on {device}")
+
+    monkeypatch.setattr(dq, "_e2m1_tables", reject_lookup)
+    actual = dq._round_e2m1(values.to(_active_device())).cpu()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def _round_e2m1_slow(value: float) -> float:
     magnitude = abs(value)
     below = max((g for g in _E2M1_GRID if g <= magnitude), default=0.0)
@@ -944,6 +978,38 @@ def test_csa2_acl_graph_capacity_is_checked_at_construction(monkeypatch: pytest.
     assert explicit.graph_token_capacity_granularity == 8192
 
 
+def test_csa2_eager_capacity_uses_the_exact_forward_maximum(
+    monkeypatch: pytest.MonkeyPatch, csa2_a3_test_device: torch.device
+) -> None:
+    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
+    backend = _make_csa2_backend(cfg, csa2_a3_test_device)
+    if csa2_a3_test_device.type == "cpu":
+        monkeypatch.setattr(backend, "_on_a3", True)
+
+    for lengths, is_dummy, expected in [([3, 11], False, 11), ([2, 5], False, 5), ([1, 1], True, 0)]:
+        metadata = SimpleNamespace(
+            multi_block_tables=[],
+            is_prefill=False,
+            is_chunked_prefill=False,
+            is_dummy=is_dummy,
+            kv_seq_lens_host_values=lengths,
+            max_seq_len=32768,
+        )
+        backend.reset_forward(metadata)
+        backend.prepare_dsa_metadata_for_forward(metadata)
+        dsa = metadata.dsa_metadata
+        shared = backend._shared_runtime()
+        assert dsa.max_seq_len == (0 if is_dummy else 32768)
+
+        def reject_item(value: torch.Tensor) -> None:
+            pytest.fail("eager capacity synchronized a tensor scalar after metadata preparation")
+
+        with monkeypatch.context() as case:
+            case.setattr(torch.Tensor, "item", reject_item)
+            assert backend._committed_capacity(dsa, 2, dsa.seq_lens, shared) == expected // 2
+            assert backend._committed_capacity(dsa, 1, dsa.seq_lens, shared) == expected
+
+
 def _random_init_v41(lm: DeepseekV41ForCausalLM) -> None:
     with torch.no_grad():
         for name, param in lm.named_parameters():
@@ -1064,6 +1130,77 @@ def _make_forward_lm(
     return lm
 
 
+@pytest.mark.parametrize(("graph_mode", "reuse_ratio"), [(False, 2), (True, 2), (True, 1)])
+def test_csa2_decode_masks_follow_selection_and_layout(
+    monkeypatch: pytest.MonkeyPatch, csa2_a3_test_device: torch.device, graph_mode: bool, reuse_ratio: int
+) -> None:
+    device = csa2_a3_test_device
+    lm = _make_forward_lm(torch.float32, seed=7, device=device)
+    cfg = lm.cfg
+    layers = [layer.self_attn for layer in lm.model.layers]
+    monkeypatch.setattr(layers[3], "mode", replace(layers[3].mode, compress_ratio=reuse_ratio))
+    source_mask = csa2_attention._picked_row_mask
+    mask_builds: list[int] = []
+
+    def count_mask_build(idxs: torch.Tensor, num_rows: int) -> torch.Tensor:
+        mask_builds.append(num_rows)
+        return source_mask(idxs, num_rows)
+
+    monkeypatch.setattr(csa2_attention, "_picked_row_mask", count_mask_build)
+
+    def make_backend(on_a3: bool) -> Csa2AttentionBackend:
+        backend = _make_csa2_backend(cfg, device)
+        monkeypatch.setattr(backend, "_on_a3", on_a3)
+        backend.bind_kv_caches(_allocate_v41_layer_caches(cfg, 2, torch.float32, device=device))
+        return backend
+
+    reference = make_backend(False)
+    optimized = make_backend(True)
+    token_table = torch.tensor([[0], [1]], dtype=torch.int32, device=device)
+    block_tables = [torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device=device), token_table, token_table]
+
+    def run_layers(
+        backend: Csa2AttentionBackend, lengths: list[int], query: torch.Tensor, kv: torch.Tensor, ctx: Csa2LayerContext
+    ) -> tuple[torch.Tensor, list[int]]:
+        metadata = SimpleNamespace(
+            is_prefill=False,
+            is_chunked_prefill=False,
+            multi_block_tables=block_tables,
+            kv_seq_lens_host_values=lengths,
+        )
+        backend.reset_forward(metadata)
+        backend.prepare(metadata, graph_mode=graph_mode)
+        metadata.dsa_positions = ctx.positions
+        # Both ratios have the same one-row capacity in the graph case.
+        metadata.dsa_graph_token_capacity = 1
+        backend.prepare_dsa_metadata_for_forward(metadata)
+        outputs = []
+        mask_counts = []
+        for layer in layers:
+            layer._csa2_ctx = ctx
+            mask_builds.clear()
+            outputs.append(backend.execute_csa2_layer(query, kv, layer))
+            mask_counts.append(len(mask_builds))
+        return torch.stack(outputs), mask_counts
+
+    for lengths in ([1, 2], [2, 1]):
+        positions = torch.tensor(lengths, device=device) - 1
+        query = torch.randn(2, cfg.n_heads, cfg.head_dim).to(device)
+        kv = torch.randn(2, cfg.head_dim).to(device)
+        ctx = Csa2LayerContext(
+            x=torch.randn(2, cfg.hidden_size).to(device),
+            qr=torch.randn(2, cfg.q_lora_rank).to(device),
+            positions=positions,
+            cos_sin_cache=lm.model.compress_rotary.cos_sin_cache,
+        )
+        with torch.inference_mode():
+            expected, reference_counts = run_layers(reference, lengths, query, kv, ctx)
+            actual, optimized_counts = run_layers(optimized, lengths, query, kv, ctx)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert reference_counts == [2, 2, 2, 2, 2, 2]
+        assert optimized_counts == [2, 2, 2, 0 if reuse_ratio == 2 else 2, 2, 2]
+
+
 def test_compressor_math() -> None:
     lm = _make_forward_lm(torch.float32, seed=11)
     cfg = lm.cfg
@@ -1171,7 +1308,8 @@ def test_compressor_math() -> None:
     assert layer_caches[4].compress_score_state is None
 
 
-def test_indexer_scoring() -> None:
+@pytest.mark.parametrize("on_a3", [False, True])
+def test_indexer_scoring(on_a3: bool) -> None:
     torch.manual_seed(21)
     q = torch.randn(4, 3, 32)
     index_k = torch.randn(6, 32)
@@ -1189,10 +1327,38 @@ def test_indexer_scoring() -> None:
     score_pool = torch.tensor(
         [[1.0, 2.0, float("-inf"), float("-inf"), 3.0, 4.0, float("-inf"), float("-inf"), float("-inf"), float("-inf")]]
     )
-    pinned = _select_candidate_blocks(score_pool, torch.tensor([6]), topk_blocks=1, block_size=4)
+    pinned = _select_candidate_blocks(score_pool, torch.tensor([6]), topk_blocks=1, block_size=4, on_a3=on_a3)
     assert pinned.tolist() == [[False] * 4 + [True] * 4 + [False] * 2]
-    both = _select_candidate_blocks(score_pool, torch.tensor([6]), topk_blocks=2, block_size=4)
+    both = _select_candidate_blocks(score_pool, torch.tensor([6]), topk_blocks=2, block_size=4, on_a3=on_a3)
     assert both.tolist() == [[True] * 8 + [False] * 2]
+
+
+@pytest.mark.parametrize("index_topk", [2, 6, 7])
+def test_csa2_a3_topk_keeps_stable_picks_and_ignores_masked_scores(
+    monkeypatch: pytest.MonkeyPatch, csa2_a3_test_device: torch.device, index_topk: int
+) -> None:
+    hidden = float("-inf")
+    scores = torch.tensor(
+        [[2.0, 8.0, hidden, 8.0, 8.0, 1.0], [5.0, hidden, 2.0, hidden, hidden, hidden], [hidden] * 6],
+        device=csa2_a3_test_device,
+    )
+    sort_dtypes: list[torch.dtype] = []
+    sort = torch.Tensor.sort
+
+    def record_sort(value: torch.Tensor, *args: object, **kwargs: object) -> object:
+        sort_dtypes.append(value.dtype)
+        return sort(value, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "sort", record_sort)
+    actual = _indexer_topk(scores, index_topk, offset=10, on_a3=True)
+    if index_topk < scores.size(-1):
+        expected = [[11, 13], [10, 12], [-1, -1]]
+        assert sort_dtypes == [torch.float32]
+    else:
+        expected = [[10, 11, -1, 13, 14, 15], [10, -1, 12, -1, -1, -1], [-1] * 6]
+        assert not sort_dtypes
+    assert actual.dtype == torch.int32
+    assert actual.cpu().tolist() == expected
 
 
 def test_indexer_causal_visibility_and_candidate_pool() -> None:

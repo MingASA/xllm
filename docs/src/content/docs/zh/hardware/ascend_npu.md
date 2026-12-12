@@ -126,6 +126,10 @@ NNODES=2
 
 只需执行一次 `xllm serve`。启动器自动分配 rank 和各 rank 的端口，将日志写入 `log/node_0.log`、`log/node_1.log` 等文件，并在前台运行。不要传入 `--node_rank` 或再套一层按设备启动的循环。
 
+### Ascend 910C 上的 DeepSeek V4.1-Flash CSA2
+
+Ascend A3 上的 CSA2 使用向量核排列选中的列号，并对大张量直接执行 E2M1 舍入。Eager 执行根据主机端当次前向的实际最大上下文长度计算压缩 KV 容量。单 token 解码层在共用选列结果且查询位置、注意力布局一致时复用可见性掩码。
+
 ## 验证服务
 
 在另一个 shell 中，等待模型加载完成后查询 rank 0 的服务（本例端口为 `8010`）：
