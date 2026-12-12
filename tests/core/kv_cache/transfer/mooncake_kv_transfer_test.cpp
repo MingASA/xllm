@@ -2734,7 +2734,19 @@ TEST(MooncakeKVTransferDefaultTest, PullUsesRegisteredInt8PagesAndScaleViews) {
   mapping.group_id = cache_group_id(BlockType::KV);
   mapping.local_ids = {1, 0};
   mapping.remote_ids = {2, 3};
+  EXPECT_FALSE(
+      transfer.pull_kv_blocks(/*src_cluster_id=*/1, "peer", {mapping}));
+  auto& peer = observer->remote_layouts["peer"];
+  peer = transfer.local_cache_layout_;
+  peer.addr = "peer";
+  peer.cluster_id = 1;
+  peer.incarnation_id = "prefill";
+  ASSERT_TRUE(observer->link_sessions({1}, {"peer"}));
+  EXPECT_FALSE(
+      transfer.pull_kv_blocks(/*src_cluster_id=*/2, "peer", {mapping}));
+  EXPECT_TRUE(observer->move_calls.empty());
   ASSERT_TRUE(transfer.pull_kv_blocks(/*src_cluster_id=*/1, "peer", {mapping}));
+  EXPECT_TRUE(observer->close_session(/*cluster_id=*/1, "peer"));
   ASSERT_EQ(observer->move_calls.size(), 1U);
   const auto& moves = observer->move_calls.front().mappings;
   ASSERT_EQ(moves.size(), 4U);

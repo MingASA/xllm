@@ -63,6 +63,43 @@ bool set_remote_cache_peer(MooncakeTransferEngineCore* core,
   return true;
 }
 
+// PUSH can reshard or skip replicas. PULL reads the same TP rank, and its
+// buffer mappings must match even when that rank is not a PUSH writer.
+bool supports_direct_pull(const WorkerCacheLayoutManifest& source,
+                          const WorkerCacheLayoutManifest& destination) {
+  const auto& src = source.coordinates;
+  const auto& dst = destination.coordinates;
+  if (src.dp_size != dst.dp_size || src.tp_size != dst.tp_size ||
+      src.tp_rank != dst.tp_rank || src.cp_size != dst.cp_size ||
+      src.cp_rank != dst.cp_rank || src.kv_split_size != dst.kv_split_size ||
+      src.kv_split_rank != dst.kv_split_rank) {
+    return false;
+  }
+  return std::equal(
+      source.tensors.begin(),
+      source.tensors.end(),
+      destination.tensors.begin(),
+      destination.tensors.end(),
+      [](const CacheTensorManifest& a, const CacheTensorManifest& b) {
+        return a.cache_namespace == b.cache_namespace &&
+               a.layer_id == b.layer_id && a.role == b.role &&
+               a.group_id == b.group_id &&
+               a.mooncake_buffer_id == b.mooncake_buffer_id &&
+               !a.explicit_resource_offsets && !b.explicit_resource_offsets &&
+               a.storage_offset_bytes == 0 && b.storage_offset_bytes == 0 &&
+               a.scalar_type == b.scalar_type &&
+               a.element_bytes == b.element_bytes &&
+               a.block_token_capacity == b.block_token_capacity &&
+               a.physical_rows_per_resource == b.physical_rows_per_resource &&
+               a.resource_stride_bytes == b.resource_stride_bytes &&
+               a.stride == b.stride &&
+               std::equal(a.shape.begin() + 1,
+                          a.shape.end(),
+                          b.shape.begin() + 1,
+                          b.shape.end());
+      });
+}
+
 struct VirtualLayerManifest {
   const CacheTensorManifest* key = nullptr;
   const CacheTensorManifest* value = nullptr;
@@ -1014,6 +1051,9 @@ bool MooncakeKVTransferEngine::link_sessions(
           LocalCachePeer cache_peer;
           cache_peer.destination_manifest = *local_manifest;
           cache_peer.source_manifest = remote_manifests[index];
+          cache_peer.direct_pull =
+              local_manifest->layout_family == kHeadMajorInt8Layout &&
+              supports_direct_pull(cache_peer.source_manifest, *local_manifest);
           cache_peer.source_incarnation =
               remote_manifests[index].incarnation_id;
           cache_peer.source_layout_generation =
@@ -1177,6 +1217,34 @@ void MooncakeKVTransferEngine::record_pending_remote_unlink(
   std::lock_guard<std::mutex> lock(peer_mutex_);
   pending_remote_unlinks_[remote_addr] =
       PendingRemoteUnlink{cluster_id, destination_manifest};
+}
+
+bool MooncakeKVTransferEngine::pull_registered_buffers(
+    uint64_t cluster_id,
+    const std::string& remote_addr,
+    const std::vector<BufferTransferMapping>& mappings) {
+  std::lock_guard<std::mutex> operation_lock(peer_operation_mutex_);
+  bool needs_session = false;
+  {
+    std::lock_guard<std::mutex> lock(peer_mutex_);
+    const auto peer = cache_peers_.find(remote_addr);
+    if (peer == cache_peers_.end() || !peer->second.direct_pull ||
+        peer->second.source_manifest.cluster_id != cluster_id) {
+      LOG(ERROR) << "PULL requires matching registered buffers on "
+                 << remote_addr;
+      return false;
+    }
+    needs_session = !peer->second.holds_session;
+  }
+  // A PLAN_ONLY replica did not open a data session during PUSH negotiation.
+  if (needs_session) {
+    if (!open_local_session(remote_addr)) {
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(peer_mutex_);
+    cache_peers_.at(remote_addr).holds_session = true;
+  }
+  return move_memory_groups(remote_addr, mappings, MoveOpcode::READ);
 }
 
 bool MooncakeKVTransferEngine::move_memory_regions_with_session(

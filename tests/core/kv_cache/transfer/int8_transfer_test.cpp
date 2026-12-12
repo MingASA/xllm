@@ -143,6 +143,20 @@ TEST(Int8TransferTest, ReshardsHeadsAndScalesFromTwoWorkers) {
       planner.validate_destination_coverage(manifests, dst.manifest).ok());
 }
 
+TEST(Int8TransferTest, SameTpNegotiationRejectsOldFamilyAndWrongDtype) {
+  const auto dst = make_peer(/*tp_rank=*/0, /*tp_size=*/1).manifest;
+  auto src = dst;
+  src.addr = "source";
+  src.incarnation_id = "source";
+  ReshardPlanner planner;
+  ASSERT_TRUE(planner.validate_destination_coverage({src}, dst).ok());
+  src.layout_family = "token_head_dim";
+  EXPECT_FALSE(planner.validate_destination_coverage({src}, dst).ok());
+  src.layout_family = dst.layout_family;
+  src.tensors.back().scalar_type = static_cast<int32_t>(torch::kInt32);
+  EXPECT_FALSE(planner.validate_destination_coverage({src}, dst).ok());
+}
+
 TEST(Int8TransferTest, RejectsIncompleteAndReorderedScaleBuffers) {
   const auto peer = make_peer(/*tp_rank=*/0, /*tp_size=*/1);
   auto manifest = peer.manifest;

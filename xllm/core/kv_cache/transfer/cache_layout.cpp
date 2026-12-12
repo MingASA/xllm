@@ -196,6 +196,10 @@ Status validate_head_major_int8(const WorkerCacheLayoutManifest& manifest) {
   while (index < manifest.tensors.size()) {
     const CacheTensorManifest& key = manifest.tensors[index];
     if (key.shard.resource_scope == CacheResourceScope::SEQUENCE) {
+      if (key.role != KVCacheTensorRole::CONV &&
+          key.role != KVCacheTensorRole::SSM) {
+        return invalid("only recurrent state may use sequence resources");
+      }
       ++index;
       continue;
     }

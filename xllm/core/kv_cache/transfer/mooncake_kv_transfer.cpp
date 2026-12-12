@@ -659,8 +659,13 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
           spec_layout_, layer_ids, mappings, &buffer_mappings)) {
     return false;
   }
-  const bool success = mooncake_te_->move_memory_groups(
-      src_addr, buffer_mappings, MooncakeTransferEngine::MoveOpcode::READ);
+  const bool success = local_cache_layout_.layout_family == kHeadMajorInt8Layout
+                           ? mooncake_te_->pull_registered_buffers(
+                                 src_cluster_id, src_addr, buffer_mappings)
+                           : mooncake_te_->move_memory_groups(
+                                 src_addr,
+                                 buffer_mappings,
+                                 MooncakeTransferEngine::MoveOpcode::READ);
   if (!success) {
     LOG(ERROR) << "Pull KV cache mappings failed.";
     return false;
