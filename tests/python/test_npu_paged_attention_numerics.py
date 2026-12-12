@@ -1557,9 +1557,12 @@ def test_non_causal_decode_matches_live_prefix_without_prefill_flags(width: int,
         torch.testing.assert_close(actual.float().cpu(), expected, rtol=_OUTPUT_RTOL, atol=_OUTPUT_ATOL)
 
 
-@pytest.mark.parametrize(("dimension", "ratio"), [(128, 2), (128, 6), (256, 8)])
+@pytest.mark.parametrize(
+    ("dimension", "ratio", "compiled"),
+    [(128, 1, False), (128, 2, False), (128, 6, False), (256, 8, False), (128, 2, True)],
+)
 @torch.inference_mode()
-def test_int8_gqa_eager_paged_decode(dimension: int, ratio: int) -> None:
+def test_int8_gqa_paged_decode(dimension: int, ratio: int, compiled: bool) -> None:
     from xllm.python.attention.backend import LayerCache
     from xllm.python.attention.npu_int8_attention import NpuInt8AttentionBackend
     from xllm.python.platform import current_platform
@@ -1584,6 +1587,8 @@ def test_int8_gqa_eager_paged_decode(dimension: int, ratio: int) -> None:
     scales = [torch.full((num_pages, kv_heads, page), -11.0, device=device) for _ in range(2)]
     backend.bind_kv_caches([LayerCache(*caches, key_scale=scales[0], value_scale=scales[1])])
     layer = SimpleNamespace(layer_id=0)
+    execute = torch.compile(backend.execute, backend="inductor") if compiled else backend.execute
+    addresses = [tensor.data_ptr() for tensor in [*caches, *scales]]
 
     def step(
         counts: list[int],
@@ -1617,7 +1622,8 @@ def test_int8_gqa_eager_paged_decode(dimension: int, ratio: int) -> None:
         backend.prepare(metadata)
         packed = torch.randn((sum(counts), heads + 2 * kv_heads, dimension), generator=rng).bfloat16()
         query, key, value = packed.to(device).split([heads, kv_heads, kv_heads], 1)
-        output = backend.execute(query.flatten(1), key.flatten(1), value.flatten(1), layer)
+        output = execute(query.flatten(1), key.flatten(1), value.flatten(1), layer)
+        assert addresses == [tensor.data_ptr() for tensor in [*caches, *scales]]
         return *(tensor.float().cpu() for tensor in (query, key, value)), output.view_as(query).float().cpu()
 
     _, keys, values, prefill_output = step(lengths, lengths, True)

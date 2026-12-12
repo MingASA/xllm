@@ -123,3 +123,32 @@ def test_packed_padding_and_empty_shards_have_no_softmax_mass() -> None:
     torch.testing.assert_close(out, expected)
     assert lse is not None
     assert torch.isneginf(lse.cpu()).flatten().tolist() == [True, True, True, False, True, True]
+
+
+def test_compiled_reader_keeps_page_table_lengths_and_scales_live() -> None:
+    pytest.importorskip("triton")
+    if os.getenv("TRITON_INTERPRET") == "1":
+        device = torch.device("cpu")
+    else:
+        pytest.importorskip("torch_npu")
+        device = torch.device("npu")
+    from xllm_kernel.ops.attention.fia._triton.int8_paged import int8_paged_decode
+
+    def decode(q, k, v, ks, vs, table, lengths):
+        return int8_paged_decode(q, k, v, ks, vs, table, lengths, 0.125, True, 0, None).flatten(1) + 1
+
+    run = torch.compile(decode, backend="inductor", fullgraph=True)
+    q = torch.zeros(1, 2, 64, device=device)
+    k = torch.ones(2, 1, 32, 64, dtype=torch.int8, device=device)
+    v = torch.ones_like(k)
+    ks = torch.ones(2, 1, 32, device=device)
+    vs = torch.full_like(ks, float("nan"))
+    table = torch.zeros(1, 1, dtype=torch.int32, device=device)
+    lengths = torch.ones(1, dtype=torch.int32, device=device)
+    for block, count, magnitude in [(0, 3, 8), (1, 5, 2), (0, 1, 4)]:
+        table.fill_(block)
+        lengths.fill_(count)
+        vs[block].fill_(float("nan"))
+        vs[block, :, :count].fill_(magnitude)
+        output = run(q, k, v, ks, vs, table, lengths)
+        torch.testing.assert_close(output, torch.full_like(output, magnitude + 1))
