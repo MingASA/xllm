@@ -22,6 +22,7 @@ limitations under the License.
 
 #if defined(USE_NPU)
 #include <acl/acl_rt.h>
+#include <c10/core/DeviceGuard.h>
 #endif
 
 namespace xllm {
@@ -188,8 +189,18 @@ bool VmmKVRegistry::map(const std::string& model_id,
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>> targets;
   std::vector<size_t> new_scale_pages;
-  if (!collect_page_targets(model_id, offsets, targets, &new_scale_pages) ||
-      !MappedVirtualMemoryRegion::map_pages(targets)) {
+  if (!collect_page_targets(model_id, offsets, targets, &new_scale_pages)) {
+    return false;
+  }
+#if defined(USE_NPU)
+  // The single-rank coordinator can call directly from a scheduler thread
+  // instead of the device-bound memory service thread pool.
+  c10::OptionalDeviceGuard device_guard;
+  if (!new_scale_pages.empty()) {
+    device_guard.reset_device(device_);
+  }
+#endif
+  if (!MappedVirtualMemoryRegion::map_pages(targets)) {
     return false;
   }
 #if defined(USE_NPU)
