@@ -1802,3 +1802,29 @@ def test_int8_graph_writer_preserves_eager_rounding(batch: int, heads: int, dim:
         graph.replay()
         for actual, expected in zip(pages, reference):
             torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_int8_bulk_scatter_mixes_contiguous_and_fragmented_pages() -> None:
+    from xllm_kernel.ops.kv_cache.int8_npu import copy_quantized_kv, prepare_quantized_kv_runs
+    from xllm_kernel.ops.quantization import dynamic_quant
+
+    heads, page, dim = 3, 32, 96
+    slots = torch.cat((torch.arange(32), torch.arange(64, 96).flip(0), torch.tensor([39, 40])))
+    indices = ((slots[:, None] // page * heads + torch.arange(heads)) * page + slots[:, None] % page).flatten()
+    rng = torch.Generator().manual_seed(71)
+    shape = (slots.numel(), heads, dim)
+    key, key_scale = dynamic_quant(torch.randn(shape, dtype=torch.bfloat16, generator=rng).npu())
+    value, value_scale = dynamic_quant(torch.randn(shape, dtype=torch.bfloat16, generator=rng).npu())
+    inputs = (key, value, key_scale, value_scale)
+    expected = tuple(torch.full((3, heads, page, *x.shape[2:]), -1, dtype=x.dtype) for x in inputs)
+    pages = tuple(x.npu() for x in expected)
+    for buf, source in zip(expected, inputs, strict=True):
+        buf.view(3 * heads * page, -1).index_copy_(0, indices, source.cpu().reshape(indices.numel(), -1))
+
+    device_indices = indices.int().npu()
+    runs = prepare_quantized_kv_runs(device_indices, heads, dim)
+    assert runs.cpu().tolist() == [0, -1, 103]
+    copy_quantized_kv(device_indices, *inputs, *pages, runs=runs)
+    for result, reference in zip(pages, expected, strict=True):
+        torch.testing.assert_close(result.cpu(), reference, rtol=0, atol=0)
