@@ -162,8 +162,10 @@ void Options::validate(std::string_view model_type) const {
             (!cache.vmm_elastic() && num_speculative_tokens() == 0))
           << "Ascend INT8 PD with VMM requires fixed mappings and no draft.";
     }
-    CHECK(!enable_torch_compile())
-        << "Ascend INT8 KV requires eager or ACL Graph.";
+    CHECK(!enable_torch_compile() ||
+          (cp_size() == 1 && kv_split_size_effective() == 1 &&
+           num_speculative_tokens() == 0 && !cache.enable_shared_kv_cache()))
+        << "Compiled INT8 attention requires ordinary, unsharded decode.";
     CHECK(cp_size() == 1 ||
           (kv_split_size_effective() == 1 && num_speculative_tokens() == 0))
         << "INT8 CP requires replicated pages and ordinary decode.";

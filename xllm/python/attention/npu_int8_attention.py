@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 import torch
-from xllm_kernel.ops.attention.fia._triton.int8_paged import int8_paged_attention
+from xllm_kernel.ops.attention.fia._triton.int8_paged import int8_paged_attention, int8_paged_decode
 from xllm_kernel.ops.attention.fia.int8_prefix import (
     PrefixRows,
     extend_prefix_attention,
@@ -150,14 +150,45 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
         )
 
     def execute(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer: Attention) -> torch.Tensor:
-        metadata = cast("AttentionMetadata | None", self._metadata)
-        assert metadata is not None
         cache = self._kv_caches[layer.layer_id]
         query = q.view(-1, self.num_heads, self.head_dim).contiguous()
-        key = k.view(-1, self.num_kv_heads, self.head_dim)
-        value = v.view_as(key)
         key_pages = cache.key.transpose(1, 2)
         value_pages = cache.value.transpose(1, 2)
+        # AOT functionalization of an in-place scatter can clone the entire
+        # page pool. Keep the writer and host-list FIA prefill outside FX.
+        update = self._compiled_update if torch.compiler.is_compiling() else self._update
+        output = update(query, k, v, cache, key_pages, value_pages)
+        if output is not None:
+            return output
+        if torch.compiler.is_compiling():
+            return int8_paged_decode(
+                query,
+                key_pages,
+                value_pages,
+                cache.key_scale,
+                cache.value_scale,
+                self._block_table_i32,
+                self._metadata.kv_seq_lens,
+                self.scale,
+                self._causal,
+                self.sliding_window,
+                self._query_ends,
+            ).flatten(1)
+        return self._decode_stored(query, cache, key_pages, value_pages)
+
+    def _update(
+        self,
+        query: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cache: LayerCache,
+        key_pages: torch.Tensor,
+        value_pages: torch.Tensor,
+    ) -> torch.Tensor | None:
+        metadata = cast("AttentionMetadata | None", self._metadata)
+        assert metadata is not None
+        key = k.view(-1, self.num_kv_heads, self.head_dim)
+        value = v.view_as(key)
         context = get_forward_context_or_none()
         cp = context.cp_context if context is not None else None
         if cp is not None:
@@ -233,8 +264,10 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                     output,
                     lse,
                 )
-            return output.reshape(q.shape[0], self.num_heads * self.head_dim)
-        return self._decode_stored(query, cache, key_pages, value_pages)
+            return output.reshape(query.shape[0], self.num_heads * self.head_dim)
+        return None
+
+    _compiled_update = torch.compiler.disable(_update)
 
     def try_execute_qkv_mrope(
         self,

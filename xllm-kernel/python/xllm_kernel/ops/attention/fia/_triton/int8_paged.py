@@ -171,3 +171,51 @@ def int8_paged_attention(
         prefix_only,
     )
     return output, lse
+
+
+@torch.library.custom_op("xllm_kernel::int8_paged_decode", mutates_args=())
+def int8_paged_decode(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    key_scale: torch.Tensor,
+    value_scale: torch.Tensor,
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+    scale: float,
+    causal: bool,
+    window: int,
+    query_ends: torch.Tensor | None,
+) -> torch.Tensor:
+    """Read-only Inductor boundary. Page IDs and visible lengths stay on device."""
+    output, _ = int8_paged_attention(
+        query,
+        key,
+        value,
+        key_scale,
+        value_scale,
+        table,
+        lengths,
+        scale,
+        causal=causal,
+        window=window,
+        query_ends=query_ends,
+    )
+    return output
+
+
+@int8_paged_decode.register_fake
+def _decode_shape(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    key_scale: torch.Tensor,
+    value_scale: torch.Tensor,
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+    scale: float,
+    causal: bool,
+    window: int,
+    query_ends: torch.Tensor | None,
+) -> torch.Tensor:
+    return torch.empty_like(query, memory_format=torch.contiguous_format)
