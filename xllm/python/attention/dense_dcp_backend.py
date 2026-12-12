@@ -71,7 +71,7 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
-        self._int8 = any(cache.key_scale is not None for cache in kv_caches)
+        self._int8 = any(cache.key is not None and cache.key.dtype == torch.int8 for cache in kv_caches)
         if self._int8:
             from xllm.python.attention.npu_int8_attention import validate_int8_pages
 
@@ -94,7 +94,10 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
             state.block_table = metadata.block_table
 
     def prepare_graph_replay(self, metadata: AttentionMetadata) -> None:
-        self.prepare(metadata, graph_mode=True)
+        if self._int8:
+            self.prepare(metadata, graph_mode=True)
+        else:
+            super().prepare_graph_replay(metadata)
 
     def execute(
         self,

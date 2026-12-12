@@ -104,6 +104,9 @@ def _create_attention_backend(
             max_swa_kv_len=config.get("max_swa_kv_len"),
         )
     if is_npu:
+        int8_pages = config.get("kv_cache_dtype") == "int8" and not config.get("enable_mla", False)
+        if int8_pages and dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError("Dense INT8 KV requires BF16 or FP16 activations")
         dcp_group = distributed.dcp_group(device)
         if (
             dcp_group is not None
@@ -176,15 +179,13 @@ def _create_attention_backend(
                 index_topk=index_topk,
                 max_num_reqs=max(int(config.get("max_seqs_per_batch", 1)), 1) * _decode_batch_width(config),
             )
-        if config.get("kv_cache_dtype") == "int8" and not config.get("enable_mla", False):
+        if int8_pages:
             from xllm.python.attention.npu_int8_attention import NpuInt8AttentionBackend
 
             if int(parallel_config.get("kv_split_size", 1)) > 1:
                 raise ValueError("sharded INT8 pages require a dense DCP execution group")
             if first_attention.sliding_window > 0 and int(parallel_config.get("cp_size", 1)) > 1:
                 raise ValueError("Ascend INT8 CP requires full attention")
-            if dtype not in (torch.bfloat16, torch.float16):
-                raise ValueError("Dense INT8 KV requires BF16 or FP16 activations")
             return NpuInt8AttentionBackend(
                 num_heads=first_attention.num_heads,
                 num_kv_heads=first_attention.num_kv_heads,

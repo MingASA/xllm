@@ -52,7 +52,9 @@ def _paged_attention(
             before = tl.load(ends + mid) <= token
             low = tl.where(before, mid + 1, low)
             high = tl.where(before, high, mid)
-        request = low
+        # Padding after the final packed query has no request. Keep the
+        # address valid, then mask the entire attention interval below.
+        request = tl.minimum(low, requests - 1)
         end = tl.load(ends + request)
         count = end - tl.load(ends + request - 1, request > 0, 0)
 
@@ -63,6 +65,8 @@ def _paged_attention(
         stop = length - count
     elif causal:
         stop = visible
+    if width == 0:
+        stop = tl.where(token < end, stop, 0)
     start = token * 0
     if window > 0:
         start = tl.maximum(visible - window, 0)
@@ -124,10 +128,12 @@ def int8_paged_attention(
     tokens, heads, dim = query.shape
     pages, kv_heads, page_size, _ = key.shape
     requests, columns = table.shape
+    if requests == 0 or heads % kv_heads or key.size(-1) != dim:
+        raise ValueError("paged INT8 attention requires nonempty request rows and matching grouped heads")
     if lengths.shape != (requests,) or not lengths.is_contiguous() or table.stride(1) != 1:
         raise ValueError("paged INT8 attention requires one live length per request and dense page columns")
     if query_ends is None:
-        if not requests or tokens % requests:
+        if tokens % requests:
             raise ValueError("uniform INT8 decode requires complete query groups")
         width = tokens // requests
     else:
