@@ -109,8 +109,8 @@ class VmmKVRegions final {
   bool collect_page_targets(
       const std::vector<offset_t>& offsets,
       size_t common_block_bytes,
-      std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets)
-      const;
+      std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets,
+      std::vector<size_t>* new_scale_pages = nullptr) const;
   size_t mapping_block_bytes() const;
 
   std::vector<std::unique_ptr<MappedVirtualMemoryRegion>> k_regions_;

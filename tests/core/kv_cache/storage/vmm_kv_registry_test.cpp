@@ -835,6 +835,8 @@ TEST_F(VmmIndexedKVCacheRegistryTest, Int8ScalePagesMapAndRecycleWithKV) {
   SharedPhysicalPageMapping mapping;
   mapping.init(device_, pool.get_all_pages(), page_size_);
   ASSERT_TRUE(registry_.map("int8", {0}));
+  expect_block_pattern(tensors[2], blocks - 1, /*pattern=*/0);
+  expect_block_pattern(tensors[3], blocks - 1, /*pattern=*/0);
   // A second logical group cannot fit. No partially mapped role may remain.
   EXPECT_EQ(pool.num_available(), pool_pages() - 34);
   EXPECT_FALSE(registry_.map("int8", {static_cast<offset_t>(page_size_)}));
@@ -853,6 +855,8 @@ TEST_F(VmmIndexedKVCacheRegistryTest, Int8ScalePagesMapAndRecycleWithKV) {
     fill_block_pattern(
         tensors[role], blocks - 1, static_cast<uint8_t>(11 + role));
   }
+  // Mapping the same range again must preserve a cached prefix.
+  ASSERT_TRUE(registry_.map("int8", {0}));
   for (size_t role = 0; role < tensors.size(); ++role) {
     expect_global_block_pattern(mapping,
                                 addresses[role],
@@ -865,6 +869,51 @@ TEST_F(VmmIndexedKVCacheRegistryTest, Int8ScalePagesMapAndRecycleWithKV) {
   ASSERT_TRUE(registry_.map("int8", {static_cast<offset_t>(page_size_)}));
   EXPECT_TRUE(registry_.get_global_offsets_for_block("int8", 0, blocks));
   EXPECT_EQ(cache.get_v_cache_scale()->data_ptr(), tensors.back().data_ptr());
+  expect_block_pattern(tensors[2], 2 * blocks - 1, /*pattern=*/0);
+  expect_block_pattern(tensors[3], 2 * blocks - 1, /*pattern=*/0);
+}
+
+TEST_F(VmmIndexedKVCacheRegistryTest,
+       Int8HybridAndDraftMapDifferentScaleWidths) {
+  const int64_t blocks =
+      static_cast<int64_t>(page_size_ / (kBlockSize * sizeof(float)));
+  const auto create = [&](const std::string& id,
+                          int64_t heads,
+                          const std::vector<bool>& owned) {
+    const int64_t layers = static_cast<int64_t>(owned.size());
+    const std::vector<int64_t> shape{blocks, kBlockSize, heads, 32};
+    registry_.create_k_tensors(id, shape, torch::kInt8, layers, owned);
+    registry_.create_v_tensors(id, shape, torch::kInt8, layers, owned);
+    return registry_.create_scale_tensors(id, {blocks, heads, kBlockSize});
+  };
+  auto [target_k, target_v] = create("target", /*heads=*/2, {false, true});
+  auto [draft_k, draft_v] = create("draft", /*heads=*/1, {true});
+  ASSERT_FALSE(target_k.front().defined());
+  ASSERT_FALSE(target_v.front().defined());
+  ASSERT_TRUE(registry_.bind_mapping_group("target", {"target", "draft"}));
+  ASSERT_TRUE(registry_.map("target", {0}));
+  // K and V use 16 pages each plus two per scale on the target.
+  // The draft consumes half as many pages per tensor.
+  auto& pool = PhysicalPagePool::get_instance();
+  EXPECT_EQ(pool.num_available(), pool_pages() - 54);
+  EXPECT_FALSE(registry_.get_global_offsets_for_block("target", 0, 0));
+  const auto target =
+      registry_.get_global_offsets_for_block("target", 1, blocks - 1);
+  const auto draft =
+      registry_.get_global_offsets_for_block("draft", 0, blocks - 1);
+  ASSERT_TRUE(target);
+  ASSERT_TRUE(draft);
+  EXPECT_NE(target->k_scale_offset, draft->k_scale_offset);
+  EXPECT_NE(target->v_scale_offset, draft->v_scale_offset);
+  fill_block_pattern(target_k.back(), blocks - 1, /*pattern=*/11);
+  fill_block_pattern(draft_v.front(), blocks - 1, /*pattern=*/23);
+  ASSERT_TRUE(registry_.map("draft", {0}));
+  expect_block_pattern(target_k.back(), blocks - 1, /*pattern=*/11);
+  expect_block_pattern(draft_v.front(), blocks - 1, /*pattern=*/23);
+  expect_block_pattern(target_v.back(), blocks - 1, /*pattern=*/0);
+  expect_block_pattern(draft_k.front(), blocks - 1, /*pattern=*/0);
+  ASSERT_TRUE(registry_.unmap("draft", {0}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
 }
 
 TEST_F(VmmIndexedKVCacheRegistryTest,

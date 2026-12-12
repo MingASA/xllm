@@ -93,8 +93,8 @@ class VmmKVRegistry final {
   bool collect_page_targets(
       const std::string& model_id,
       const std::vector<offset_t>& offsets,
-      std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets)
-      const;
+      std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets,
+      std::vector<size_t>* new_scale_pages = nullptr) const;
   void mark_mapping_started(const std::string& model_id);
 
   mutable std::mutex mutex_;

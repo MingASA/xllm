@@ -247,8 +247,8 @@ size_t VmmKVRegions::mapping_block_bytes() const {
 bool VmmKVRegions::collect_page_targets(
     const std::vector<offset_t>& offsets,
     size_t common_block_bytes,
-    std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets)
-    const {
+    std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets,
+    std::vector<size_t>* new_scale_pages) const {
   const size_t model_block_bytes = mapping_block_bytes();
   if (model_block_bytes == 0 || common_block_bytes == 0 ||
       model_block_bytes % common_block_bytes != 0 ||
@@ -318,11 +318,27 @@ bool VmmKVRegions::collect_page_targets(
     }
     return true;
   };
-  return append_role(k_regions_, k_block_bytes_) &&
-         append_role(v_regions_, v_block_bytes_) &&
-         append_role(index_regions_, index_block_bytes_) &&
-         append_role(k_scale_regions_, scale_block_bytes_) &&
-         append_role(v_scale_regions_, scale_block_bytes_);
+  if (!append_role(k_regions_, k_block_bytes_) ||
+      !append_role(v_regions_, v_block_bytes_) ||
+      !append_role(index_regions_, index_block_bytes_)) {
+    return false;
+  }
+  const size_t first_scale = targets.size();
+  if (!append_role(k_scale_regions_, scale_block_bytes_) ||
+      !append_role(v_scale_regions_, scale_block_bytes_)) {
+    return false;
+  }
+  if (new_scale_pages != nullptr) {
+    new_scale_pages->reserve(new_scale_pages->size() + targets.size() -
+                             first_scale);
+    for (size_t i = first_scale; i < targets.size(); ++i) {
+      const auto& [region, offset] = targets[i];
+      if (region->get_phy_page_id(offset) < 0) {
+        new_scale_pages->emplace_back(i);
+      }
+    }
+  }
+  return true;
 }
 
 bool VmmKVRegions::can_prepare_mapping(
