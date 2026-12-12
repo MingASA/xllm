@@ -382,6 +382,11 @@ QuantizedKVCacheTensors create_quantized_kv_cache_tensors(
 #if defined(USE_NPU)
     // FIA antiquant mode 5 addresses FP32 scales as [block, KV head, token].
     std::swap(shape[1], shape[2]);
+    if (create_options.enable_kv_cache_huge_page_allocator() &&
+        create_options.tensor_allocator() == nullptr) {
+      return alloc_npu_zeroed_tensor(
+          shape, torch::kFloat32, ACL_FORMAT_ND, create_options);
+    }
 #endif
     return alloc_cache_tensor(role, shape, torch::kFloat32, create_options);
   };
