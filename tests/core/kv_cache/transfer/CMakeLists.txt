@@ -138,6 +138,7 @@ if(USE_NPU)
   )
   set_tests_properties(
     VmmHierarchyKVTransferTest.RestoresVirtualKVAfterSourcePagesAreUnmapped
+    VmmHierarchyKVTransferTest.RestoresInt8PagesAndScalesAfterSourcePagesAreUnmapped
     VmmHierarchyKVTransferTest.RestoresVirtualMLAAndIndexAfterSourcePagesAreUnmapped
     PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
   )

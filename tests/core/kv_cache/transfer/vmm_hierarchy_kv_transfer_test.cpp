@@ -58,7 +58,7 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
     }
   }
 
-  void run_round_trip(const ModelArgs& model_args) {
+  void run_round_trip(const ModelArgs& model_args, bool int8_kv = false) {
     constexpr int64_t kBlockSize = 128;
     constexpr int64_t kLayerCount = 2;
     constexpr int64_t kHostBlockId = 2;
@@ -68,8 +68,12 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
     capacity.n_blocks(1).block_size(kBlockSize).n_layers(kLayerCount);
     CacheLayoutOptions layout_options;
     layout_options.block_size = kBlockSize;
+    if (int8_kv) {
+      layout_options.kv_cache_dtype = "int8";
+    }
     capacity.model_layout(
         std::make_shared<const ModelCacheLayout>(model_args, layout_options));
+    capacity.scale_slot_size(capacity.model_layout()->scale_slot_size());
     const VmmKVLayout layout(capacity);
     const int64_t blocks_per_page =
         static_cast<int64_t>(layout.page_layout(page_size_).blocks_per_page());
@@ -80,7 +84,7 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
     pool_initialized_ = true;
 
     capacity.n_blocks(2 * blocks_per_page);
-    const KVCacheShape cache_shape(capacity, model_args, /*world_size=*/1);
+    const KVCacheShape cache_shape(capacity, *capacity.model_layout());
     KVCacheCreateOptions create_options(*capacity.model_layout());
     create_options.device(device_.unwrap())
         .model_id("host_round_trip")
@@ -100,17 +104,32 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
     for (size_t layer = 0; layer < caches.size(); ++layer) {
       const BlockTypeTensorMap tensors =
           caches[layer].get_block_type_tensors(BlockType::KV);
-      ASSERT_EQ(tensors.size(), model_args.index_n_heads() > 0 ? 3U : 2U);
+      if (int8_kv) {
+        ASSERT_EQ(tensors.size(), 4U);
+        EXPECT_EQ(tensors.at(KVCacheTensorRole::KEY).scalar_type(),
+                  torch::kInt8);
+        EXPECT_EQ(tensors.at(KVCacheTensorRole::VALUE).scalar_type(),
+                  torch::kInt8);
+        EXPECT_EQ(tensors.at(KVCacheTensorRole::KEY_SCALE).scalar_type(),
+                  torch::kFloat32);
+        EXPECT_EQ(tensors.at(KVCacheTensorRole::VALUE_SCALE).scalar_type(),
+                  torch::kFloat32);
+      } else {
+        ASSERT_EQ(tensors.size(), model_args.index_n_heads() > 0 ? 3U : 2U);
+      }
       for (const auto& [role, tensor] : tensors) {
         const torch::Tensor block = tensor[source_block_id];
         const int64_t offset =
             static_cast<int64_t>(layer * 10) + static_cast<int32_t>(role);
-        const torch::Tensor values =
+        torch::Tensor values =
             (torch::arange(block.numel(), torch::kInt64) + offset)
                 .remainder(127)
-                .reshape(block.sizes())
-                .to(block.options());
-        block.copy_(values);
+                .reshape(block.sizes());
+        if (role == KVCacheTensorRole::KEY_SCALE ||
+            role == KVCacheTensorRole::VALUE_SCALE) {
+          values = (values.to(torch::kFloat32) + 1) / 257;
+        }
+        block.copy_(values.to(block.options()));
         expected[layer].emplace(role, tensor[source_block_id].cpu());
       }
     }
@@ -143,7 +162,14 @@ class VmmHierarchyKVTransferTest : public ::testing::Test {
     for (const KVCache& cache : caches) {
       for (const auto& [role, tensor] :
            cache.get_block_type_tensors(BlockType::KV)) {
-        tensor[destination_block_id].zero_();
+        if (role == KVCacheTensorRole::KEY_SCALE ||
+            role == KVCacheTensorRole::VALUE_SCALE) {
+          // Fresh scale mappings must not expose bytes from recycled pages.
+          const auto scales = tensor[destination_block_id].cpu();
+          EXPECT_TRUE(torch::equal(scales, torch::zeros_like(scales)));
+        } else {
+          tensor[destination_block_id].zero_();
+        }
       }
     }
     ASSERT_EQ(device_.synchronize_default_stream(), 0);
@@ -192,6 +218,14 @@ TEST_F(VmmHierarchyKVTransferTest,
       .n_kv_heads(1)
       .head_dim(64);
   run_round_trip(model_args);
+}
+
+TEST_F(VmmHierarchyKVTransferTest,
+       RestoresInt8PagesAndScalesAfterSourcePagesAreUnmapped) {
+  ModelArgs model_args;
+  model_args.model_type("qwen3").n_layers(2).n_heads(4).n_kv_heads(2).head_dim(
+      32);
+  run_round_trip(model_args, /*int8_kv=*/true);
 }
 
 TEST_F(VmmHierarchyKVTransferTest,
