@@ -148,9 +148,12 @@ void Options::validate(std::string_view model_type) const {
         << "Ascend INT8 KV requires device pages and scales.";
     if (enable_disagg_pd()) {
       const auto& cache = KVCacheConfig::get_instance();
-      CHECK(cp_size() == 1 && kv_split_size_effective() == 1 &&
-            layerwise_split_size() == 1 && !cache.enable_shared_kv_cache())
+      CHECK(kv_split_size_effective() == 1 && layerwise_split_size() == 1 &&
+            !cache.enable_shared_kv_cache())
           << "Ascend INT8 PD requires per-layer, unsharded KV pages.";
+      CHECK(cp_size() == 1 ||
+            (kv_cache_transfer_mode() == "PUSH" && !cache.enable_vmm_kvcache()))
+          << "INT8 PD with replicated CP requires static PUSH transfers.";
       CHECK(!cache.enable_vmm_kvcache() ||
             (!cache.vmm_elastic() && num_speculative_tokens() == 0))
           << "Ascend INT8 PD with VMM requires fixed mappings and no draft.";
