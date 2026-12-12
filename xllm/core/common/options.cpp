@@ -145,12 +145,12 @@ void Options::validate(std::string_view model_type) const {
           !is_mla_model_type(model_type) && !is_deepseek_v4_family(model_type))
         << "GQA INT8 KV cache requires the Ascend 910C Python Executor.";
     const auto& cache = KVCacheConfig::get_instance();
-    CHECK(!enable_kvcache_store())
-        << "INT8 external cache requires a versioned Store schema.";
+    CHECK(!enable_kvcache_store() || host_blocks_factor() > 1.0)
+        << "INT8 Store requires Host KV pages with host_blocks_factor > 1.";
     CHECK(host_blocks_factor() <= 1.0 ||
-          (!cache.enable_vmm_kvcache() && !cache.enable_shared_kv_cache() &&
-           cp_size() == 1 && kv_split_size_effective() == 1))
-        << "INT8 Host KV requires static per-layer pages without KV sharding.";
+          (!cache.enable_shared_kv_cache() && cp_size() == 1 &&
+           kv_split_size_effective() == 1))
+        << "INT8 Host KV requires per-layer pages without KV sharding.";
     if (enable_disagg_pd()) {
       CHECK(kv_split_size_effective() == 1 && layerwise_split_size() == 1 &&
             !cache.enable_shared_kv_cache())
