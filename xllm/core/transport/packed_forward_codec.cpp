@@ -92,7 +92,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
                                 : PackedInputDomain::LLM;
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
-constexpr uint16_t kPackedInputSchemaVersion = 17;
+constexpr uint16_t kPackedInputSchemaVersion = 18;
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
 struct RawInputLayoutHeader final {
@@ -562,6 +562,8 @@ inline void write_virtual_kv_cache_layer_global_offsets(
     write_vector(buffer, layer.k_offsets);
     write_vector(buffer, layer.v_offsets);
     write_vector(buffer, layer.index_offsets);
+    write_vector(buffer, layer.k_scale_offsets);
+    write_vector(buffer, layer.v_scale_offsets);
   }
 }
 
@@ -595,6 +597,8 @@ inline void write_virtual_kv_cache_layer_global_offsets(
     write_vector(context.descriptor, layer.k_offsets);
     write_vector(context.descriptor, layer.v_offsets);
     write_vector(context.descriptor, layer.index_offsets);
+    write_vector(context.descriptor, layer.k_scale_offsets);
+    write_vector(context.descriptor, layer.v_scale_offsets);
   }
 }
 
@@ -1448,6 +1452,8 @@ inline void read_virtual_kv_cache_layer_global_offsets(
     read_vector(buffer, layer.k_offsets);
     read_vector(buffer, layer.v_offsets);
     read_vector(buffer, layer.index_offsets);
+    read_vector(buffer, layer.k_scale_offsets);
+    read_vector(buffer, layer.v_scale_offsets);
   }
 }
 
@@ -1487,6 +1493,8 @@ inline void read_virtual_kv_cache_layer_global_offsets(
     read_vector(context, layer.k_offsets);
     read_vector(context, layer.v_offsets);
     read_vector(context, layer.index_offsets);
+    read_vector(context, layer.k_scale_offsets);
+    read_vector(context, layer.v_scale_offsets);
   }
 }
 

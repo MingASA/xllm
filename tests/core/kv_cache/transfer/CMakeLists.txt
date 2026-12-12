@@ -116,6 +116,18 @@ cc_test(
 if(USE_NPU)
   cc_test(
     NAME
+      int8_transfer_test
+    CPU_ONLY
+    SRCS
+      int8_transfer_test.cpp
+    DEPS
+      :kv_cache
+      :reshard_planner
+      GTest::gtest_main
+  )
+
+  cc_test(
+    NAME
       vmm_hierarchy_kv_transfer_test
     SRCS
       vmm_hierarchy_kv_transfer_test.cpp

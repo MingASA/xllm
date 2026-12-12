@@ -385,6 +385,11 @@ WorkerMemoryClient::get_vmm_kv_offsets(const std::string& model_id,
     const size_t num_blocks = block_ids.size();
     if (static_cast<size_t>(layer_proto.k_offsets_size()) != num_blocks ||
         static_cast<size_t>(layer_proto.v_offsets_size()) != num_blocks ||
+        layer_proto.k_scale_offsets_size() !=
+            layer_proto.v_scale_offsets_size() ||
+        (layer_proto.k_scale_offsets_size() != 0 &&
+         static_cast<size_t>(layer_proto.k_scale_offsets_size()) !=
+             num_blocks) ||
         (layer_proto.index_offsets_size() != 0 &&
          static_cast<size_t>(layer_proto.index_offsets_size()) != num_blocks)) {
       LOG(ERROR) << "Invalid virtual-memory offset count at layer " << i;
@@ -397,6 +402,10 @@ WorkerMemoryClient::get_vmm_kv_offsets(const std::string& model_id,
                            layer_proto.v_offsets().end());
     layer.index_offsets.assign(layer_proto.index_offsets().begin(),
                                layer_proto.index_offsets().end());
+    layer.k_scale_offsets.assign(layer_proto.k_scale_offsets().begin(),
+                                 layer_proto.k_scale_offsets().end());
+    layer.v_scale_offsets.assign(layer_proto.v_scale_offsets().begin(),
+                                 layer_proto.v_scale_offsets().end());
     layer_offsets.emplace_back(std::move(layer));
   }
   return layer_offsets;

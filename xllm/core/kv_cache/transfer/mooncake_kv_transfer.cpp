@@ -58,16 +58,14 @@ std::vector<std::string> collect_failed_request_ids(
   return request_ids;
 }
 
-void validate_virtual_kv_cache_global_offsets(
-    const VirtualKVCacheLayerGlobalOffsets& offsets) {
-  CHECK_EQ(offsets.k_offsets.empty(), offsets.v_offsets.empty());
-  if (offsets.k_offsets.empty()) {
-    CHECK(offsets.index_offsets.empty());
-    return;
-  }
-  CHECK_EQ(offsets.k_offsets.size(), offsets.v_offsets.size());
-  CHECK(offsets.index_offsets.empty() ||
-        offsets.index_offsets.size() == offsets.k_offsets.size());
+bool valid_virtual_offsets(const VirtualKVCacheLayerGlobalOffsets& offsets) {
+  const size_t count = offsets.k_offsets.size();
+  const size_t scales = offsets.k_scale_offsets.size();
+  return offsets.v_offsets.size() == count &&
+         (offsets.index_offsets.empty() ||
+          offsets.index_offsets.size() == count) &&
+         offsets.v_scale_offsets.size() == scales &&
+         (scales == 0 || (scales == count && offsets.index_offsets.empty()));
 }
 
 void merge_virtual_kv_cache_global_offsets(
@@ -77,7 +75,7 @@ void merge_virtual_kv_cache_global_offsets(
     return;
   }
   for (const VirtualKVCacheLayerGlobalOffsets& offsets : layer_offsets) {
-    validate_virtual_kv_cache_global_offsets(offsets);
+    CHECK(valid_virtual_offsets(offsets));
   }
   if (merged_layer_offsets.empty()) {
     merged_layer_offsets = layer_offsets;
@@ -86,24 +84,21 @@ void merge_virtual_kv_cache_global_offsets(
 
   CHECK_EQ(merged_layer_offsets.size(), layer_offsets.size());
   for (size_t layer_id = 0; layer_id < layer_offsets.size(); ++layer_id) {
-    validate_virtual_kv_cache_global_offsets(merged_layer_offsets[layer_id]);
-    auto& index_target = merged_layer_offsets[layer_id].index_offsets;
-    const auto& index_source = layer_offsets[layer_id].index_offsets;
-    auto& k_target = merged_layer_offsets[layer_id].k_offsets;
-    const auto& k_source = layer_offsets[layer_id].k_offsets;
-    if (!k_target.empty() && !k_source.empty()) {
-      CHECK_EQ(index_target.empty(), index_source.empty());
+    auto& target = merged_layer_offsets[layer_id];
+    const auto& source = layer_offsets[layer_id];
+    if (!target.k_offsets.empty() && !source.k_offsets.empty()) {
+      CHECK_EQ(target.index_offsets.empty(), source.index_offsets.empty());
+      CHECK_EQ(target.k_scale_offsets.empty(), source.k_scale_offsets.empty());
     }
-    index_target.reserve(index_target.size() + index_source.size());
-    index_target.insert(
-        index_target.end(), index_source.begin(), index_source.end());
-    k_target.reserve(k_target.size() + k_source.size());
-    k_target.insert(k_target.end(), k_source.begin(), k_source.end());
-
-    std::vector<uint64_t>& v_target = merged_layer_offsets[layer_id].v_offsets;
-    const std::vector<uint64_t>& v_source = layer_offsets[layer_id].v_offsets;
-    v_target.reserve(v_target.size() + v_source.size());
-    v_target.insert(v_target.end(), v_source.begin(), v_source.end());
+    const auto append = [](std::vector<uint64_t>& dst,
+                           const std::vector<uint64_t>& src) {
+      dst.insert(dst.end(), src.begin(), src.end());
+    };
+    append(target.k_offsets, source.k_offsets);
+    append(target.v_offsets, source.v_offsets);
+    append(target.index_offsets, source.index_offsets);
+    append(target.k_scale_offsets, source.k_scale_offsets);
+    append(target.v_scale_offsets, source.v_scale_offsets);
   }
 }
 
@@ -217,6 +212,9 @@ void MooncakeKVTransferBase::configure_cache_layout(
 
 #if defined(USE_NPU)
   context.backend = "npu";
+  if (model_layout.enable_kv_cache_quant() && !model_layout.enable_mla()) {
+    context.layout_family = kHeadMajorInt8Layout;
+  }
 #elif defined(USE_MLU)
   context.backend = "mlu";
 #elif defined(USE_DCU)
@@ -645,6 +643,10 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
     const uint64_t src_cluster_id,
     const std::string& src_addr,
     const std::vector<KVTransferMapping>& mappings) {
+  if (local_cache_layout_.layout_family == kHeadMajorInt8Layout) {
+    return mooncake_te_->pull_registered_buffers(
+        src_cluster_id, src_addr, mappings);
+  }
   std::vector<int64_t> layer_ids;
   std::vector<MooncakeTransferEngine::BufferTransferMapping> buffer_mappings;
   if (!append_buffer_mappings(
@@ -787,8 +789,13 @@ void MooncakeVmmKVTransfer::register_kv_cache(
       kv_cache_shape.key_cache_shape();
 
   CHECK(!key_cache_shape.empty());
+  const bool separate_scales =
+      pending_registration_context_.has_value() &&
+      pending_registration_context_->layout_family == kHeadMajorInt8Layout;
   const int64_t data_size =
-      static_cast<int64_t>(torch::scalarTypeToTypeMeta(dtype).itemsize());
+      separate_scales
+          ? sizeof(int8_t)
+          : static_cast<int64_t>(torch::scalarTypeToTypeMeta(dtype).itemsize());
   int64_t count_per_block = 1;
   for (size_t i = 1; i < key_cache_shape.size(); ++i) {
     CHECK_GT(key_cache_shape[i], 0);
@@ -805,17 +812,18 @@ void MooncakeVmmKVTransfer::register_kv_cache(
     registration_context = *pending_registration_context_;
     registration_context->layout_family.append("_virtual_memory_v2");
     const VmmKVTransferRegion memory_region = memory_provider_->memory_region();
-    tensor_manifests.reserve(kv_caches.size() * 3);
+    tensor_manifests.reserve(kv_caches.size() * (separate_scales ? 4 : 3));
     for (int64_t layer_id = 0; layer_id < num_layers_; ++layer_id) {
       const std::vector<KVCacheTensor> transfer_tensors =
           get_mooncake_tensors(kv_caches[static_cast<size_t>(layer_id)]);
       for (const KVCacheTensor& cache_tensor : transfer_tensors) {
         CHECK(cache_tensor.role == KVCacheTensorRole::KEY ||
               cache_tensor.role == KVCacheTensorRole::VALUE ||
-              cache_tensor.role == KVCacheTensorRole::INDEX)
-            << "VirtualMemory MoonCake transfer supports only K/V/INDEX "
-               "tensors, "
-               "role="
+              cache_tensor.role == KVCacheTensorRole::INDEX ||
+              (separate_scales &&
+               (cache_tensor.role == KVCacheTensorRole::KEY_SCALE ||
+                cache_tensor.role == KVCacheTensorRole::VALUE_SCALE)))
+            << "Unsupported VirtualMemory Mooncake transfer tensor, role="
             << cache_tensor.role.to_string();
         const torch::Tensor& tensor = cache_tensor.tensor;
         CHECK(tensor.defined() && tensor.numel() > 0);
@@ -1023,10 +1031,8 @@ bool MooncakeVmmKVTransfer::build_explicit_mappings(
     const VirtualKVCacheLayerGlobalOffsets& remote_offsets,
     int64_t layer_id,
     std::vector<ExplicitResourceMapping>* explicit_mappings) const {
-  if (remote_offsets.k_offsets.size() != mapping.local_ids.size() ||
-      remote_offsets.v_offsets.size() != mapping.local_ids.size() ||
-      (!remote_offsets.index_offsets.empty() &&
-       remote_offsets.index_offsets.size() != mapping.local_ids.size())) {
+  if (!valid_virtual_offsets(remote_offsets) ||
+      remote_offsets.k_offsets.size() != mapping.local_ids.size()) {
     LOG(ERROR) << "VirtualMemory remote offset count mismatch, layer="
                << layer_id;
     return false;
@@ -1037,7 +1043,8 @@ bool MooncakeVmmKVTransfer::build_explicit_mappings(
     return false;
   }
   explicit_mappings->clear();
-  explicit_mappings->reserve(3);
+  const bool scaled = !remote_offsets.k_scale_offsets.empty();
+  explicit_mappings->reserve(scaled ? 4 : 3);
   const auto append_mapping = [&](KVCacheTensorRole role,
                                   const std::vector<uint64_t>& offsets) {
     ExplicitResourceMapping explicit_mapping;
@@ -1052,23 +1059,35 @@ bool MooncakeVmmKVTransfer::build_explicit_mappings(
   };
   append_mapping(KVCacheTensorRole::KEY, remote_offsets.k_offsets);
   append_mapping(KVCacheTensorRole::VALUE, remote_offsets.v_offsets);
-  if (!remote_offsets.index_offsets.empty()) {
+  if (scaled) {
+    append_mapping(KVCacheTensorRole::KEY_SCALE,
+                   remote_offsets.k_scale_offsets);
+    append_mapping(KVCacheTensorRole::VALUE_SCALE,
+                   remote_offsets.v_scale_offsets);
+  } else if (!remote_offsets.index_offsets.empty()) {
     append_mapping(KVCacheTensorRole::INDEX, remote_offsets.index_offsets);
   }
   for (uint64_t block_id : mapping.local_ids) {
     const auto local_offsets = memory_provider_->get_global_offsets_for_block(
         model_id_, layer_id, block_id);
     if (!local_offsets.has_value() ||
+        local_offsets->k_scale_offset.has_value() != scaled ||
+        local_offsets->v_scale_offset.has_value() != scaled ||
         local_offsets->index_offset.has_value() !=
             !remote_offsets.index_offsets.empty()) {
-      LOG(ERROR) << "Invalid VirtualMemory local mapping or INDEX ownership, "
+      LOG(ERROR) << "Invalid VirtualMemory local mapping or role ownership, "
                     "layer="
                  << layer_id << ", block=" << block_id;
       return false;
     }
     (*explicit_mappings)[0].local_offsets.emplace_back(local_offsets->k_offset);
     (*explicit_mappings)[1].local_offsets.emplace_back(local_offsets->v_offset);
-    if (local_offsets->index_offset.has_value()) {
+    if (scaled) {
+      (*explicit_mappings)[2].local_offsets.emplace_back(
+          *local_offsets->k_scale_offset);
+      (*explicit_mappings)[3].local_offsets.emplace_back(
+          *local_offsets->v_scale_offset);
+    } else if (local_offsets->index_offset.has_value()) {
       (*explicit_mappings)[2].local_offsets.emplace_back(
           *local_offsets->index_offset);
     }

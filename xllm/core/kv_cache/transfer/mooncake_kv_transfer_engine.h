@@ -140,6 +140,11 @@ class MooncakeKVTransferEngine : public MooncakeTransferEngine {
 
   bool close_session(uint64_t cluster_id, const std::string& remote_addr);
 
+  // A direct READ uses identical buffer IDs on both workers.
+  bool pull_registered_buffers(uint64_t cluster_id,
+                               const std::string& remote_addr,
+                               const std::vector<KVTransferMapping>& mappings);
+
   // Validate the offsets' link and keep it alive for this complete READ.
   virtual bool move_memory_regions_with_session(
       const std::string& remote_addr,
@@ -176,6 +181,7 @@ class MooncakeKVTransferEngine : public MooncakeTransferEngine {
     CachePeerMode mode = CachePeerMode::PLAN_ONLY;
     uint64_t link_epoch = 0;
     bool holds_session = false;
+    bool direct_pull = false;
   };
   struct PendingRemoteUnlink {
     uint64_t cluster_id = 0;
