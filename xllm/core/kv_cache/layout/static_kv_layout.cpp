@@ -50,7 +50,10 @@ StaticKVLayout::StaticKVLayout(StaticKVLayoutSpec spec)
   CHECK_GT(spec_.checkpoint_stride, 0u);
   CHECK(!spec_.full_layer_ids.empty());
   CHECK(!spec_.linear_layer_ids.empty());
-  CHECK_EQ(spec_.full_row_bytes % torch::elementSize(spec_.dtype), 0u);
+  CHECK_EQ(
+      spec_.full_row_bytes % torch::elementSize(dtype(KVCacheTensorRole::KEY)),
+      0u);
+  CHECK_EQ(spec_.full_scale_row_bytes % sizeof(float), 0u);
   CHECK_EQ(spec_.conv_row_bytes % torch::elementSize(spec_.dtype), 0u);
   CHECK_EQ(spec_.ssm_row_bytes % torch::elementSize(spec_.ssm_dtype), 0u);
 
@@ -78,7 +81,12 @@ StaticKVLayout::StaticKVLayout(StaticKVLayoutSpec spec)
                           static_cast<size_t>(conv_minimum % slice_bytes_ != 0);
     slice_bytes_ = checked_multiply(slices, slice_bytes_);
   }
-  slab_bytes_ = checked_multiply(bank_count_, slice_bytes_);
+  // FIA looks up both planes using the same physical row. Keep scale bytes
+  // out of the retypable bank stride so Conv/SSM retain their dense views.
+  const size_t scale_slice_bytes =
+      checked_multiply(full_pages_per_slab(), full_scale_row_bytes());
+  slab_bytes_ = checked_multiply(bank_count_,
+                                 checked_add(slice_bytes_, scale_slice_bytes));
   // FP32 scratch may alias BF16 NaNs. Every bank permanently separates the
   // writable scratch bundle from its immutable Full read-padding bundle.
   const size_t scratch_bytes =
@@ -94,13 +102,15 @@ StaticKVLayout::StaticKVLayout(StaticKVLayoutSpec spec)
   CHECK_LE(spec_.num_slabs, max_slab_count())
       << "Shared Full bank exceeds the paged attention address range";
   bank_bytes_ = checked_multiply(spec_.num_slabs, slice_bytes_);
-  bytes_used_ = checked_multiply(bank_count_, bank_bytes_);
+  bytes_used_ = checked_multiply(spec_.num_slabs, slab_bytes_);
   CHECK_LE(bytes_used_,
            static_cast<size_t>(std::numeric_limits<int64_t>::max()));
   const size_t num_layers =
       checked_add(spec_.full_layer_ids.size(), spec_.linear_layer_ids.size());
-  tensors_.reserve(checked_multiply(num_layers, 2));
-  draft_tensors_.reserve(checked_multiply(draft_layer_count(), 2));
+  const size_t full_roles = full_scale_row_bytes() == 0 ? 2 : 4;
+  tensors_.reserve(checked_add(checked_multiply(full_layer_count(), full_roles),
+                               checked_multiply(linear_layer_count(), 2)));
+  draft_tensors_.reserve(checked_multiply(draft_layer_count(), full_roles));
   CHECK_LE(draft_layer_count(),
            static_cast<size_t>(std::numeric_limits<int64_t>::max()));
   std::unordered_set<int64_t> layer_ids;
@@ -115,24 +125,25 @@ StaticKVLayout::StaticKVLayout(StaticKVLayoutSpec spec)
     const size_t key_offset =
         checked_add(checked_multiply(bank, bank_bytes_),
                     checked_multiply(bank_lane, full_pair_bytes_));
-    tensors.emplace_back(StaticKVTensorLayout{
-        .layer_id = layer_id,
-        .role = KVCacheTensorRole::KEY,
-        .offset_bytes = key_offset,
-        .row_bytes = spec_.full_row_bytes,
-        .lane = layer_index,
-        .bank = bank,
-        .bank_lane = bank_lane,
-    });
-    tensors.emplace_back(StaticKVTensorLayout{
-        .layer_id = layer_id,
-        .role = KVCacheTensorRole::VALUE,
-        .offset_bytes = checked_add(key_offset, spec_.full_row_bytes),
-        .row_bytes = spec_.full_row_bytes,
-        .lane = layer_index,
-        .bank = bank,
-        .bank_lane = bank_lane,
-    });
+    const auto append = [&](KVCacheTensorRole role, size_t row) {
+      const size_t width = row_bytes(role);
+      tensors.emplace_back(StaticKVTensorLayout{
+          .layer_id = layer_id,
+          .role = role,
+          .offset_bytes = checked_multiply(row, width),
+          .row_bytes = width,
+          .lane = layer_index,
+          .bank = bank,
+          .bank_lane = bank_lane,
+      });
+    };
+    const size_t key_row = key_offset / full_row_bytes();
+    append(KVCacheTensorRole::KEY, key_row);
+    append(KVCacheTensorRole::VALUE, key_row + 1);
+    if (full_scale_row_bytes() != 0) {
+      append(KVCacheTensorRole::KEY_SCALE, key_row);
+      append(KVCacheTensorRole::VALUE_SCALE, key_row + 1);
+    }
   };
   for (size_t layer_index = 0; layer_index < spec_.full_layer_ids.size();
        ++layer_index) {
@@ -183,14 +194,13 @@ StaticKVLayout::StaticKVLayout(StaticKVLayoutSpec spec)
   }
   for (auto* layouts : {&tensors_, &draft_tensors_}) {
     for (auto& tensor : *layouts) {
-      const bool full = tensor.role == KVCacheTensorRole::KEY ||
-                        tensor.role == KVCacheTensorRole::VALUE;
-      const size_t end =
-          full ? checked_multiply(tensor.bank + 1, bank_bytes_) : bytes_used_;
-      CHECK_LE(tensor.offset_bytes, end);
-      tensor.view_rows = full ? bank_bytes_ / spec_.full_row_bytes -
-                                    (2 * full_layers_per_bank_ - 1)
-                              : (end - tensor.offset_bytes) / tensor.row_bytes;
+      if (tensor.role == KVCacheTensorRole::CONV ||
+          tensor.role == KVCacheTensorRole::SSM) {
+        tensor.view_rows = bank_count_ * bank_bytes_ / tensor.row_bytes;
+      } else {
+        tensor.view_rows =
+            bank_bytes_ / full_row_bytes() - (2 * full_layers_per_bank_ - 1);
+      }
     }
   }
 }
@@ -218,7 +228,7 @@ size_t StaticKVLayout::max_slab_count() const {
   // Bound each compact bank, independently of the logical-ID or arena sizes.
   constexpr uint64_t kFiaElementSpan = uint64_t{1} << 32;
   const size_t row_elements =
-      full_row_bytes() / torch::elementSize(spec_.dtype);
+      full_row_bytes() / torch::elementSize(dtype(KVCacheTensorRole::KEY));
   const size_t full_limit =
       static_cast<size_t>(kFiaElementSpan / row_elements) /
       full_pages_per_slab();
@@ -238,6 +248,8 @@ size_t StaticKVLayout::objects_per_slab(KVCacheTensorRole role) const {
   switch (role) {
     case KVCacheTensorRole::KEY:
     case KVCacheTensorRole::VALUE:
+    case KVCacheTensorRole::KEY_SCALE:
+    case KVCacheTensorRole::VALUE_SCALE:
       return slice_bytes_ / full_bundle_bytes_;
     case KVCacheTensorRole::CONV:
       return checked_multiply(
@@ -268,6 +280,10 @@ size_t StaticKVLayout::row_bytes(KVCacheTensorRole role) const {
     case KVCacheTensorRole::KEY:
     case KVCacheTensorRole::VALUE:
       return spec_.full_row_bytes;
+    case KVCacheTensorRole::KEY_SCALE:
+    case KVCacheTensorRole::VALUE_SCALE:
+      CHECK_GT(spec_.full_scale_row_bytes, 0u);
+      return spec_.full_scale_row_bytes;
     case KVCacheTensorRole::CONV:
       return spec_.conv_row_bytes;
     case KVCacheTensorRole::SSM:
@@ -280,21 +296,29 @@ size_t StaticKVLayout::row_bytes(KVCacheTensorRole role) const {
 }
 
 size_t StaticKVLayout::rows_per_slab(KVCacheTensorRole role) const {
-  const size_t bytes =
-      role == KVCacheTensorRole::KEY || role == KVCacheTensorRole::VALUE
-          ? slice_bytes_
-          : slab_bytes_;
+  if (role != KVCacheTensorRole::CONV && role != KVCacheTensorRole::SSM) {
+    return role_row_stride(role);
+  }
+  const size_t bytes = bank_count_ * slice_bytes_;
   const size_t row = row_bytes(role);
   return bytes / row + static_cast<size_t>(bytes % row != 0);
 }
 
 size_t StaticKVLayout::row_index(size_t slab, KVCacheTensorRole role) const {
+  if (role == KVCacheTensorRole::KEY_SCALE ||
+      role == KVCacheTensorRole::VALUE_SCALE) {
+    return checked_multiply(slab, full_pages_per_slab());
+  }
   const size_t bytes = checked_multiply(slab, slice_bytes_);
   const size_t row = row_bytes(role);
   return bytes / row + static_cast<size_t>(bytes % row != 0);
 }
 
 size_t StaticKVLayout::role_row_stride(KVCacheTensorRole role) const {
+  if (role == KVCacheTensorRole::KEY_SCALE ||
+      role == KVCacheTensorRole::VALUE_SCALE) {
+    return full_pages_per_slab();
+  }
   CHECK_EQ(slice_bytes_ % row_bytes(role), 0u)
       << "Aligned Conv objects do not have a constant native row stride";
   return slice_bytes_ / row_bytes(role);
@@ -305,9 +329,23 @@ size_t StaticKVLayout::full_layer_index(int64_t layer_id) const {
 }
 
 torch::ScalarType StaticKVLayout::dtype(KVCacheTensorRole role) const {
-  CHECK(role == KVCacheTensorRole::KEY || role == KVCacheTensorRole::VALUE ||
-        role == KVCacheTensorRole::CONV || role == KVCacheTensorRole::SSM);
-  return role == KVCacheTensorRole::SSM ? spec_.ssm_dtype : spec_.dtype;
+  switch (role) {
+    case KVCacheTensorRole::KEY:
+    case KVCacheTensorRole::VALUE:
+      return full_scale_row_bytes() == 0 ? spec_.dtype : torch::kInt8;
+    case KVCacheTensorRole::KEY_SCALE:
+    case KVCacheTensorRole::VALUE_SCALE:
+      CHECK_GT(full_scale_row_bytes(), 0u);
+      return torch::kFloat32;
+    case KVCacheTensorRole::CONV:
+      return spec_.dtype;
+    case KVCacheTensorRole::SSM:
+      return spec_.ssm_dtype;
+    default:
+      LOG(FATAL) << "Unsupported static cache tensor role: "
+                 << role.to_string();
+      return torch::ScalarType::Undefined;
+  }
 }
 
 bool StaticKVLayout::has_layer(int64_t layer_id) const {
@@ -338,9 +376,15 @@ const StaticKVTensorLayout& StaticKVLayout::draft_tensor_layout(
     KVCacheTensorRole role) const {
   CHECK_GE(draft_layer_id, 0);
   CHECK_LT(static_cast<size_t>(draft_layer_id), draft_layer_count());
-  CHECK(role == KVCacheTensorRole::KEY || role == KVCacheTensorRole::VALUE);
-  return draft_tensors_[2 * static_cast<size_t>(draft_layer_id) +
-                        static_cast<size_t>(role == KVCacheTensorRole::VALUE)];
+  const auto it = std::find_if(draft_tensors_.begin(),
+                               draft_tensors_.end(),
+                               [draft_layer_id, role](const auto& tensor) {
+                                 return tensor.layer_id == draft_layer_id &&
+                                        tensor.role == role;
+                               });
+  CHECK(it != draft_tensors_.end())
+      << "Static draft cache supports only KEY and VALUE and their scales";
+  return *it;
 }
 
 size_t StaticKVLayout::linear_group(int64_t layer_id,

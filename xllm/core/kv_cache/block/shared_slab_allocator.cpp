@@ -72,7 +72,7 @@ SharedSlabAllocator::SharedSlabAllocator(const StaticKVLayout& layout)
     CHECK_LE(object_capacity(type),
              static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
     const size_t view_bytes =
-        type == SlabType::KV ? bank_bytes_ : layout.bytes_used();
+        type == SlabType::KV ? bank_bytes_ : bank_count_ * bank_bytes_;
     CHECK_LE((view_bytes - object_bytes(type)) / object_row_bytes(type),
              static_cast<size_t>(std::numeric_limits<int32_t>::max()));
   }
@@ -353,7 +353,7 @@ size_t SharedSlabAllocator::rows_per_block(BlockType type) const {
 size_t SharedSlabAllocator::bytes_per_block(BlockType type) const {
   CHECK(type == BlockType::KV || type == BlockType::LINEAR);
   return type == BlockType::KV
-             ? bank_count_ * object_bytes(SlabType::KV)
+             ? slab_bytes_ / object_capacity(SlabType::KV)
              : linear_layers_ * (conv_row_bytes_ + object_bytes(SlabType::SSM));
 }
 

@@ -35,8 +35,10 @@ StaticKVLayoutSpec make_layout_spec(const KVCacheShape& shape,
       << "Static shared storage supports ordinary Full and Conv/SSM caches";
   CHECK(!options.enable_vmm_kvcache());
   CHECK(!options.enable_indexer_cache());
-  CHECK(!options.enable_kv_cache_quant() &&
-        !options.enable_indexer_cache_quant());
+  CHECK(!options.enable_indexer_cache_quant());
+#if !defined(USE_NPU)
+  CHECK(!options.enable_kv_cache_quant());
+#endif
   CHECK(options.layer_cache_owned().empty());
   CHECK(options.enable_linear_attention());
   CHECK_GT(options.num_layers(), 0);
@@ -53,11 +55,19 @@ StaticKVLayoutSpec make_layout_spec(const KVCacheShape& shape,
   spec.dtype = options.dtype();
   spec.ssm_dtype = options.ssm_dtype();
   const size_t dtype_bytes = torch::elementSize(spec.dtype);
-  spec.full_row_bytes =
-      VmmKVPageLayout::tensor_block_bytes(shape.key_cache_shape(), dtype_bytes);
+  const size_t full_element_bytes =
+      options.enable_kv_cache_quant() ? 1 : dtype_bytes;
+  spec.full_row_bytes = VmmKVPageLayout::tensor_block_bytes(
+      shape.key_cache_shape(), full_element_bytes);
+  if (options.enable_kv_cache_quant()) {
+    const auto& dims = shape.key_cache_shape();
+    CHECK_EQ(dims.size(), 4u);
+    spec.full_scale_row_bytes = VmmKVPageLayout::tensor_block_bytes(
+        {dims[0], dims[2], dims[1]}, sizeof(float));
+  }
   CHECK_EQ(spec.full_row_bytes,
            VmmKVPageLayout::tensor_block_bytes(shape.value_cache_shape(),
-                                               dtype_bytes))
+                                               full_element_bytes))
       << "Static shared storage requires equal KEY and VALUE row costs";
   spec.conv_row_bytes = VmmKVPageLayout::tensor_block_bytes(
       shape.conv_cache_shape(), dtype_bytes);

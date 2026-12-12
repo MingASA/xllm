@@ -34,6 +34,8 @@ struct StaticKVLayoutSpec {
   size_t num_slots = 0;
   size_t num_slabs = 0;
   size_t full_row_bytes = 0;
+  // A nonzero cost reserves one dense FP32 scale row per INT8 Full row.
+  size_t full_scale_row_bytes = 0;
   size_t conv_row_bytes = 0;
   size_t ssm_row_bytes = 0;
   size_t checkpoint_stride = 1;
@@ -94,6 +96,7 @@ class StaticKVLayout final {
   size_t full_read_padding_page() const { return full_read_padding_row_; }
   size_t num_slots() const { return spec_.num_slots; }
   size_t full_row_bytes() const { return spec_.full_row_bytes; }
+  size_t full_scale_row_bytes() const { return spec_.full_scale_row_bytes; }
   size_t conv_row_bytes() const { return spec_.conv_row_bytes; }
   size_t ssm_row_bytes() const { return spec_.ssm_row_bytes; }
   size_t full_pair_bytes() const { return full_pair_bytes_; }
@@ -113,7 +116,9 @@ class StaticKVLayout final {
   size_t page_bytes() const { return slab_bytes(); }
   size_t pages_per_slot() const { return 1; }
   size_t slot_bytes() const { return slab_bytes(); }
-  size_t full_page_payload_bytes() const { return full_pair_bytes(); }
+  size_t full_page_payload_bytes() const {
+    return full_pair_bytes() + 2 * full_scale_row_bytes();
+  }
   size_t linear_page_payload_bytes() const {
     return spec_.conv_row_bytes + ssm_bundle_bytes();
   }

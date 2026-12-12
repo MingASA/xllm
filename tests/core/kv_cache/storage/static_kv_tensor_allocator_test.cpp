@@ -623,6 +623,77 @@ TEST(StaticKVTensorAllocatorTest,
   EXPECT_TRUE(key[page].eq(37).all().item<bool>());
 }
 
+TEST(StaticKVTensorAllocatorTest, Int8LeasesClearTargetAndDraftScalesTogether) {
+  StaticKVLayoutSpec spec = make_spec();
+  spec.dtype = torch::kBFloat16;
+  spec.full_scale_row_bytes = sizeof(float);
+  spec.draft_layer_count = 1;
+  const StaticKVLayout layout(spec);
+  const auto arena =
+      std::make_shared<StaticKVTensorAllocator>(layout, torch::kCPU);
+  const auto draft = create_static_draft_kv_tensor_allocator(arena);
+  StaticKVBlockPool pool(/*logical_capacity=*/64, layout);
+  const auto ids = pool.allocate(/*num_blocks=*/2, BlockType::KV);
+  ASSERT_EQ(ids.size(), 2u);
+  const int32_t page = pool.final_full_page(ids.front());
+  const int32_t prefix = pool.final_full_page(ids.back());
+  const FullPublication initial = full_publication(pool, layout, ids);
+  arena->initialize_full_blocks(initial.rows, initial.epochs);
+  const int64_t slots = static_cast<int64_t>(spec.num_slots);
+  std::vector<torch::Tensor> views;
+  views.reserve(12);
+  const auto bind_full = [&](KVTensorAllocator& allocator, int64_t layer) {
+    allocator.begin_layer(layer);
+    for (KVCacheTensorRole role :
+         {KVCacheTensorRole::KEY, KVCacheTensorRole::VALUE}) {
+      views.emplace_back(allocator.allocate(
+          role, {slots, 1, 1, 16}, torch::kInt8, torch::kCPU));
+    }
+    for (KVCacheTensorRole role :
+         {KVCacheTensorRole::KEY_SCALE, KVCacheTensorRole::VALUE_SCALE}) {
+      views.emplace_back(allocator.allocate(
+          role, {slots, 1, 1}, torch::kFloat32, torch::kCPU));
+    }
+  };
+  for (const int64_t layer : spec.full_layer_ids) {
+    bind_full(*arena, layer);
+  }
+  bind_full(*draft, /*layer=*/0);
+  arena->begin_layer(spec.linear_layer_ids.front());
+  const auto conv = arena->allocate(
+      KVCacheTensorRole::CONV, {slots, 4}, torch::kBFloat16, torch::kCPU);
+  EXPECT_TRUE(conv.is_alias_of(views.front()));
+  EXPECT_FALSE(conv.is_alias_of(views.back()));
+  EXPECT_EQ(conv.storage().nbytes() + views.back().storage().nbytes(),
+            layout.bytes_used());
+  EXPECT_EQ(pool.slots_per_block(BlockType::KV),
+            3 * (2 * 16 + 2 * sizeof(float)));
+  for (size_t i = 0; i < views.size(); ++i) {
+    const auto& view = views[i];
+    ASSERT_EQ(view.size(0), views.front().size(0));
+    view[page].fill_(static_cast<int64_t>(i + 1));
+    view[prefix].fill_(static_cast<int64_t>(i + 21));
+  }
+  arena->initialize_full_blocks(initial.rows, initial.epochs);
+  for (size_t i = 0; i < views.size(); ++i) {
+    EXPECT_TRUE(
+        views[i][page].eq(static_cast<int64_t>(i + 1)).all().item<bool>());
+  }
+  pool.release(ids.front(), BlockType::KV);
+  const auto renewed = pool.allocate(/*num_blocks=*/1, BlockType::KV);
+  ASSERT_EQ(renewed.size(), 1u);
+  ASSERT_EQ(pool.final_full_page(renewed.front()), page);
+  const FullPublication next = full_publication(pool, layout, renewed);
+  arena->initialize_full_blocks(next.rows, next.epochs);
+  for (size_t i = 0; i < views.size(); ++i) {
+    EXPECT_TRUE(views[i][page].eq(0).all().item<bool>());
+    EXPECT_TRUE(
+        views[i][prefix].eq(static_cast<int64_t>(i + 21)).all().item<bool>());
+    EXPECT_TRUE(
+        views[i][pool.full_read_padding_page()].eq(0).all().item<bool>());
+  }
+}
+
 TEST(StaticKVTensorAllocatorTest, DraftRejectsRecurrentRolesAndBadGeometry) {
   StaticKVLayoutSpec spec = make_spec();
   spec.draft_layer_count = 1;

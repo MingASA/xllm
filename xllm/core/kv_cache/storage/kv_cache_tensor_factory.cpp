@@ -350,8 +350,7 @@ QuantizedKVCacheTensors create_quantized_kv_cache_tensors(
 #if defined(USE_NPU)
   const auto& key_shape = kv_cache_shape.key_cache_shape();
   CHECK(!create_options.mla_packed_c8() &&
-        !create_options.use_npu_nz_layout() &&
-        create_options.static_layout() == nullptr && key_shape.size() == 4 &&
+        !create_options.use_npu_nz_layout() && key_shape.size() == 4 &&
         key_shape == kv_cache_shape.value_cache_shape())
       << "NPU INT8 KV storage requires matching ND [block, token, head, dim] "
          "K/V pages with separate scale storage.";
