@@ -380,6 +380,9 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   tensor_layout_context_.enable_mla = enable_mla_;
 #if defined(USE_MLU) || defined(USE_ILU)
   tensor_layout_context_.head_major_layout = true;
+#elif defined(USE_NPU)
+  tensor_layout_context_.head_major_layout =
+      enable_kv_cache_quant_ && !enable_mla_;
 #endif
   fingerprint_ = args.model_type() + ":" + std::to_string(num_layers_) + ":" +
                  std::to_string(tensor_layout_context_.kv_head_count) + ":" +
@@ -391,6 +394,14 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   if (geometry_only && options.mla_packed_c8) {
     enable_mla_kv_cache_quant_ = *options.mla_packed_c8;
   }
+#if defined(USE_NPU)
+  if (enable_kv_cache_quant_ && !enable_mla_kv_cache_quant_) {
+    CHECK(!enable_mla_ && !grouped_cache_ && !enable_indexer_cache_)
+        << "Per-head INT8 scales require ordinary Full KV layers.";
+    CHECK_EQ(get_kv_cache_storage_head_dim(args), args.head_dim())
+        << "Ascend INT8 FIA cannot bind padded KV channels.";
+  }
+#endif
   enable_indexer_cache_quant_ = options.indexer_cache_dtype == "int8";
   if (options.kv_cache_dtype == "fp8_e4m3") {
     full_kv_dtype_ = CacheScalarType::FLOAT8_E4M3FN;

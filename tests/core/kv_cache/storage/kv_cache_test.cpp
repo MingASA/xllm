@@ -602,6 +602,18 @@ TEST_F(NpuKVCacheTest, Int8PagesMatchBudgetAndKeepLinearStateDtypes) {
     }
     EXPECT_NE(key.data_ptr(), value.data_ptr());
     EXPECT_NE(key_scale.data_ptr(), value_scale.data_ptr());
+    const auto physical = cache.get_block_type_tensors(BlockType::KV);
+    ASSERT_EQ(physical.size(), 4U);
+    EXPECT_TRUE(physical.at(KVCacheTensorRole::KEY).is_contiguous());
+    EXPECT_EQ(physical.at(KVCacheTensorRole::KEY).sizes(),
+              key.transpose(1, 2).sizes());
+    EXPECT_EQ(physical.at(KVCacheTensorRole::KEY).data_ptr(), key.data_ptr());
+    EXPECT_EQ(physical.at(KVCacheTensorRole::VALUE).data_ptr(),
+              value.data_ptr());
+    EXPECT_EQ(physical.at(KVCacheTensorRole::KEY_SCALE).data_ptr(),
+              key_scale.data_ptr());
+    EXPECT_EQ(physical.at(KVCacheTensorRole::VALUE_SCALE).data_ptr(),
+              value_scale.data_ptr());
     EXPECT_EQ(key.nbytes() + value.nbytes(),
               blocks * tokens * capacity.slot_size());
     EXPECT_EQ(key_scale.nbytes() + value_scale.nbytes(),
