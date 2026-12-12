@@ -22,6 +22,7 @@ limitations under the License.
 #include <limits>
 #include <sstream>
 
+#include "core/framework/model/model_type.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
 
@@ -120,12 +121,16 @@ std::optional<std::string> validate_host_cache_options(
         "instance role");
   }
 
-  // Quantized KV caches add scale tensors whose host offload and restore
-  // lifecycle is not supported consistently by the common path yet.
-  if (options.kv_cache_dtype != "auto") {
+#if defined(USE_NPU)
+  const bool separate_int8_pages = options.kv_cache_dtype == "int8" &&
+                                   !options.has_grouped_cache_layout &&
+                                   !is_mla_model_type(options.model_type);
+#else
+  constexpr bool separate_int8_pages = false;
+#endif
+  if (options.kv_cache_dtype != "auto" && !separate_int8_pages) {
     violations.emplace_back(
-        "quantized KV cache scales are not transferred to host memory; set "
-        "--kv_cache_dtype=auto");
+        "unsupported Host KV cache storage layout; set --kv_cache_dtype=auto");
   }
   if (!options.has_key_cache_shape) {
     violations.emplace_back("KV cache has no key-cache tensor to offload");

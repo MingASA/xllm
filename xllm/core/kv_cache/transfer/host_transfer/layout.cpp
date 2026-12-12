@@ -144,6 +144,9 @@ HostKVLayout::HostKVLayout(int64_t num_layers,
       validate_role_id(role_tensor.first);
       validate_host_tensor(role_tensor.second);
     }
+    const bool has_kv_scales =
+        group.host_roles.contains(KVCacheTensorRole::KEY_SCALE) ||
+        group.host_roles.contains(KVCacheTensorRole::VALUE_SCALE);
     std::set<int64_t> absolute_layer_ids;
     std::set<int64_t> group_layer_slots;
     std::set<KVCacheTensorRole::Value> active_roles;
@@ -160,6 +163,15 @@ HostKVLayout::HostKVLayout(int64_t num_layers,
           << "duplicate group layer slot in host KV group.";
       CHECK(!layer.device_roles.empty())
           << "host KV layer must have an active role.";
+      // Indexer roles may be sparse. Publishing a Full layer without its
+      // scales would instead make the restored values depend on stale bytes.
+      if (has_kv_scales) {
+        CHECK(layer.device_roles.contains(KVCacheTensorRole::KEY) &&
+              layer.device_roles.contains(KVCacheTensorRole::VALUE) &&
+              layer.device_roles.contains(KVCacheTensorRole::KEY_SCALE) &&
+              layer.device_roles.contains(KVCacheTensorRole::VALUE_SCALE))
+            << "Each quantized layer requires K/V and both scales.";
+      }
       for (const auto& role_tensor : layer.device_roles) {
         validate_role_id(role_tensor.first);
         active_roles.insert(role_tensor.first);
