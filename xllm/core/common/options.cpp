@@ -149,9 +149,16 @@ void Options::validate(std::string_view model_type) const {
           !enable_kvcache_store() && host_blocks_factor() <= 1.0 &&
           !enable_disagg_pd())
         << "GQA INT8 KV cache requires resident per-layer pages and scales.";
-    CHECK(!enable_torch_compile() && cp_size() == 1 &&
-          kv_split_size_effective() == 1)
-        << "Ascend INT8 KV requires eager or ACL Graph with local pages.";
+    CHECK(!enable_torch_compile())
+        << "Ascend INT8 KV requires eager or ACL Graph.";
+    CHECK(cp_size() == 1 ||
+          (kv_split_size_effective() == 1 && num_speculative_tokens() == 0))
+        << "INT8 CP requires replicated pages and ordinary decode.";
+    CHECK(kv_split_size_effective() == 1 ||
+          (is_qwen3_5_target_model_type(model_type) &&
+           num_speculative_tokens() == 0))
+        << "INT8 KV sharding requires Qwen3.5 dense DCP without a separate "
+           "draft.";
     CHECK(block_size() >= 32 && block_size() <= 512 && block_size() % 32 == 0)
         << "GQA INT8 FIA requires a block size divisible by 32, at most 512.";
   }

@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
-from xllm_kernel.ops.kv_cache import reshape_paged_cache
+from xllm_kernel.ops.kv_cache import reshape_paged_cache, write_int8_kv
 
 from xllm.python.attention.backend import (
     AttentionMetadata,
@@ -71,7 +71,13 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
-        self._fia.bind_layer_caches(kv_caches)
+        self._int8 = any(cache.key_scale is not None for cache in kv_caches)
+        if self._int8:
+            from xllm.python.attention.npu_int8_attention import validate_int8_pages
+
+            validate_int8_pages(kv_caches, self.num_kv_blocks, self.page_size, self.num_kv_heads, self.head_dim)
+        else:
+            self._fia.bind_layer_caches(kv_caches)
 
     def prepare(
         self,
@@ -79,7 +85,16 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
         *,
         graph_mode: bool = False,
     ) -> None:
-        self._fia.prepare(metadata, graph_mode=graph_mode)
+        if not self._int8:
+            self._fia.prepare(metadata, graph_mode=graph_mode)
+        elif graph_mode:
+            state = get_execution_context(DenseDcpMetadata)
+            if state is None or metadata.block_table is None:
+                raise RuntimeError("INT8 DCP graph requires a persistent block table")
+            state.block_table = metadata.block_table
+
+    def prepare_graph_replay(self, metadata: AttentionMetadata) -> None:
+        self.prepare(metadata, graph_mode=True)
 
     def execute(
         self,
@@ -106,13 +121,18 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
         if dcp_metadata.merge_current_chunk or not dcp_metadata.is_prefill:
             query_gather = start_all_gather(query, dim=1, group=self._dcp_group)
 
-        reshape_paged_cache(
-            dcp_metadata.local_slot_mapping,
-            key,
-            value,
-            key_cache,
-            value_cache,
-        )
+        if self._int8:
+            write_int8_kv(
+                key,
+                value,
+                dcp_metadata.local_slot_mapping,
+                key_cache.transpose(1, 2),
+                value_cache.transpose(1, 2),
+                layer_cache.key_scale,
+                layer_cache.value_scale,
+            )
+        else:
+            reshape_paged_cache(dcp_metadata.local_slot_mapping, key, value, key_cache, value_cache)
 
         if query_gather is None:
             # All current K/V are available locally. A table, if supplied, only
@@ -136,12 +156,31 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
                 return current_output.reshape(num_tokens, self.num_heads * self.head_dim)
 
         if dcp_metadata.has_local_context or not dcp_metadata.merge_current_chunk or in_acl_graph():
-            context_output, context_lse = self._fia.run(
-                gathered_query,
-                key_cache,
-                value_cache,
-                dcp_metadata,
-            )
+            if self._int8:
+                from xllm_kernel.ops.attention.fia._triton.int8_paged import int8_paged_attention
+
+                # The builder already excluded the current chunk. All of
+                # its queries see the complete local history on this rank.
+                context_output, context_lse = int8_paged_attention(
+                    gathered_query,
+                    key_cache.transpose(1, 2),
+                    value_cache.transpose(1, 2),
+                    layer_cache.key_scale,
+                    layer_cache.value_scale,
+                    dcp_metadata.block_table,
+                    dcp_metadata.device_kv_lengths,
+                    self.scale,
+                    causal=False,
+                    query_ends=dcp_metadata.device_query_ends,
+                    return_lse=True,
+                )
+            else:
+                context_output, context_lse = self._fia.run(
+                    gathered_query,
+                    key_cache,
+                    value_cache,
+                    dcp_metadata,
+                )
         else:
             context_output = get_execution_buffer(
                 ("DCP_EMPTY_CONTEXT_OUTPUT", *gathered_query.shape, str(gathered_query.dtype)),

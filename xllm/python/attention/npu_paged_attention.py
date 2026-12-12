@@ -2010,8 +2010,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         sub-sequence: its ``real_count`` queries attend the causal prefix
         ``[0, segment_start + real_count)`` selected by ``kv_gather_index``.
         """
-        local_tokens = q_3d.shape[0]
-
         kv_global_k = cp_gather_kv(k_3d, cp_context)
         kv_global_v = cp_gather_kv(v_3d, cp_context)
 
@@ -2024,6 +2022,12 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             v_cache,
         )
 
+        return self._attend_cp_segments(q_3d, kv_global_k, kv_global_v, cp_context)
+
+    def _attend_cp_segments(
+        self, q_3d: torch.Tensor, kv_global_k: torch.Tensor, kv_global_v: torch.Tensor, cp_context: CpContext
+    ) -> torch.Tensor:
+        local_tokens = q_3d.shape[0]
         # A CP rank can own only padding chunks when every sequence in the batch
         # is shorter than the zigzag chunk grid (e.g. a 1-token prompt with
         # cp_size > 1). It then has no real queries. The KV all-gather above
