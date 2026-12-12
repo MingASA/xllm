@@ -21,41 +21,49 @@ class PrefixRows(NamedTuple):
 
 
 def prepare_prefix_rows(ends: list[int], lengths: list[int], ratio: int, pages: torch.Tensor) -> PrefixRows | None:
-    # Queries from one sequence share the entire past. IFA supports 64 query heads per KV head.
-    group = max(1, 64 // ratio)
-    spans, sequences, histories = [], [], []
+    spans = []
     start = active_count = 0
     for i, (end, length) in enumerate(zip(ends, lengths, strict=True)):
         count = end - start
         history = length - count
-        if history < 0:
+        if count < 0 or history < 0:
             raise ValueError("KV length must include every current query token")
         if count and history:
-            groups = (count + group - 1) // group
-            spans.append((start, count, groups * group))
-            sequences.extend([i] * groups)
-            histories.extend([history] * groups)
+            spans.append((start, count, i, history))
             active_count += count
         start = end
     if not spans:
         return None
+
+    # Only queries with a cached prefix consume IFA lanes. In a batch
+    # containing one long fresh prompt and short continuations, padding
+    # every continuation to 64 heads can multiply the prefix reads.
+    group = min(max(count for _, count, _, _ in spans), max(1, 64 // ratio))
+    sequences, histories = [], []
+    for _, count, request, history in spans:
+        groups = (count + group - 1) // group
+        sequences.extend([request] * groups)
+        histories.extend([history] * groups)
 
     def indices(items: list[int]) -> torch.Tensor:
         return torch.tensor(items, dtype=torch.long, device=pages.device)
 
     active = None
     if active_count != ends[-1]:
-        active = indices([row for start, count, _ in spans for row in range(start, start + count)])
+        active = indices([row for start, count, _, _ in spans for row in range(start, start + count)])
     query = active
     unpad = None
     if active_count != len(sequences) * group:
         packed, valid = [], []
-        for start, count, padded in spans:
+        for start, count, _, _ in spans:
             valid.extend(range(len(packed), len(packed) + count))
             packed.extend(range(start, start + count))
-            packed.extend([start] * (padded - count))
+            packed.extend([start] * (-count % group))
         query, unpad = indices(packed), indices(valid)
-    return PrefixRows(query, unpad, active, pages.index_select(0, indices(sequences)), histories, group)
+    # A single group per request preserves the scheduler's physical table.
+    if len(spans) != len(ends) or len(sequences) != len(ends):
+        pages = pages.index_select(0, indices(sequences))
+    return PrefixRows(query, unpad, active, pages, histories, group)
 
 
 def extend_prefix_attention(

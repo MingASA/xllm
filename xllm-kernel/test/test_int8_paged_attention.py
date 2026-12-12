@@ -152,3 +152,35 @@ def test_compiled_reader_keeps_page_table_lengths_and_scales_live() -> None:
         vs[block, :, :count].fill_(magnitude)
         output = run(q, k, v, ks, vs, table, lengths)
         torch.testing.assert_close(output, torch.full_like(output, magnitude + 1))
+
+
+def test_mixed_prefix_groups_exclude_fresh_prompt_and_reuse_identity_table() -> None:
+    from xllm_kernel.ops.attention.fia.int8_prefix import prepare_prefix_rows
+
+    pages = torch.tensor([[3, 4], [3, 6], [1, 5]], dtype=torch.int32)
+    # Two requests share a prefix, while the long fresh request has none.
+    plan = prepare_prefix_rows([1, 2, 4098], [129, 129, 4096], 1, pages)
+    assert plan.group == 1 and plan.unpad is None
+    assert plan.query is plan.active
+    assert plan.active.tolist() == [0, 1]
+    assert plan.lengths == [128, 128]
+    torch.testing.assert_close(plan.pages, pages[:2])
+    plan = prepare_prefix_rows([3, 6, 9], [131, 131, 11], 4, pages)
+    assert plan.group == 3 and plan.pages is pages
+    assert plan.query is plan.active is plan.unpad is None
+    assert plan.lengths == [128, 128, 8]
+
+
+def test_ragged_prefix_group_round_trip_and_empty_history() -> None:
+    from xllm_kernel.ops.attention.fia.int8_prefix import prepare_prefix_rows
+
+    pages = torch.arange(12, dtype=torch.int32).view(3, 4)
+    assert prepare_prefix_rows([1, 3, 6], [1, 2, 3], 8, pages) is None
+    plan = prepare_prefix_rows([9, 12, 14], [41, 3, 66], 8, pages)
+    assert plan.group == 8
+    assert plan.lengths == [32, 32, 64]
+    assert plan.query[plan.unpad].tolist() == [*range(9), 12, 13]
+    assert plan.active.tolist() == plan.query[plan.unpad].tolist()
+    torch.testing.assert_close(plan.pages, pages[[0, 0, 2]])
+    with pytest.raises(ValueError, match="KV length"):
+        prepare_prefix_rows([1, 0, 6], [1, 2, 6], 8, pages)
