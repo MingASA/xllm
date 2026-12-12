@@ -181,8 +181,8 @@ def _create_attention_backend(
 
             if int(parallel_config.get("kv_split_size", 1)) > 1:
                 raise ValueError("sharded INT8 pages require a dense DCP execution group")
-            if first_attention.sliding_window > 0:
-                raise ValueError("Dense INT8 KV requires full attention")
+            if first_attention.sliding_window > 0 and int(parallel_config.get("cp_size", 1)) > 1:
+                raise ValueError("Ascend INT8 CP requires full attention")
             if dtype not in (torch.bfloat16, torch.float16):
                 raise ValueError("Dense INT8 KV requires BF16 or FP16 activations")
             return NpuInt8AttentionBackend(
