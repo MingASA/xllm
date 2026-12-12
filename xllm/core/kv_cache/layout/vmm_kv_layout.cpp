@@ -32,6 +32,8 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
   CHECK(shape.has_value_cache_shape());
   CHECK_EQ(capacity.scale_slot_size(), model_layout.scale_slot_size());
 #if defined(USE_NPU)
+  CHECK_EQ(model_layout.enable_kv_cache_quant(), separate_scales)
+      << "INT8 virtual memory requires a separate FP32 scale budget";
   CHECK(!separate_scales ||
         (!model_layout.enable_mla() && !shape.has_index_cache_shape() &&
          shape.key_cache_shape() == shape.value_cache_shape()));

@@ -133,6 +133,28 @@ TEST(ModelCacheLayoutTest, StorageRetainsSupportedFormats) {
   }
 }
 
+#if defined(USE_NPU)
+TEST(ModelCacheLayoutTest, AscendInt8FullRowsExcludeLatentAndGroupedFormats) {
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  options.kv_cache_dtype = "int8";
+  ModelArgs args = make_standard_args();
+  args.head_dim(128);
+  const ModelCacheLayout full(args, options);
+  EXPECT_TRUE(full.tensor_layout_context(0, 1).head_major_layout);
+
+  args.kv_cache_storage_head_dim(256);
+  EXPECT_DEATH(ModelCacheLayout::for_storage(args, options),
+               "padded KV channels");
+  args.kv_cache_storage_head_dim(0);
+  args.model_type("deepseek_v4");
+  EXPECT_DEATH(ModelCacheLayout::for_storage(args, options),
+               "ordinary Full KV layers");
+  args.model_type("deepseek_v3").enable_mla(true);
+  EXPECT_DEATH(ModelCacheLayout(args, options), "ordinary Full KV layers");
+}
+#endif
+
 #if defined(USE_CUDA)
 TEST(ModelCacheLayoutTest, StorageRetainsNativeFp8Restrictions) {
   ModelArgs args = make_standard_args();

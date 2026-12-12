@@ -126,6 +126,36 @@ TEST(VmmKVLayoutTest, CountsInt8DataAndScalePagesAcrossDraftGroups) {
   layout.validate_pd_page_size(kPageSize);
 }
 
+TEST(VmmKVLayoutTest, RejectsPackedC8WithoutReinterpretingItsAliasedRows) {
+  ModelArgs args;
+  args.model_type("glm_moe_dsa")
+      .n_layers(2)
+      .enable_mla(true)
+      .n_heads(8)
+      .n_kv_heads(2)
+      .head_dim(576)
+      .kv_lora_rank(512)
+      .qk_rope_head_dim(64)
+      .index_n_heads(1)
+      .index_head_dim(128)
+      .index_topk(4)
+      .indexer_types({"full", "shared"});
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  options.kv_cache_dtype = "int8";
+  auto layout = std::make_shared<const ModelCacheLayout>(args, options);
+  EXPECT_TRUE(layout->enable_mla_kv_cache_quant());
+  EXPECT_EQ(layout->key_block_shape().back(), 656);
+  EXPECT_EQ(layout->scale_slot_size(), 0);
+  EXPECT_FALSE(layout->tensor_layout_context(0, 1).head_major_layout);
+
+  // The model descriptor alone must disallow VMM, even if a caller omits
+  // the packed flag from capacity metadata.
+  KVCacheCapacity capacity;
+  capacity.n_blocks(128).block_size(128).n_layers(2).model_layout(layout);
+  EXPECT_DEATH((void)VmmKVLayout(capacity), "separate FP32 scale budget");
+}
+
 TEST(VmmKVLayoutTest, SparseIndexerOwnershipChangesPagesWithoutChangingBlocks) {
   ModelArgs args;
   args.model_type("glm_moe_dsa")
