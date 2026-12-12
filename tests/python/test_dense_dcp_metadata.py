@@ -236,3 +236,23 @@ def test_dummy_graph_keeps_request_width(query_width: int) -> None:
     builder.update_persistent(persistent, padded_batch, metadata)
     assert persistent.query_seq_ends == [query_width, 2 * query_width]
     assert persistent.local_kv_lengths == [0, 0]
+
+
+def test_int8_local_history_refreshes_in_place_across_shard_boundaries() -> None:
+    builder = DenseDcpMetadataBuilder(2, 1)
+    key = torch.zeros(8, 4, 1, 8, dtype=torch.int8)
+    scale = torch.ones(8, 1, 4)
+    builder.bind_layer_caches([LayerCache(key, key.clone(), key_scale=scale, value_scale=scale.clone())])
+    state = builder.allocate_persistent(_batch(2, 4), _metadata([-1, 3]))
+    lengths = state.device_kv_lengths
+    assert lengths is not None
+    for global_lengths, local in (([5, 9], [1, 4]), ([4], [0]), ([8, 4, 13], [4, 0, 5])):
+        count = len(global_lengths)
+        meta = _metadata(list(range(count)))
+        meta.block_table = torch.zeros(count, 2, dtype=torch.int32)
+        meta.kv_seq_lens_host_values = global_lengths
+        eager = builder.build(_batch(count), meta)
+        assert eager.device_kv_lengths.tolist() == local
+        builder.update_persistent(state, _batch(count, 4), meta)
+        assert state.device_kv_lengths is lengths
+        assert lengths.tolist() == local + [0] * (4 - count)

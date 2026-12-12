@@ -38,11 +38,13 @@ class DenseDcpMetadataBuilder:
         self._dcp_size = dcp_size
         self._dcp_rank = dcp_rank
         self._kv_layout: KVShardLayout | None = None
+        self._int8 = False
 
     def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
         page_sizes = {int(cache.key.shape[1]) for cache in layer_caches if cache.key is not None}
         if len(page_sizes) != 1:
             raise RuntimeError("Dense DCP requires full-attention caches with a common page size")
+        self._int8 = any(cache.key_scale is not None for cache in layer_caches)
         self._kv_layout = KVShardLayout(page_sizes.pop(), self._dcp_size, self._dcp_rank)
 
     def build(self, input_batch: InputBatch, metadata: AttentionMetadata) -> DenseDcpMetadata:
@@ -62,6 +64,12 @@ class DenseDcpMetadataBuilder:
             or (not metadata.is_prefill and input_batch.num_tokens > len(query_ends)),
             has_context=has_context,
             has_local_context=any(local_lengths),
+            device_kv_lengths=torch.tensor(local_lengths, dtype=torch.int32, device=slots.device)
+            if self._int8 and local_lengths
+            else None,
+            device_query_ends=torch.tensor(query_ends, dtype=torch.int32, device=slots.device)
+            if self._int8 and metadata.is_chunked_prefill
+            else None,
         )
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: AttentionMetadata) -> DenseDcpMetadata:
@@ -87,6 +95,9 @@ class DenseDcpMetadataBuilder:
             merge_current_chunk=query_width > 1,
             has_context=False,
             has_local_context=False,
+            device_kv_lengths=torch.zeros(len(query_ends), dtype=torch.int32, device=source.device)
+            if self._int8
+            else None,
         )
 
     def update_persistent(
@@ -112,6 +123,11 @@ class DenseDcpMetadataBuilder:
         persistent_metadata.local_kv_lengths[:] = local_lengths + [0] * (
             len(persistent_metadata.query_seq_ends) - len(local_lengths)
         )
+        if persistent_metadata.device_kv_lengths is not None:
+            persistent_metadata.device_kv_lengths.copy_(
+                torch.tensor(persistent_metadata.local_kv_lengths, dtype=torch.int32, device="cpu"),
+                non_blocking=True,
+            )
         persistent_metadata.empty_kv_shards.copy_(
             torch.tensor(empty_rows + [True] * padding, dtype=torch.bool, device="cpu").view(-1, 1)
         )

@@ -15,6 +15,7 @@ from xllm_kernel.platform import current_platform
 
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+from xllm.python.model_executor.cp_utils import cp_gather_kv
 from xllm.python.model_executor.forward_context import (
     borrow_acl_graph_tensor,
     get_forward_context_or_none,
@@ -26,30 +27,36 @@ if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
 
 
+def validate_int8_pages(
+    kv_caches: list[LayerCache], num_kv_blocks: int, page_size: int, num_kv_heads: int, head_dim: int
+) -> None:
+    for cache in kv_caches:
+        if cache.key is None:
+            continue
+        expected = (num_kv_blocks, page_size, num_kv_heads, head_dim)
+        if any(
+            page is None
+            or page.dtype != torch.int8
+            or page.shape != expected
+            or not page.transpose(1, 2).is_contiguous()
+            for page in (cache.key, cache.value)
+        ):
+            raise ValueError("INT8 GQA requires head-major signed INT8 K/V pages")
+        scale_shape = (num_kv_blocks, num_kv_heads, page_size)
+        if any(
+            scale is None or scale.dtype != torch.float32 or scale.shape != scale_shape or not scale.is_contiguous()
+            for scale in (cache.key_scale, cache.value_scale)
+        ):
+            raise ValueError("INT8 GQA requires contiguous FP32 scale pages shaped [block, head, token]")
+
+
 class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
         self._a3_mrope = current_platform.get_ascend_soc_generation() == "a3"
         self._prefix_rows: PrefixRows | None = None
         self._bulk_indices: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor] | None = None
-        for cache in kv_caches:
-            if cache.key is None:
-                continue
-            expected = (self.num_kv_blocks, self.page_size, self.num_kv_heads, self.head_dim)
-            if any(
-                page is None
-                or page.dtype != torch.int8
-                or page.shape != expected
-                or not page.transpose(1, 2).is_contiguous()
-                for page in (cache.key, cache.value)
-            ):
-                raise ValueError("INT8 GQA requires head-major signed INT8 K/V pages")
-            scale_shape = (self.num_kv_blocks, self.num_kv_heads, self.page_size)
-            if any(
-                scale is None or scale.dtype != torch.float32 or scale.shape != scale_shape or not scale.is_contiguous()
-                for scale in (cache.key_scale, cache.value_scale)
-            ):
-                raise ValueError("INT8 GQA requires contiguous FP32 scale pages shaped [block, head, token]")
+        validate_int8_pages(kv_caches, self.num_kv_blocks, self.page_size, self.num_kv_heads, self.head_dim)
 
     def prepare(self, metadata: AttentionMetadata, *, graph_mode: bool = False) -> None:
         super().prepare(metadata, graph_mode=graph_mode)
@@ -145,6 +152,13 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
         value = v.view_as(key)
         key_pages = cache.key.transpose(1, 2)
         value_pages = cache.value.transpose(1, 2)
+        context = get_forward_context_or_none()
+        cp = context.cp_context if context is not None else None
+        if cp is not None:
+            if cp.has_prefix or not self._causal or self.sliding_window:
+                raise NotImplementedError("Ascend INT8 CP requires a fresh causal full-attention prompt")
+            key = cp_gather_kv(key.contiguous(), cp)
+            value = cp_gather_kv(value.contiguous(), cp)
         if self._bulk_indices is None:
             write_int8_kv(
                 key,
@@ -165,6 +179,8 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                     indices, ki, vi, ks, vs, key_pages, value_pages, cache.key_scale, cache.value_scale, runs=runs
                 )
 
+        if cp is not None:
+            return self._attend_cp_segments(query, key, value, cp)
         if self._paged_prefill:
             # Current K/V are still in model precision. Only a cached prefix needs antiquantization.
             ends = self._actual_seq_lens or [query.shape[0]]

@@ -37,3 +37,5 @@ class DenseDcpMetadata:
     merge_current_chunk: bool
     has_context: bool
     has_local_context: bool
+    device_kv_lengths: torch.Tensor | None = None
+    device_query_ends: torch.Tensor | None = None
