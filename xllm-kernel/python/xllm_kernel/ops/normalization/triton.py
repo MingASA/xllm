@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Triton indexed normalization and residual kernels."""
+"""Triton normalization and residual kernel registration."""
 
 from xllm_kernel.platform import PlatformEnum, current_platform
 from xllm_kernel.registry import register_kernel
@@ -22,11 +22,110 @@ if current_platform.is_npu():
     import triton
     import triton.language as tl
 
-    from xllm_kernel.ops.normalization import INDEXED_ADALN_CONTRACT, INDEXED_GATED_RESIDUAL_CONTRACT
+    from xllm_kernel.ops.normalization import (
+        INDEXED_ADALN_CONTRACT,
+        INDEXED_GATED_RESIDUAL_CONTRACT,
+        WAN_GATED_RESIDUAL_CONTRACT,
+        WAN_LAYER_NORM_MODULATION_CONTRACT,
+        WAN_RMS_NORM_CONTRACT,
+    )
+    from xllm_kernel.ops.normalization._triton.indexed_adaln import minimax_h3_residual_mean_square, round_to_bf16
+    from xllm_kernel.ops.normalization._triton.wan_gated_residual import wan_gated_residual
+    from xllm_kernel.ops.normalization._triton.wan_layer_norm_modulation import wan_layer_norm_modulation
+
+    register_kernel(
+        name="npu.triton.wan_layer_norm_modulation",
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager",),
+        input_domain="BF16 NPU BSH, CANN FP32 non-affine LayerNorm, FP32 B1H scale/shift; unit last strides.",
+        solution="triton",
+        variant="jit",
+        binding="python",
+        contract=WAN_LAYER_NORM_MODULATION_CONTRACT,
+    )(wan_layer_norm_modulation)
+
+    register_kernel(
+        name="npu.triton.wan_gated_residual",
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager",),
+        input_domain="BF16 NPU BSH hidden/branch and FP32 B1H gate; unit last strides.",
+        solution="triton",
+        variant="jit",
+        binding="python",
+        contract=WAN_GATED_RESIDUAL_CONTRACT,
+    )(wan_gated_residual)
 
     @triton.jit
-    def _round_to_bf16(values: tl.tensor) -> tl.tensor:
-        return values.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
+    def _squares_kernel(
+        hidden: tl.tensor,
+        squares: tl.tensor,
+        width: tl.constexpr,
+        block_size: tl.constexpr,
+    ) -> None:
+        token = tl.program_id(0)
+        column = tl.arange(0, block_size)
+        valid = column < width
+        values = tl.load(hidden + token * width + column, valid, 0).to(tl.float32)
+        tl.store(squares + token * width + column, values * values, valid)
+
+    @triton.jit
+    def _normalize_kernel(
+        hidden: tl.tensor,
+        weight: tl.tensor,
+        inverse_rms: tl.tensor,
+        output: tl.tensor,
+        width: tl.constexpr,
+        block_size: tl.constexpr,
+    ) -> None:
+        token = tl.program_id(0)
+        column = tl.arange(0, block_size)
+        valid = column < width
+        values = tl.load(hidden + token * width + column, valid, 0).to(tl.float32)
+        weights = tl.load(weight + column, valid, 0).to(tl.float32)
+        normalized = values * tl.load(inverse_rms + token)
+        weighted = (normalized * weights).to(tl.bfloat16, fp_downcast_rounding="rtne")
+        tl.store(output + token * width + column, weighted, valid)
+
+    @register_kernel(
+        name="npu.triton.wan_rms_norm",
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager",),
+        input_domain="Contiguous BF16 NPU [1, tokens, width], BF16/FP32 weight; eager ATen FP32 statistics.",
+        solution="triton",
+        variant="jit",
+        binding="python",
+        contract=WAN_RMS_NORM_CONTRACT,
+    )
+    def wan_rms_norm(hidden: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+        if (
+            hidden.device.type != "npu"
+            or hidden.dtype != torch.bfloat16
+            or hidden.ndim != 3
+            or hidden.shape[0] != 1
+            or hidden.numel() == 0
+            or not hidden.is_contiguous()
+        ):
+            raise ValueError("Wan RMSNorm requires nonempty contiguous BF16 NPU [1, tokens, width]")
+        _, tokens, width = hidden.shape
+        if (
+            weight.device != hidden.device
+            or weight.dtype not in (torch.bfloat16, torch.float32)
+            or weight.shape != (width,)
+            or not weight.is_contiguous()
+        ):
+            raise ValueError("Wan RMSNorm weight must be contiguous BF16 or FP32 [width] on the input device")
+        squares = torch.empty_like(hidden, dtype=torch.float32)
+        block_size = triton.next_power_of_2(width)
+        _squares_kernel[(tokens,)](hidden, squares, width, block_size, num_warps=8, enable_fp_fusion=False)
+        # Fused RMSNorm's different rstd changes BF16 ties and the sampling trajectory.
+        # Keep the exact eager reduction shape and FP32 add/rsqrt boundaries.
+        inverse_rms = torch.rsqrt(squares.mean(dim=-1, keepdim=True) + eps)
+        del squares
+        output = torch.empty_like(hidden)
+        _normalize_kernel[(tokens,)](
+            hidden, weight, inverse_rms, output, width, block_size, num_warps=8, enable_fp_fusion=False
+        )
+        return output
 
     @triton.jit
     def _residual_kernel(
@@ -50,7 +149,7 @@ if current_platform.is_npu():
             index = tl.load(indices + token)
             gates = tl.load(gate + index * gate_stride + column, valid, 0).to(tl.float32)
             branches = tl.load(branch + token * branch_stride + column, valid, 0).to(tl.float32)
-            values = _round_to_bf16(values + _round_to_bf16(gates * branches))
+            values = round_to_bf16(values + round_to_bf16(gates * branches))
             tl.store(output + token * width + column, values, valid)
         if squares is not None:
             tl.store(squares + token * width + column, values * values, valid)
@@ -78,8 +177,8 @@ if current_platform.is_npu():
         weights = tl.load(weight + column, valid, 0).to(tl.float32)
         shifts = tl.load(shift + index * shift_stride + column, valid, 0).to(tl.float32)
         scales = tl.load(scale + index * scale_stride + column, valid, 0).to(tl.float32)
-        normalized = _round_to_bf16((values * tl.load(inverse_rms + token)) * weights)
-        result = _round_to_bf16(normalized * _round_to_bf16(1.0 + scales)) + shifts
+        normalized = round_to_bf16((values * tl.load(inverse_rms + token)) * weights)
+        result = round_to_bf16(normalized * round_to_bf16(1.0 + scales)) + shifts
         tl.store(output + token * width + column, result, valid)
 
     def _validate_indexed_inputs(
@@ -184,11 +283,19 @@ if current_platform.is_npu():
             )
         ):
             raise ValueError("Shift, scale and weight must match the hidden width, dtype and device")
-        squares = torch.empty((tokens, width), dtype=torch.float32, device=hidden.device)
-        residual = _residual_and_squares(hidden, indices, gate=gate, branch=branch, squares=squares)
-        # Use the same CANN FP32 mean and BF16 cast boundaries as eager RMSNorm.
-        inverse_rms = squares.mean(dim=-1).add_(eps).rsqrt_()
-        del squares
+        if (
+            width == 5376
+            and tokens in (35072, 37760)
+            and torch.npu.get_device_name(hidden.device).startswith("Ascend910B")
+        ):
+            residual, means = minimax_h3_residual_mean_square(hidden, indices, gate, branch)
+        else:
+            squares = torch.empty((tokens, width), dtype=torch.float32, device=hidden.device)
+            residual = _residual_and_squares(hidden, indices, gate=gate, branch=branch, squares=squares)
+            means = squares.mean(dim=-1)
+            del squares
+        # Keep eager FP32 add and rsqrt. Triton's rsqrt can round differently at BF16 ties.
+        inverse_rms = means.add_(eps).rsqrt_()
         modulated = residual.new_empty(residual.shape)
         _adaln_kernel[(tokens,)](
             residual,

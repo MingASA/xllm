@@ -51,7 +51,6 @@ def test_serial_fia_buffers_match_dense_reference(no_padding: bool, monkeypatch:
     """Alternate shapes and caller streams without retaining captured storage."""
     from xllm.python.attention.backend import AttentionMetadata, LayerCache
     from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
-    from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_metadata
     from xllm.python.model_executor.forward_context import get_forward_context
     from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata
     from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
@@ -104,7 +103,6 @@ def test_serial_fia_buffers_match_dense_reference(no_padding: bool, monkeypatch:
         inputs[rows] = (tokens, query_host[:rows].to(device).reshape(rows, heads * dimension))
         table = torch.arange(pages, dtype=torch.int32, device=device).expand(rows, -1).contiguous()
         for length in sorted({length for size, length in sequence if size == rows} | {7}):
-            indptr, indices, last_page = build_row_aligned_paged_kv_metadata(table, [length] * rows, page_size)
             metadata_by_shape[rows, length] = StaticGraphAttentionMetadata(
                 slot_mapping=torch.full((rows,), -1, dtype=torch.int32, device=device),
                 block_table=table,
@@ -113,9 +111,6 @@ def test_serial_fia_buffers_match_dense_reference(no_padding: bool, monkeypatch:
                 q_seq_lens=torch.ones(rows, dtype=torch.int32, device=device),
                 q_cu_seq_lens=torch.arange(rows + 1, dtype=torch.int32, device=device),
                 q_cu_seq_lens_host_values=list(range(rows + 1)),
-                paged_kv_indptr=indptr,
-                paged_kv_indices=indices,
-                paged_kv_last_page_len=last_page,
             )
         # Start the shared TND graph at a short length. Its workspace must
         # handle a longer request without capturing another capacity tier.
@@ -525,6 +520,7 @@ def test_ordinary_slab_replay_refreshes_host_tables_per_graph_entry() -> None:
             block_table=torch.tensor([[1, 0, -1], [2, 0, -1]], dtype=torch.int32, device=device),
             slot_mapping=torch.tensor([129, -1], dtype=torch.int32, device=device),
             q_seq_lens=torch.ones(2, dtype=torch.int32, device=device),
+            q_cu_seq_lens=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=[0, 1, 2],
             kv_seq_lens=torch.tensor([6, 4], dtype=torch.int32, device=device),
             kv_seq_lens_host_values=[6, 4],
@@ -564,7 +560,7 @@ def test_ordinary_slab_replay_refreshes_host_tables_per_graph_entry() -> None:
 
 
 @pytest.mark.parametrize("layer_id", [0, 3], ids=["first-full-role", "last-full-role"])
-@pytest.mark.parametrize("width", [1, 3], ids=["decode", "expanded-verify"])
+@pytest.mark.parametrize("width", [1, 4])
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
 @torch.inference_mode()
 def test_shared_full_attention_matches_dense_after_chunked_prefill(layer_id: int, width: int, graph: bool) -> None:
@@ -666,7 +662,6 @@ def test_shared_full_attention_matches_dense_after_chunked_prefill(layer_id: int
         *,
         prefill: bool = False,
         chunked: bool = False,
-        verify: bool = False,
         device_lengths: bool = False,
     ) -> SimpleNamespace:
         ends = list(accumulate(counts, initial=0))
@@ -680,11 +675,10 @@ def test_shared_full_attention_matches_dense_after_chunked_prefill(layer_id: int
             kv_seq_lens_host_values=[2 * page_size] * len(lengths) if device_lengths else lengths,
             is_prefill=prefill,
             is_chunked_prefill=chunked,
-            num_requests=1 if verify else len(lengths),
-            max_query_len=2,
+            num_requests=len(lengths),
+            max_query_len=max(counts),
             is_mixed=False,
             has_kv_shard=False,
-            expanded_decode_metadata=None,
         )
         metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=device_lengths)
         return metadata
@@ -749,15 +743,14 @@ def test_shared_full_attention_matches_dense_after_chunked_prefill(layer_id: int
     keys = torch.zeros(rows, kv_heads, dimension, device=device, dtype=torch.bfloat16)
     values = torch.zeros_like(keys)
     read_slots = logical_slots(table[::-1], [132, 130], [width, width])
-    read_lengths = [start + column + 1 for start in (132, 130) for column in range(width)]
+    read_lengths = [132 + width, 130 + width]
     read_metadata = [
         metadata_for(
             backend,
-            [row for row in table[::-1] for _ in range(width)],
-            [1] * rows,
+            table[::-1],
+            [width, width],
             read_lengths,
             read_slots,
-            verify=width > 1,
             device_lengths=True,
         )
         for backend in backends
@@ -796,15 +789,11 @@ def test_shared_full_attention_matches_dense_after_chunked_prefill(layer_id: int
         keys.copy_(key_host.to(device))
         values.copy_(value_host.to(device))
         slots = torch.tensor(logical_slots(current_table, starts, [width, width]), device=device, dtype=torch.int32)
-        lengths = torch.tensor(
-            [start + column + 1 for start in starts for column in range(width)], device=device, dtype=torch.int32
-        )
-        expanded_table = torch.tensor(
-            [row for row in current_table for _ in range(width)], device=device, dtype=torch.int32
-        )
+        lengths = torch.tensor([start + width for start in starts], device=device, dtype=torch.int32)
+        request_table = torch.tensor(current_table, device=device, dtype=torch.int32)
         for metadata in read_metadata:
             metadata.slot_mapping.copy_(slots)
-            metadata.block_table.copy_(expanded_table)
+            metadata.block_table.copy_(request_table)
             metadata.kv_seq_lens.copy_(lengths)
         outputs = []
         for index in range(2):
@@ -951,7 +940,6 @@ def test_slab_full_device_lengths_ignore_poisoned_writable_scratch(layer_id: int
             max_query_len=2,
             is_mixed=False,
             has_kv_shard=False,
-            expanded_decode_metadata=None,
         )
         metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
         metadata_sets.append(metadata)
@@ -1054,7 +1042,6 @@ def test_ordinary_draft_graph_reads_growing_kv_prefix(
 ) -> None:
     from xllm.python.attention.backend import LayerCache
     from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
-    from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_metadata
     from xllm.python.layers.attention import Attention
     from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 
@@ -1122,11 +1109,9 @@ def test_ordinary_draft_graph_reads_growing_kv_prefix(
 
     def _metadata_for(length: int, *, dummy: bool = False) -> SimpleNamespace:
         lengths = list(range(length, length + rows))
-        indptr, indices, last_page = build_row_aligned_paged_kv_metadata(table, lengths, page_size)
         metadata = SimpleNamespace(
             is_prefill=False,
             is_chunked_prefill=False,
-            expanded_decode_metadata=None,
             block_table=table,
             kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
             kv_seq_lens_host_values=lengths,
@@ -1134,9 +1119,6 @@ def test_ordinary_draft_graph_reads_growing_kv_prefix(
             q_seq_lens=torch.ones(rows, dtype=torch.int32, device=device),
             q_cu_seq_lens=torch.arange(rows + 1, dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=list(range(rows + 1)),
-            paged_kv_indptr=indptr,
-            paged_kv_indices=indices,
-            paged_kv_last_page_len=last_page,
             slot_mapping=torch.full((rows,), -1, dtype=torch.int32, device=device),
             linear_state_indices=None,
         )
@@ -1549,9 +1531,6 @@ def test_non_causal_decode_matches_live_prefix_without_prefill_flags(width: int,
     for lengths in ([5, 9], [11, 7]):
         metadata = StaticGraphAttentionMetadata(
             slot_mapping=torch.full_like(tokens, -1),
-            paged_kv_indptr=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
-            paged_kv_indices=torch.tensor([1, 2], dtype=torch.int32, device=device),
-            paged_kv_last_page_len=torch.tensor(lengths, dtype=torch.int32, device=device),
             q_seq_lens=torch.full((2,), width, dtype=torch.int32, device=device),
             q_cu_seq_lens=torch.tensor([0, width, 2 * width], dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=[width, 2 * width],

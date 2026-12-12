@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 import torch
 
-from xllm.python.dit.models.transformers.wan_i2v import WanI2VTransformer, _WanAttentionProcessor
+from xllm.python.dit.models.transformers.wan_i2v import WanI2VBlock, WanI2VTransformer, _WanAttentionProcessor
 from xllm.python.dit.parallel import SequenceParallel
 from xllm.python.dit.pipelines.wan_i2v import WanI2VPipeline
 
@@ -30,6 +30,15 @@ def _identity(tensor: torch.Tensor) -> torch.Tensor:
 
 def _exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
     return tensor
+
+
+def _reference_modulation(states: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float) -> torch.Tensor:
+    normalized = torch.nn.functional.layer_norm(states.float(), (states.shape[-1],), eps=eps)
+    return (normalized * (1 + scale) + shift).type_as(states)
+
+
+def _reference_gated_residual(states: torch.Tensor, branch: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    return (states.float() + branch.float() * gate).type_as(states)
 
 
 @pytest.mark.parametrize("do_cfg", [False, True])
@@ -59,11 +68,16 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -
     )
     # The checkpoint loader materializes non-persistent RoPE buffers in FP32.
     model.rope.float()
+    model.blocks = torch.nn.ModuleList(
+        WanI2VBlock(block, _reference_modulation, _reference_gated_residual) for block in model.blocks
+    )
     sp = SequenceParallel(0, 1, _identity, _exchange)
     model._sp = sp
     if device.type == "npu":
+        from xllm_kernel.ops.positional_encoding._triton.wan_rotary_mul import wan_rotary_mul
+
         for block in model.blocks:
-            block.attn1.set_processor(_WanAttentionProcessor(sp))
+            block.attn1.set_processor(_WanAttentionProcessor(sp, rotary=wan_rotary_mul))
             block.attn2.set_processor(_WanAttentionProcessor(sp))
     pipeline = WanI2VPipeline(
         str(device), True, 0, 1, 0, 1, 0, 1, _identity, _identity, _identity, _exchange, _identity

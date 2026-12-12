@@ -117,6 +117,7 @@ def _build_layout(
             audio_mask.to(device),
             (1 - audio_mask).to(device),
         ),
+        text_audio_video_order=True,
     )
 
 
@@ -331,7 +332,7 @@ class MiniMaxH3Pipeline:
         else:
             raise ValueError(f"Unknown MiniMax-H3 component: {name}")
 
-    def forward(self, batch: Mapping[str, Any]) -> tuple[list[torch.Tensor], list[torch.Tensor], list[str]]:
+    def forward(self, batch: Mapping[str, Any]) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         if self._task_type == "fl2va" and (batch["batch_size"] != 1 or batch["media_sources"]):
             raise ValueError("MiniMax-H3 T2VA requires one prompt and no reference media")
         if self._task_type == "ref2va" and batch["batch_size"] != 1:
@@ -353,9 +354,9 @@ class MiniMaxH3Pipeline:
             media_sources=batch["media_sources"],
         )
         if output is None:
-            return [], [], []
+            return [], []
         video, audio = output
-        return [video], [audio], []
+        return [video], [audio]
 
     def _video_geometry(self, height: int, width: int, frames: int) -> _VideoGeometry:
         config = self._video_decoder.config
@@ -398,13 +399,11 @@ class MiniMaxH3Pipeline:
                 audio = audio.reshape(_AUDIO_CHANNELS, audio_latents, -1).transpose(1, 2)
                 waveform = self._audio_decoder.decode(audio * self._audio_std + self._audio_mean, return_dict=False)[0]
                 waveform = waveform.transpose(0, 1)[..., :audio_samples].contiguous()
-        frames_out = self._video_decoder.decode_pixels(video_latents)
+        video_bytes = self._video_decoder.decode_pixels(video_latents, packed_rgb24=True)
         del video_latents
         if audio_stream is None:
             return None
-        assert frames_out is not None
-        # The VAE clamps pixels to [0, 1]. Match the MP4 encoder's RGB8 truncation.
-        video_bytes = frames_out.mul_(255.0).to(torch.uint8)
+        assert video_bytes is not None
         audio_stream.join()
         audio_stream.record_on_current(waveform)
         return video_bytes, waveform

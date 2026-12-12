@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
+#include "core/framework/model_loader/dit_model_loader.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/model_loader/model_loader.h"
@@ -92,6 +93,19 @@ class HFModelLoaderBackendTest : public ::testing::Test {
 
   std::filesystem::path model_path_;
 };
+
+TEST_F(HFModelLoaderBackendTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
+  std::filesystem::remove(model_path_ / "config.json");
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "MiniMaxH3ModularPipeline",
+    "_diffusers_version": "0.36.0.dev0"
+  })json";
+
+  EXPECT_EQ(get_model_backend(model_path_), "dit");
+  EXPECT_EQ(get_model_type(model_path_), "MiniMaxH3ModularPipeline");
+  DiTModelLoader loader(model_path_.string());
+  EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ModularPipeline");
+}
 
 TEST_F(HFModelLoaderBackendTest, ReadsSpeculatorsCaptureLayerBoundaries) {
   const auto config_path = model_path_ / "config.json";
@@ -169,6 +183,40 @@ TEST_F(HFModelLoaderBackendTest, ExplicitVlmAndTextLoadersCanCoexist) {
   EXPECT_EQ(visual->model_args().image_token_id(), 3);
   EXPECT_EQ(text->model_args().model_type(), "qwen3_5_text");
   EXPECT_EQ(text->model_args().mm_hidden_size(), 0);
+}
+
+TEST_F(HFModelLoaderBackendTest, ValidatesResolvedLinearAttentionHeadDims) {
+  const auto config_path = model_path_ / "config.json";
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse(config_path.string()));
+  auto& config = reader.mutable_data();
+  auto& text_config = config.at("text_config");
+
+  ModelArgs defaults;
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &defaults));
+  EXPECT_EQ(defaults.linear_key_head_dim(), 128);
+  EXPECT_EQ(defaults.linear_value_head_dim(), 128);
+
+  text_config["linear_key_head_dim"] = 64;
+  text_config["linear_value_head_dim"] = 128;
+  std::ofstream(config_path) << config;
+  ModelArgs asymmetric;
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &asymmetric));
+  EXPECT_EQ(asymmetric.linear_key_head_dim(), 64);
+  EXPECT_EQ(asymmetric.linear_value_head_dim(), 128);
+
+  text_config["linear_key_head_dim"] = 0;
+  std::ofstream(config_path) << config;
+  ModelArgs invalid_key;
+  EXPECT_FALSE(
+      load_hf_model_args(model_path_, /*backend=*/"llm", &invalid_key));
+
+  text_config["linear_key_head_dim"] = 64;
+  text_config["linear_value_head_dim"] = -1;
+  std::ofstream(config_path) << config;
+  ModelArgs invalid_value;
+  EXPECT_FALSE(
+      load_hf_model_args(model_path_, /*backend=*/"llm", &invalid_value));
 }
 
 TEST_F(HFModelLoaderBackendTest, VlmBackendKeepsTextOnlyCheckpointTextOnly) {
