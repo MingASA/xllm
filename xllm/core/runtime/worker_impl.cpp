@@ -353,16 +353,21 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
         << "Indexer cache shape and worker quantization config must agree.";
   }
 #if defined(USE_NPU)
-  if (create_options.mla_packed_c8()) {
+  if (create_options.enable_kv_cache_quant() && options_.enable_disagg_pd()) {
+    CHECK(!create_options.mla_packed_c8())
+        << "PD transfer does not support packed SFA C8.";
+    CHECK(!enable_vmm || !cache_layout_->enable_linear_attention())
+        << "VMM PD cannot register resident Conv/SSM state as paged INT8 KV.";
+  }
 #else
   if (create_options.enable_kv_cache_quant()) {
 #if !defined(USE_MLU)
     CHECK(create_options.mla_packed_c8()) << util::kNonMluKvCacheQuantRejectMsg;
 #endif
-#endif
     CHECK(!options_.enable_disagg_pd())
         << "KV Cache quantization is not supported in PD disaggregation mode.";
   }
+#endif
   auto tensor_allocator = layout ? layout->tensor_allocator() : nullptr;
   if (enable_vmm) {
     CHECK(!cache_layout_->is_grouped())
