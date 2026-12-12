@@ -357,7 +357,12 @@ def _detect_shared_mirrored_layout(
     ):
         raise ValueError("mirrored shared caches require positive native bank, slice, and checkpoint geometry")
     bank_count, remainder = divmod(arena_bytes, bank_bytes)
-    full_bytes = _tensor_row_bytes(key)
+    # Ascend presents [block, token, head, dim] as a view over head-major
+    # INT8 rows. Its separate FP32 arena uses the exact same physical row IDs.
+    quantized = key.dtype == torch.int8
+    if quantized and key.ndim != 4:
+        raise ValueError("mirrored INT8 Full views require four dimensions")
+    full_bytes = _tensor_row_bytes(key.transpose(1, 2) if quantized else key)
     first_bank = 0
     if linear:
         target_banks = gcd(len(full), len(linear))
@@ -405,20 +410,45 @@ def _detect_shared_mirrored_layout(
             or cache.shared_full_read_padding_page != read_padding_page
         ):
             raise ValueError("mirrored shared cache descriptors must use one native geometry")
+    scale_storage = None
     for index, cache in enumerate(full):
         assert cache.key is not None and cache.value is not None
         bank, lane = divmod(index, full_per_bank)
         key_offset = (first_bank + bank) * bank_bytes + 2 * lane * full_bytes
-        for tensor, offset in ((cache.key, key_offset), (cache.value, key_offset + full_bytes)):
+        for tensor, scale, offset in (
+            (cache.key, cache.key_scale, key_offset),
+            (cache.value, cache.value_scale, key_offset + full_bytes),
+        ):
             if (
                 tensor.shape != (full_rows, *key.shape[1:])
                 or tensor.dtype != key.dtype
                 or _tensor_storage_span(tensor)[1] != offset
-                or _tensor_row_bytes(tensor) != full_bytes
+                or _tensor_row_bytes(tensor.transpose(1, 2) if quantized else tensor) != full_bytes
             ):
                 raise ValueError("mirrored shared Full views must expose fixed bank-relative lanes")
             if tensor.numel() > 1 << 32:
                 raise ValueError("mirrored shared Full views exceed FIA's 32-bit element offset range")
+            if not quantized:
+                continue
+            if (
+                scale is None
+                or scale.shape != (full_rows, key.shape[2], key.shape[1])
+                or scale.dtype != torch.float32
+                or scale.device != key.device
+                or not scale.is_contiguous()
+            ):
+                raise ValueError("mirrored INT8 Full lanes require paired FP32 per-head scales")
+            base, scale_offset, capacity = _tensor_storage_span(scale)
+            if scale_storage is None:
+                scale_storage = base
+            scale_bytes = _tensor_row_bytes(scale)
+            if (
+                base != scale_storage
+                or base == _tensor_storage_span(key)[0]
+                or scale_offset != offset // full_bytes * scale_bytes
+                or capacity != arena_bytes // full_bytes * scale_bytes
+            ):
+                raise ValueError("mirrored INT8 scale banks must share the Full row map")
         if cache.linear_state_slots is not None:
             raise ValueError("shared Full cache layers do not own recurrent state slots")
     for cache in linear:
@@ -580,6 +610,11 @@ def detect_shared_kv_cache_layout(
     if arena_bytes <= 0 or any(span[2] != arena_bytes for span in spans):
         raise ValueError("shared KV cache views must expose one complete arena")
 
+    for cache in layer_caches:
+        if (cache.key_scale is not None or cache.value_scale is not None) and (
+            not has_native_banks or cache.key is None or cache.key.dtype != torch.int8
+        ):
+            raise ValueError("shared KV scales require mirrored INT8 Full lanes")
     if has_native_banks:
         return _detect_shared_mirrored_layout(full, linear, arena_bytes)
 

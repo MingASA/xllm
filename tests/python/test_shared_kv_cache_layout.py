@@ -172,6 +172,69 @@ def test_target_and_full_only_draft_detect_the_same_shared_arena() -> None:
     assert arena[2 * bank_bytes + 24 * 8 : 2 * bank_bytes + 25 * 8].view(torch.bfloat16).eq(3).all()
 
 
+def _make_mirrored_int8_caches() -> tuple[list[LayerCache], list[LayerCache]]:
+    target = _make_mirrored_caches(companion_banks=1)
+    arena = target[-1].ssm.view(torch.uint8).view(-1)
+    # Each 8-byte data row has two tokens, two heads and a head width of 2.
+    # The scale bank holds four FP32 values for each data row.
+    scales = torch.zeros(arena.numel() // 8, 2, 2, dtype=torch.float32)
+    rows = target[0].key.shape[0]
+    bank_rows = target[0].shared_bank_bytes // 8
+
+    def make_lane(index: int) -> LayerCache:
+        bank, lane = divmod(index, 2)
+        first = bank * bank_rows + lane * 2
+        return replace(
+            target[0],
+            key=_arena_view(arena, first * 8, (rows, 2, 2, 2), torch.int8).transpose(1, 2),
+            value=_arena_view(arena, (first + 1) * 8, (rows, 2, 2, 2), torch.int8).transpose(1, 2),
+            key_scale=scales.narrow(0, first, rows),
+            value_scale=scales.narrow(0, first + 1, rows),
+            full_block_rows=torch.zeros(32, dtype=torch.int32),
+        )
+
+    target[:4] = [make_lane(i) for i in range(4)]
+    return target, [make_lane(i) for i in range(4, 6)]
+
+
+def test_mirrored_int8_target_and_draft_share_row_ids_with_scales() -> None:
+    target, draft = _make_mirrored_int8_caches()
+    for caches in (target, draft):
+        layout = detect_shared_kv_cache_layout(caches)
+        assert layout is not None
+        assert layout.full_row_stride == 12
+        assert layout.page_size_tokens == 2
+        for cache in caches:
+            if cache.key is None:
+                continue
+            assert cache.key.transpose(1, 2).is_contiguous()
+            assert cache.key_scale.storage_offset() // 4 == cache.key.storage_offset() // 8
+            assert cache.value_scale.storage_offset() // 4 == cache.value.storage_offset() // 8
+    draft[0].key_scale[12].fill_(2.5)
+    assert draft[0].value_scale[11].eq(2.5).all()
+    assert target[0].key_scale.count_nonzero() == 0
+
+
+@pytest.mark.parametrize("invalid", ["missing", "dtype", "lane", "storage", "linear", "order"])
+def test_mirrored_int8_rejects_mismatched_scale_and_data_views(invalid: str) -> None:
+    target, _ = _make_mirrored_int8_caches()
+    cache = target[1]
+    if invalid == "missing":
+        target[1] = replace(cache, key_scale=None)
+    elif invalid == "dtype":
+        target[1] = replace(cache, value_scale=cache.value_scale.half())
+    elif invalid == "lane":
+        target[1] = replace(cache, value_scale=cache.key_scale)
+    elif invalid == "storage":
+        target[1] = replace(cache, key_scale=cache.key_scale.clone())
+    elif invalid == "linear":
+        target[-1] = replace(target[-1], value_scale=cache.value_scale)
+    else:
+        target[1] = replace(cache, key=cache.key.transpose(1, 2))
+    with pytest.raises(ValueError, match="scale|contiguous"):
+        detect_shared_kv_cache_layout(target)
+
+
 def test_full_only_draft_rejects_a_partial_companion_bank() -> None:
     target = _make_mirrored_caches()
     prototype = target[0]
