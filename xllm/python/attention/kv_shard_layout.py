@@ -105,7 +105,10 @@ class KVShardLayout:
         ).expand_as(localized)
         pack_keys = original_order + (localized < 0).to(torch.float32) * width
         pack_order = torch.sort(pack_keys, dim=-1).indices
-        return torch.gather(localized, dim=-1, index=pack_order.to(torch.int32))
+        # CPU gather in PyTorch 2.7 requires the int64 indices returned by sort.
+        if localized.device.type != "cpu":
+            pack_order = pack_order.to(torch.int32)
+        return torch.gather(localized, dim=-1, index=pack_order)
 
     def expand_indexer_block_table(
         self,

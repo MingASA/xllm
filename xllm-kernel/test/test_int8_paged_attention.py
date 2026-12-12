@@ -97,3 +97,29 @@ def test_scatter_skips_invalid_slots_and_preserves_paired_scales(heads: int) -> 
     copy_quantized_kv(slots, *(t.to(device) for t in inputs), *targets, runs=runs)
     for page_tensor, reference in zip(targets, expected, strict=True):
         torch.testing.assert_close(page_tensor.cpu(), reference, rtol=0, atol=0)
+
+
+def test_packed_padding_and_empty_shards_have_no_softmax_mass() -> None:
+    pytest.importorskip("triton")
+    if os.getenv("TRITON_INTERPRET") == "1":
+        device = torch.device("cpu")
+    else:
+        pytest.importorskip("torch_npu")
+        device = torch.device("npu")
+    from xllm_kernel.ops.attention.fia._triton.int8_paged import int8_paged_attention
+
+    q = torch.zeros(6, 1, 64, device=device)
+    pages = torch.ones(2, 1, 32, 64, dtype=torch.int8, device=device)
+    scales = torch.ones(2, 1, 32, device=device)
+    scales[0].fill_(float("nan"))
+    table = torch.tensor([[0], [-1], [1]], dtype=torch.int32, device=device)
+    lengths = torch.tensor([0, 7, 4], dtype=torch.int32, device=device)
+    ends = torch.tensor([1, 3, 4], dtype=torch.int32, device=device)
+    out, lse = int8_paged_attention(
+        q, pages, pages, scales, scales, table, lengths, 0.125, causal=False, query_ends=ends, return_lse=True
+    )
+    expected = torch.zeros_like(q)
+    expected[3] = 1.0
+    torch.testing.assert_close(out, expected)
+    assert lse is not None
+    assert torch.isneginf(lse.cpu()).flatten().tolist() == [True, True, True, False, True, True]

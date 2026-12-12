@@ -44,7 +44,7 @@ class DenseDcpMetadataBuilder:
         page_sizes = {int(cache.key.shape[1]) for cache in layer_caches if cache.key is not None}
         if len(page_sizes) != 1:
             raise RuntimeError("Dense DCP requires full-attention caches with a common page size")
-        self._int8 = any(cache.key_scale is not None for cache in layer_caches)
+        self._int8 = any(cache.key is not None and cache.key.dtype == torch.int8 for cache in layer_caches)
         self._kv_layout = KVShardLayout(page_sizes.pop(), self._dcp_size, self._dcp_rank)
 
     def build(self, input_batch: InputBatch, metadata: AttentionMetadata) -> DenseDcpMetadata:
@@ -52,7 +52,7 @@ class DenseDcpMetadataBuilder:
         query_ends, local_lengths, empty_rows, has_context = self._attention_inputs(input_batch, metadata)
         block_table = metadata.block_table
         if block_table is not None:
-            block_table = block_table.to(torch.int32)
+            block_table = block_table[: len(query_ends)].to(torch.int32) if self._int8 else block_table.to(torch.int32)
         return DenseDcpMetadata(
             local_slot_mapping=slots,
             query_seq_ends=query_ends,
@@ -68,7 +68,7 @@ class DenseDcpMetadataBuilder:
             if self._int8 and local_lengths
             else None,
             device_query_ends=torch.tensor(query_ends, dtype=torch.int32, device=slots.device)
-            if self._int8 and metadata.is_chunked_prefill
+            if self._int8 and local_lengths and any(end != (i + 1) * query_ends[0] for i, end in enumerate(query_ends))
             else None,
         )
 

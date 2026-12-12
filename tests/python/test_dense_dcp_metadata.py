@@ -256,3 +256,32 @@ def test_int8_local_history_refreshes_in_place_across_shard_boundaries() -> None
         builder.update_persistent(state, _batch(count, 4), meta)
         assert state.device_kv_lengths is lengths
         assert lengths.tolist() == local + [0] * (4 - count)
+
+
+def test_int8_ragged_shard_uses_one_history_per_request() -> None:
+    builder = DenseDcpMetadataBuilder(2, 1)
+    key = torch.zeros(8, 4, 1, 8, dtype=torch.int8)
+    scale = torch.ones(8, 1, 4)
+    builder.bind_layer_caches([LayerCache(key, key.clone(), key_scale=scale, value_scale=scale.clone())])
+    tokens = torch.arange(5, dtype=torch.int32)
+    batch = InputBatch.from_runtime(
+        tokens,
+        tokens,
+        SimpleNamespace(
+            num_reqs=2,
+            num_tokens=5,
+            num_scheduled_tokens=[2, 3],
+            num_computed_tokens=[4, 9],
+            query_start_loc=[0, 2, 5],
+            is_prefilling=[0, 0],
+        ),
+    )
+    meta = _metadata([0, 1, -1, -1, -1])
+    meta.kv_seq_lens_host_values = [6, 12]
+    meta.max_query_len = 3
+    state = builder.build(batch, meta)
+    assert state.merge_current_chunk
+    assert state.device_query_ends.tolist() == [2, 5]
+    assert state.device_kv_lengths.tolist() == [0, 4]
+    assert state.block_table.shape == (2, 1)
+    assert state.empty_kv_shards.flatten().tolist() == [True, True, False, False, False]
