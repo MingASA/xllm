@@ -144,11 +144,9 @@ void Options::validate(std::string_view model_type) const {
     CHECK(Platform::is_ascend_a3() && is_python &&
           !is_mla_model_type(model_type) && !is_deepseek_v4_family(model_type))
         << "GQA INT8 KV cache requires the Ascend 910C Python Executor.";
-    const auto& cache = KVCacheConfig::get_instance();
-    CHECK(!cache.enable_vmm_kvcache() && !cache.enable_shared_kv_cache() &&
-          !enable_kvcache_store() && host_blocks_factor() <= 1.0 &&
+    CHECK(!enable_kvcache_store() && host_blocks_factor() <= 1.0 &&
           !enable_disagg_pd())
-        << "GQA INT8 KV cache requires resident per-layer pages and scales.";
+        << "Ascend INT8 KV requires local pages and scales.";
     CHECK(!enable_torch_compile())
         << "Ascend INT8 KV requires eager or ACL Graph.";
     CHECK(cp_size() == 1 ||

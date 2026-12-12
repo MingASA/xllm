@@ -61,7 +61,18 @@ TEST(SharedKVCacheConfigTest, IndexerCacheDtypeUsesInstanceOptions) {
   options.indexer_cache_dtype(/*value=*/"int8");
   cache_config.indexer_cache_dtype(/*value=*/"auto");
   EXPECT_DEATH(validate_shared_kv_cache_config(args, options, parallel_args),
-               "unquantized ordinary Full and GDN caches");
+               "ordinary Full and GDN layers");
+
+  options.indexer_cache_dtype(/*value=*/"auto")
+      .kv_cache_dtype(/*value=*/"int8");
+  EXPECT_DEATH(validate_shared_kv_cache_config(args, options, parallel_args),
+               "Python INT8 Full pages");
+  model_config.model_impl(/*value=*/"python");
+  options.npu_kernel_backend(/*value=*/"TORCH");
+  validate_shared_kv_cache_config(args, options, parallel_args);
+  options.enable_disagg_pd(/*value=*/true);
+  EXPECT_DEATH(validate_shared_kv_cache_config(args, options, parallel_args),
+               "local static device storage");
 }
 
 }  // namespace
