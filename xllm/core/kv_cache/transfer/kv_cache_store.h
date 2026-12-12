@@ -93,8 +93,6 @@ class KVCacheStore final {
   friend class KVCacheStoreTestPeer;
 
   struct StoreEntry {
-    KVCache* cache = nullptr;
-    BlockType block_type = BlockType::KV;
     std::string key_prefix;
     std::vector<torch::Tensor> block_tensors;
     bool is_put_owner = false;
@@ -122,7 +120,7 @@ class KVCacheStore final {
 
   void initialize_store_index(HostCacheStoreIndex store_index);
   std::string build_schema_hash(BlockType block_type,
-                                const KVCache& cache,
+                                const BlockTypeTensorMap& tensors,
                                 bool is_tp_replicated) const;
   std::string build_key_prefix(const std::string& key_component,
                                BlockType block_type,

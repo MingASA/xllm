@@ -136,27 +136,27 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
       const bool put_owner =
           owner_rank < (is_tp_replicated ? 1U : config_.tp_size);
       is_storage_writer_ = is_storage_writer_ || put_owner;
+      // Freeze one role order for the object schema, memory registration,
+      // and partial reads from shared Host pools.
+      const auto tensors = entry.cache->get_block_type_tensors(block_type);
       const std::string schema_hash =
-          build_schema_hash(block_type, *entry.cache, is_tp_replicated);
+          build_schema_hash(block_type, tensors, is_tp_replicated);
       std::string key_prefix = build_key_prefix(entry.key_component,
                                                 block_type,
                                                 schema_hash,
                                                 is_tp_replicated,
                                                 is_kv_split_cache);
-      const BlockTypeTensorMap tensors =
-          entry.cache->get_block_type_tensors(block_type);
       std::vector<torch::Tensor> block_tensors;
       block_tensors.reserve(tensors.size());
       std::vector<size_t> local_read_indices;
+      local_read_indices.reserve(tensors.size());
       for (const auto& [role, tensor] : tensors) {
         if (!entry.peer_restored_roles.count(role)) {
-          local_read_indices.push_back(block_tensors.size());
+          local_read_indices.emplace_back(block_tensors.size());
         }
         block_tensors.emplace_back(tensor);
       }
-      store_entries.emplace_back(StoreEntry{entry.cache,
-                                            block_type,
-                                            std::move(key_prefix),
+      store_entries.emplace_back(StoreEntry{std::move(key_prefix),
                                             std::move(block_tensors),
                                             put_owner,
                                             std::move(local_read_indices)});
@@ -165,9 +165,8 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
 }
 
 std::string KVCacheStore::build_schema_hash(BlockType block_type,
-                                            const KVCache& cache,
+                                            const BlockTypeTensorMap& tensors,
                                             bool is_tp_replicated) const {
-  const BlockTypeTensorMap tensors = cache.get_block_type_tensors(block_type);
   CHECK(!tensors.empty()) << "Host cache has no tensors for BlockType "
                           << static_cast<int32_t>(block_type);
 
@@ -344,14 +343,14 @@ uint32_t KVCacheStore::batch_put(
       }
       continue;
     }
-    const std::optional<StoreBuffer> buffer = build_multi_buffer(
+    auto buffer = build_multi_buffer(
         *request.entry,
         block_transfer_info[request.logical_index].src_block_id);
     if (!buffer.has_value()) {
       continue;
     }
     put_keys.emplace_back(group.key);
-    put_buffers.emplace_back(*buffer);
+    put_buffers.emplace_back(std::move(*buffer));
     put_group_indices.emplace_back(group_index);
   }
 
@@ -462,32 +461,21 @@ StoreKeyHits KVCacheStore::batch_get_with_status(
 std::optional<StoreBuffer> KVCacheStore::build_multi_buffer(
     const StoreEntry& entry,
     int32_t block_id) const {
-  if (entry.block_tensors.empty()) {
-    LOG(ERROR) << "Missing Host cache for BlockType "
-               << static_cast<int32_t>(entry.block_type);
+  // The schema requires contiguous components with the same block count.
+  // Address the registered bytes directly, including the smaller FP32 scales.
+  const int64_t blocks = entry.block_tensors.front().size(0);
+  if (block_id < 0 || block_id >= blocks) {
+    LOG(ERROR) << "Invalid Host cache block id=" << block_id;
     return std::nullopt;
   }
-
   StoreBuffer buffer;
   buffer.addresses.reserve(entry.block_tensors.size());
   buffer.sizes.reserve(entry.block_tensors.size());
-  for (const torch::Tensor& tensor : entry.block_tensors) {
-    if (block_id < 0 || block_id >= tensor.size(0)) {
-      LOG(ERROR) << "Invalid Host cache block id=" << block_id;
-      return std::nullopt;
-    }
-    torch::Tensor block = tensor[block_id];
-    if (!block.is_contiguous() || block.numel() <= 0 ||
-        static_cast<uint64_t>(block.numel()) >
-            std::numeric_limits<size_t>::max() /
-                static_cast<size_t>(block.element_size())) {
-      LOG(ERROR) << "Invalid Host cache tensor for BlockType "
-                 << static_cast<int32_t>(entry.block_type);
-      return std::nullopt;
-    }
-    buffer.addresses.emplace_back(block.data_ptr());
-    buffer.sizes.emplace_back(static_cast<size_t>(block.numel()) *
-                              static_cast<size_t>(block.element_size()));
+  for (const auto& tensor : entry.block_tensors) {
+    const size_t bytes = tensor.nbytes() / static_cast<size_t>(blocks);
+    buffer.addresses.emplace_back(static_cast<uint8_t*>(tensor.data_ptr()) +
+                                  static_cast<size_t>(block_id) * bytes);
+    buffer.sizes.emplace_back(bytes);
   }
   return buffer;
 }
@@ -497,10 +485,7 @@ std::optional<std::vector<StoreBufferRange>> KVCacheStore::collect_ranges()
   std::vector<StoreBufferRange> ranges;
   for (const auto& [block_type, entries] : store_index_) {
     for (const StoreEntry& entry : entries) {
-      const BlockTypeTensorMap tensors =
-          entry.cache->get_block_type_tensors(block_type);
-      for (const auto& tensor_entry : tensors) {
-        const torch::Tensor& tensor = tensor_entry.second;
+      for (const auto& tensor : entry.block_tensors) {
         if (!tensor.defined() || tensor.numel() <= 0 ||
             static_cast<uint64_t>(tensor.numel()) >
                 std::numeric_limits<size_t>::max() /
