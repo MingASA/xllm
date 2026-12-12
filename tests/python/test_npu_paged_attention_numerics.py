@@ -1841,7 +1841,6 @@ def test_qwen_mrope_decode_graph_matches_eager(int8: bool, monkeypatch: pytest.M
     from xllm.python.attention.backend import LayerCache
     from xllm.python.attention.npu_int8_attention import NpuInt8AttentionBackend
     from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
-    from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_metadata
     from xllm.python.layers.npu.qwen3_5.attention import NpuQwen3_5Attention
     from xllm.python.layers.qwen3_5.common import PartialRotaryEmbedding
     from xllm.python.model_executor.forward_context import ForwardContext, forward_context
@@ -1916,7 +1915,6 @@ def test_qwen_mrope_decode_graph_matches_eager(int8: bool, monkeypatch: pytest.M
         pos = torch.tensor(lengths, dtype=torch.int32, device=device) - 1
         hidden = torch.randn(entries, cfg.hidden_size, generator=rng).to(device=device, dtype=dtype)
         table = torch.tensor(tables, dtype=torch.int32, device=device)
-        indptr, indices, last = build_row_aligned_paged_kv_metadata(table, lengths, page)
         return (
             ids,
             pos,
@@ -1929,9 +1927,7 @@ def test_qwen_mrope_decode_graph_matches_eager(int8: bool, monkeypatch: pytest.M
                 q_seq_lens=torch.ones_like(ids),
                 q_cu_seq_lens=torch.arange(entries + 1, dtype=torch.int32, device=device),
                 q_cu_seq_lens_host_values=list(range(entries + 1)),
-                paged_kv_indptr=indptr,
-                paged_kv_indices=indices,
-                paged_kv_last_page_len=last,
+                num_requests=entries,
             ),
         )
 
