@@ -350,8 +350,7 @@ QuantizedKVCacheTensors create_quantized_kv_cache_tensors(
 #if defined(USE_NPU)
   const auto& key_shape = kv_cache_shape.key_cache_shape();
   CHECK(!create_options.mla_packed_c8() &&
-        !create_options.use_npu_nz_layout() &&
-        create_options.static_layout() == nullptr && key_shape.size() == 4 &&
+        !create_options.use_npu_nz_layout() && key_shape.size() == 4 &&
         key_shape == kv_cache_shape.value_cache_shape())
       << "NPU INT8 KV storage requires matching ND [block, token, head, dim] "
          "K/V pages with separate scale storage.";
@@ -382,6 +381,11 @@ QuantizedKVCacheTensors create_quantized_kv_cache_tensors(
 #if defined(USE_NPU)
     // FIA antiquant mode 5 addresses FP32 scales as [block, KV head, token].
     std::swap(shape[1], shape[2]);
+    if (create_options.enable_kv_cache_huge_page_allocator() &&
+        create_options.tensor_allocator() == nullptr) {
+      return alloc_npu_zeroed_tensor(
+          shape, torch::kFloat32, ACL_FORMAT_ND, create_options);
+    }
 #endif
     return alloc_cache_tensor(role, shape, torch::kFloat32, create_options);
   };

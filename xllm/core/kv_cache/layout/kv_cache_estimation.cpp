@@ -417,6 +417,8 @@ StaticKVLayoutSpec shared_layout_spec(const ModelCacheLayout& layout) {
   spec.ssm_dtype = layout.ssm_dtype();
   spec.full_row_bytes =
       static_cast<size_t>(layout.slot_size() / 2 * layout.block_size());
+  spec.full_scale_row_bytes =
+      static_cast<size_t>(layout.scale_slot_size() / 2 * layout.block_size());
   spec.conv_row_bytes = static_cast<size_t>(layout.conv_row_bytes());
   spec.ssm_row_bytes = static_cast<size_t>(layout.ssm_row_bytes());
   spec.checkpoint_stride =
@@ -438,11 +440,17 @@ void init_shared_counts(const ModelCacheLayout& model_layout,
   CHECK_EQ(options.layerwise_split_size, 1);
   CHECK_EQ(options.max_linear_state_cache_slots, 0)
       << "Shared static storage derives linear capacity from its arena.";
+#if defined(USE_NPU)
+  CHECK(options.kv_cache_dtype == "auto" || capacity->scale_slot_size() > 0)
+      << "Shared static storage requires model-dtype Full KV rows or INT8 with "
+         "scales.";
+#else
   CHECK_EQ(options.kv_cache_dtype, "auto")
       << "Shared static storage requires model-dtype Full KV rows.";
+  CHECK_EQ(capacity->scale_slot_size(), 0);
+#endif
   CHECK_EQ(options.embedding_context_bytes_per_block, 0);
   CHECK_EQ(capacity->index_block_bytes(), 0);
-  CHECK_EQ(capacity->scale_slot_size(), 0);
   CHECK_EQ(capacity->kpool_tail_slot_size(), 0);
   CHECK(!model_layout.enable_mla());
   CHECK_EQ(model_layout.linear_key_head_dim(),
@@ -486,10 +494,11 @@ void init_shared_counts(const ModelCacheLayout& model_layout,
       (layout.conv_row_bytes() + layout.ssm_bundle_bytes()));
   const int64_t allocatable_slabs =
       slabs - static_cast<int64_t>(layout.num_reserved_slabs());
-  const int64_t logical_capacity =
-      std::min<int64_t>(1 + allocatable_slabs * slab_bytes /
-                                std::min(full_block_bytes, linear_state_bytes),
-                        std::numeric_limits<int32_t>::max());
+  const int64_t logical_capacity = std::min<int64_t>(
+      1 + allocatable_slabs *
+              static_cast<int64_t>(layout.bank_count() * layout.slice_bytes()) /
+              std::min(full_block_bytes, linear_state_bytes),
+      std::numeric_limits<int32_t>::max());
   CHECK_LE(layout.num_linear_groups(), std::numeric_limits<uint32_t>::max());
   capacity->n_blocks(logical_capacity)
       .num_linear_state_blocks(logical_capacity)
@@ -623,7 +632,8 @@ SharedStaticKVCachePlan plan_shared_static_kv_cache(KVCacheCapacity target_cap,
   CHECK_EQ(draft_cap.num_full_attention_layers(), draft_cap.n_layers());
   CHECK_GT(draft_cap.n_layers(), 0);
   CHECK_EQ(draft_cap.index_block_bytes(), 0);
-  CHECK_EQ(draft_cap.scale_slot_size(), 0);
+  CHECK_EQ(target_cap.scale_slot_size(), draft_cap.scale_slot_size())
+      << "Shared draft requires matching Full scale rows";
   CHECK_EQ(target_cap.block_size(), draft_cap.block_size());
   CHECK_EQ(target_cap.slot_size(), draft_cap.slot_size())
       << "Shared draft requires the target Full row geometry";
@@ -656,10 +666,11 @@ SharedStaticKVCachePlan plan_shared_static_kv_cache(KVCacheCapacity target_cap,
   const int64_t state_bytes = static_cast<int64_t>(
       layout.linear_layer_count() *
       (layout.conv_row_bytes() + layout.ssm_bundle_bytes()));
-  const int64_t slots =
-      std::min<int64_t>(1 + (slabs - reserved_slabs) * slab_bytes /
-                                std::min(full_block_bytes, state_bytes),
-                        std::numeric_limits<int32_t>::max());
+  const int64_t slots = std::min<int64_t>(
+      1 + (slabs - reserved_slabs) *
+              static_cast<int64_t>(layout.bank_count() * layout.slice_bytes()) /
+              std::min(full_block_bytes, state_bytes),
+      std::numeric_limits<int32_t>::max());
   target_cap.n_blocks(slots)
       .num_linear_state_blocks(slots)
       .shared_draft_layers(draft_cap.n_layers())

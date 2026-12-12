@@ -46,4 +46,32 @@ std::optional<torch::Tensor> QuantizedKVCacheImpl::get_v_cache_scale() const {
   return value_cache_scale_;
 }
 
+#if defined(USE_NPU)
+std::vector<KVCacheTensor> QuantizedKVCacheImpl::get_cache_tensors() const {
+  auto tensors = KVCacheImpl::get_cache_tensors();
+  // The model sees token-major views. DMA and shard descriptors need the
+  // contiguous physical order. Host groups already include a layer axis.
+  for (auto& component : tensors) {
+    if ((component.role == KVCacheTensorRole::KEY ||
+         component.role == KVCacheTensorRole::VALUE) &&
+        component.tensor.dim() == 4) {
+      component.tensor = component.tensor.transpose(1, 2);
+    }
+    CHECK(component.tensor.is_contiguous());
+  }
+  return tensors;
+}
+
+BlockTypeTensorMap QuantizedKVCacheImpl::get_block_type_tensors(
+    BlockType type) const {
+  BlockTypeTensorMap tensors;
+  if (type == BlockType::KV) {
+    for (const auto& component : get_cache_tensors()) {
+      tensors.emplace(component.role, component.tensor);
+    }
+  }
+  return tensors;
+}
+#endif
+
 }  // namespace xllm

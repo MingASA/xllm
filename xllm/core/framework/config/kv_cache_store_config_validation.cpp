@@ -116,9 +116,11 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
         parallel_args.kv_split_size_effective() == 1)
       << "Shared KV cache does not support layerwise, context or KV splitting.";
   CHECK(args.index_n_heads() == 0 && !args.enable_mla() &&
-        !options.enable_mla() && options.kv_cache_dtype() == "auto" &&
-        options.indexer_cache_dtype() != "int8")
-      << "Shared KV cache requires unquantized ordinary Full and GDN caches.";
+        !options.enable_mla() && options.indexer_cache_dtype() != "int8" &&
+        (options.kv_cache_dtype() == "auto" ||
+         (python_model && options.kv_cache_dtype() == "int8")))
+      << "Shared KV cache requires ordinary Full and GDN layers with "
+         "model-dtype or Python INT8 Full pages.";
 }
 
 }  // namespace xllm

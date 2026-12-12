@@ -50,18 +50,14 @@ class StaticDraftKVTensorAllocator final : public KVTensorAllocator {
                          const torch::Device& device) override {
     CHECK_GE(current_layer_id_, 0)
         << "Static draft cache allocation requires an explicit layer";
-    CHECK(role == KVCacheTensorRole::KEY || role == KVCacheTensorRole::VALUE)
-        << "Static shared draft cache supports only KEY and VALUE";
+    const auto& layout =
+        arena_->layout().draft_tensor_layout(current_layer_id_, role);
     const uint32_t role_mask = 1u << static_cast<uint32_t>(
                                    static_cast<KVCacheTensorRole::Value>(role));
     CHECK_EQ(allocated_roles_ & role_mask, 0u)
         << "Static draft cache role cannot be allocated twice in one layer";
-    torch::Tensor tensor = arena_->allocate_tensor(
-        arena_->layout().draft_tensor_layout(current_layer_id_, role),
-        role,
-        shape,
-        dtype,
-        device);
+    torch::Tensor tensor =
+        arena_->allocate_tensor(layout, role, shape, dtype, device);
     allocated_roles_ |= role_mask;
     return tensor;
   }
@@ -79,9 +75,15 @@ StaticKVTensorAllocator::StaticKVTensorAllocator(StaticKVLayout layout,
       initialized_full_block_epochs_(layout_.num_slots(), 0) {
   CHECK_GT(layout_.bytes_used(), 0u)
       << "Static tensor storage requires an arena capacity";
-  arena_ =
-      torch::zeros({static_cast<int64_t>(layout_.bytes_used())},
-                   torch::TensorOptions().dtype(torch::kUInt8).device(device));
+  const int64_t data_bytes =
+      static_cast<int64_t>(layout_.bank_count() * layout_.bank_bytes());
+  const auto options =
+      torch::TensorOptions().dtype(torch::kUInt8).device(device);
+  arena_ = torch::zeros({data_bytes}, options);
+  if (layout_.full_scale_row_bytes() != 0) {
+    scale_arena_ = torch::zeros(
+        {static_cast<int64_t>(layout_.bytes_used()) - data_bytes}, options);
+  }
   LOG(INFO) << "Static shared KV arena: logical_slots=" << layout_.num_slots()
             << ", physical_slabs=" << layout_.num_slabs()
             << ", slab_bytes=" << layout_.slab_bytes()
@@ -139,9 +141,13 @@ void StaticKVTensorAllocator::initialize_full_blocks(
   std::sort(bundle_indices.begin(), bundle_indices.end());
   const int64_t bundle_bytes =
       static_cast<int64_t>(layout_.full_bundle_bytes());
-  const torch::Tensor banks =
-      arena_.view({static_cast<int64_t>(layout_.bank_count()),
-                   static_cast<int64_t>(layout_.bank_bytes())});
+  const int64_t bank_count = static_cast<int64_t>(layout_.bank_count());
+  const torch::Tensor banks = arena_.view({bank_count, -1});
+  const int64_t scale_bundle_bytes = static_cast<int64_t>(
+      2 * layout_.full_layers_per_bank() * layout_.full_scale_row_bytes());
+  const torch::Tensor scale_banks = scale_arena_.defined()
+                                        ? scale_arena_.view({bank_count, -1})
+                                        : torch::Tensor();
   size_t range_begin = 0;
   while (range_begin < bundle_indices.size()) {
     size_t range_end = range_begin + 1;
@@ -149,13 +155,16 @@ void StaticKVTensorAllocator::initialize_full_blocks(
            bundle_indices[range_end] <= bundle_indices[range_end - 1] + 1) {
       ++range_end;
     }
-    const int64_t offset_bytes = bundle_indices[range_begin] * bundle_bytes;
-    const int64_t length_bytes =
-        (bundle_indices[range_end - 1] - bundle_indices[range_begin] + 1) *
-        bundle_bytes;
-    // Narrow before dispatch so initialization touches only newly leased pairs.
-    // Zero bits also clear pairs retyped from FP32 SSM or Conv storage.
-    banks.narrow(/*dim=*/1, offset_bytes, length_bytes).zero_();
+    const int64_t first = bundle_indices[range_begin];
+    const int64_t count = bundle_indices[range_end - 1] - first + 1;
+    // Keep cached leases untouched when retyping a slab from Conv or SSM.
+    banks.narrow(/*dim=*/1, first * bundle_bytes, count * bundle_bytes).zero_();
+    if (scale_banks.defined()) {
+      scale_banks
+          .narrow(
+              /*dim=*/1, first * scale_bundle_bytes, count * scale_bundle_bytes)
+          .zero_();
+    }
     range_begin = range_end;
   }
 }
@@ -210,8 +219,10 @@ torch::Tensor StaticKVTensorAllocator::allocate_tensor(
   view_shape.front() = static_cast<int64_t>(tensor.view_rows);
   const int64_t view_bytes =
       static_cast<int64_t>(tensor.view_rows * tensor.row_bytes);
+  const bool scale = role == KVCacheTensorRole::KEY_SCALE ||
+                     role == KVCacheTensorRole::VALUE_SCALE;
   torch::Tensor view =
-      arena_
+      (scale ? scale_arena_ : arena_)
           .narrow(
               /*dim=*/0, static_cast<int64_t>(tensor.offset_bytes), view_bytes)
           .view(dtype)

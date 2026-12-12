@@ -56,6 +56,10 @@ class VmmKVRegistry final {
       int64_t num_layers,
       const std::vector<bool>& layer_owned = {});
 
+  std::pair<std::vector<torch::Tensor>, std::vector<torch::Tensor>>
+  create_scale_tensors(const std::string& model_id,
+                       const std::vector<int64_t>& dims);
+
   // Bind before mapping any member. All members share logical block IDs and
   // are mapped in one physical-page reservation; transfer queries remain local
   // to each member. The group ID must also be one of its members.
@@ -89,8 +93,8 @@ class VmmKVRegistry final {
   bool collect_page_targets(
       const std::string& model_id,
       const std::vector<offset_t>& offsets,
-      std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets)
-      const;
+      std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets,
+      std::vector<size_t>* new_scale_pages = nullptr) const;
   void mark_mapping_started(const std::string& model_id);
 
   mutable std::mutex mutex_;

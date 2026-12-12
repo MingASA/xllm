@@ -602,6 +602,18 @@ TEST_F(NpuKVCacheTest, Int8PagesMatchBudgetAndKeepLinearStateDtypes) {
     }
     EXPECT_NE(key.data_ptr(), value.data_ptr());
     EXPECT_NE(key_scale.data_ptr(), value_scale.data_ptr());
+    const auto physical = cache.get_block_type_tensors(BlockType::KV);
+    ASSERT_EQ(physical.size(), 4U);
+    EXPECT_TRUE(physical.at(KVCacheTensorRole::KEY).is_contiguous());
+    EXPECT_EQ(physical.at(KVCacheTensorRole::KEY).sizes(),
+              key.transpose(1, 2).sizes());
+    EXPECT_EQ(physical.at(KVCacheTensorRole::KEY).data_ptr(), key.data_ptr());
+    EXPECT_EQ(physical.at(KVCacheTensorRole::VALUE).data_ptr(),
+              value.data_ptr());
+    EXPECT_EQ(physical.at(KVCacheTensorRole::KEY_SCALE).data_ptr(),
+              key_scale.data_ptr());
+    EXPECT_EQ(physical.at(KVCacheTensorRole::VALUE_SCALE).data_ptr(),
+              value_scale.data_ptr());
     EXPECT_EQ(key.nbytes() + value.nbytes(),
               blocks * tokens * capacity.slot_size());
     EXPECT_EQ(key_scale.nbytes() + value_scale.nbytes(),
@@ -622,6 +634,44 @@ TEST_F(NpuKVCacheTest, Int8PagesMatchBudgetAndKeepLinearStateDtypes) {
       capacity.cache_size_in_bytes() - state_bytes - paged_bytes;
   EXPECT_GE(unused, 0);
   EXPECT_LT(unused, paged_bytes / blocks);
+}
+
+TEST_F(NpuKVCacheTest, Int8LayerwiseScratchRetainsAllFourPhysicalViews) {
+  ModelArgs args;
+  args.model_type("qwen3").n_layers(4).n_heads(8).n_kv_heads(2).head_dim(128);
+  KVCacheEstimateOptions estimate;
+  estimate.kv_cache_dtype = "int8";
+  estimate.layerwise_split_size = 2;
+  estimate.block_size = 128;
+  estimate.cache_size_in_bytes = 4 * 1024 * 1024;
+  const KVCacheCapacity capacity = KVCacheEstimator(args).estimate(estimate);
+  const KVCacheShape shape(capacity, *capacity.model_layout());
+  KVCacheCreateOptions options(*capacity.model_layout());
+  options.device(device_).layer_cache_owned({true, false, true, false});
+  std::vector<KVCache> caches;
+  allocate_kv_caches(caches, shape, options);
+  ASSERT_EQ(caches.size(), 4u);
+  const auto first = caches[0].get_block_type_tensors(BlockType::KV);
+  const auto scratch = caches[1].get_block_type_tensors(BlockType::KV);
+  const auto second = caches[2].get_block_type_tensors(BlockType::KV);
+  const auto alias = caches[3].get_block_type_tensors(BlockType::KV);
+  ASSERT_EQ(scratch.size(), 4u);
+  int64_t layer_bytes = 0;
+  for (KVCacheTensorRole role : {KVCacheTensorRole::KEY,
+                                 KVCacheTensorRole::VALUE,
+                                 KVCacheTensorRole::KEY_SCALE,
+                                 KVCacheTensorRole::VALUE_SCALE}) {
+    const auto& source = scratch.at(role);
+    EXPECT_EQ(source.data_ptr(), alias.at(role).data_ptr());
+    EXPECT_NE(source.data_ptr(), first.at(role).data_ptr());
+    EXPECT_NE(source.data_ptr(), second.at(role).data_ptr());
+    EXPECT_NE(first.at(role).data_ptr(), second.at(role).data_ptr());
+    EXPECT_TRUE(source.is_contiguous());
+    layer_bytes += source.nbytes();
+  }
+  const int64_t spare = estimate.cache_size_in_bytes - 3 * layer_bytes;
+  EXPECT_GE(spare, 0);
+  EXPECT_LT(spare, 3 * layer_bytes / capacity.n_blocks());
 }
 
 TEST_F(NpuKVCacheTest, VirtualMemoryPreservesSharedIndexerOwnership) {

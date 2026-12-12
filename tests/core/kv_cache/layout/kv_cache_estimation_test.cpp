@@ -133,6 +133,28 @@ TEST(ModelCacheLayoutTest, StorageRetainsSupportedFormats) {
   }
 }
 
+#if defined(USE_NPU)
+TEST(ModelCacheLayoutTest, AscendInt8FullRowsExcludeLatentAndGroupedFormats) {
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  options.kv_cache_dtype = "int8";
+  ModelArgs args = make_standard_args();
+  args.head_dim(128);
+  const ModelCacheLayout full(args, options);
+  EXPECT_TRUE(full.tensor_layout_context(0, 1).head_major_layout);
+
+  args.kv_cache_storage_head_dim(256);
+  EXPECT_DEATH(ModelCacheLayout::for_storage(args, options),
+               "padded KV channels");
+  args.kv_cache_storage_head_dim(0);
+  args.model_type("deepseek_v4");
+  EXPECT_DEATH(ModelCacheLayout::for_storage(args, options),
+               "ordinary Full KV layers");
+  args.model_type("deepseek_v3").enable_mla(true);
+  EXPECT_DEATH(ModelCacheLayout(args, options), "ordinary Full KV layers");
+}
+#endif
+
 #if defined(USE_CUDA)
 TEST(ModelCacheLayoutTest, StorageRetainsNativeFp8Restrictions) {
   ModelArgs args = make_standard_args();
@@ -1219,6 +1241,38 @@ TEST_F(SharedStaticRuntimeEstimationTest, FullOnlyDraftKeepsDenseKvRows) {
   EXPECT_EQ(capacity.linear_cache_size_in_bytes(), 0);
   EXPECT_EQ(capacity.n_blocks(), 256);
 }
+
+#if defined(USE_NPU)
+TEST(KVCacheEstimationTest, SharedInt8DraftReservesScaleBanksInsideBudget) {
+  ModelArgs target_args = make_linear_attention_args();
+  target_args.linear_value_head_dim(4).mamba_ssm_dtype("float32");
+  KVCacheEstimateOptions target_options = make_linear_attention_options();
+  target_options.enable_shared_kv_cache = true;
+  target_options.kv_cache_dtype = "int8";
+  const KVCacheCapacity target =
+      estimate_kv_cache_capacity(target_args, target_options);
+  ModelArgs draft_args = make_standard_args();
+  draft_args.n_layers(2);
+  KVCacheEstimateOptions draft_options = make_estimate_options();
+  const KVCacheCapacity unquantized =
+      estimate_kv_cache_capacity(draft_args, draft_options);
+  EXPECT_DEATH((void)plan_shared_static_kv_cache(target, unquantized),
+               "matching Full scale rows");
+  draft_options.kv_cache_dtype = "int8";
+  const KVCacheCapacity draft =
+      estimate_kv_cache_capacity(draft_args, draft_options);
+  const SharedStaticKVCachePlan plan =
+      plan_shared_static_kv_cache(target, draft);
+
+  // Each of four banks holds two 512-byte pages with 128-byte scale rows.
+  EXPECT_EQ(target.shared_slot_bytes(), 2560);
+  EXPECT_EQ(plan.target.shared_slot_bytes(), 5120);
+  EXPECT_EQ(plan.target.shared_slab_count(), 204);
+  EXPECT_EQ(plan.target.cache_size_in_bytes(), 204 * 5120);
+  EXPECT_EQ(plan.draft.cache_size_in_bytes(), 0);
+  EXPECT_EQ(plan.draft.n_blocks(), plan.target.n_blocks());
+}
+#endif
 
 TEST(KVCacheEstimationTest, SharedStaticPlanPlacesDraftInsideArenaBudget) {
   ModelArgs target_args = make_linear_attention_args();

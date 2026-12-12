@@ -20,6 +20,11 @@ limitations under the License.
 #include <algorithm>
 #include <numeric>
 
+#if defined(USE_NPU)
+#include <acl/acl_rt.h>
+#include <c10/core/DeviceGuard.h>
+#endif
+
 namespace xllm {
 
 void VmmKVRegistry::init(const torch::Device& device, size_t page_size) {
@@ -74,6 +79,15 @@ std::vector<torch::Tensor> VmmKVRegistry::create_index_tensors(
       dims, dtype, num_layers, device_, page_size_, layer_owned);
 }
 
+std::pair<std::vector<torch::Tensor>, std::vector<torch::Tensor>>
+VmmKVRegistry::create_scale_tensors(const std::string& model_id,
+                                    const std::vector<int64_t>& dims) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  CHECK(!mapping_started_.contains(model_id));
+  CHECK(regions_.contains(model_id)) << "Allocate K and V before their scales";
+  return regions_.at(model_id).create_scale_tensors(dims, device_);
+}
+
 bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
                                        std::vector<std::string> member_ids) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -112,8 +126,8 @@ bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
 bool VmmKVRegistry::collect_page_targets(
     const std::string& model_id,
     const std::vector<offset_t>& offsets,
-    std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets)
-    const {
+    std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>>& targets,
+    std::vector<size_t>* new_scale_pages) const {
   const auto model = regions_.find(model_id);
   if (model == regions_.end()) {
     LOG(ERROR) << "Model " << model_id << " has no KV cache regions";
@@ -122,7 +136,7 @@ bool VmmKVRegistry::collect_page_targets(
   const auto membership = member_groups_.find(model_id);
   if (membership == member_groups_.end()) {
     return model->second.collect_page_targets(
-        offsets, model->second.mapping_block_bytes(), targets);
+        offsets, model->second.mapping_block_bytes(), targets, new_scale_pages);
   }
   const auto& members = mapping_groups_.at(membership->second);
   size_t common_block_bytes = 0;
@@ -132,7 +146,7 @@ bool VmmKVRegistry::collect_page_targets(
   }
   for (const std::string& member_id : members) {
     if (!regions_.at(member_id).collect_page_targets(
-            offsets, common_block_bytes, targets)) {
+            offsets, common_block_bytes, targets, new_scale_pages)) {
       return false;
     }
   }
@@ -174,10 +188,42 @@ bool VmmKVRegistry::map(const std::string& model_id,
                         const std::vector<offset_t>& offsets) {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<std::pair<MappedVirtualMemoryRegion*, offset_t>> targets;
-  if (!collect_page_targets(model_id, offsets, targets) ||
-      !MappedVirtualMemoryRegion::map_pages(targets)) {
+  std::vector<size_t> new_scale_pages;
+  if (!collect_page_targets(model_id, offsets, targets, &new_scale_pages)) {
     return false;
   }
+#if defined(USE_NPU)
+  // The single-rank coordinator can call directly from a scheduler thread
+  // instead of the device-bound memory service thread pool.
+  c10::OptionalDeviceGuard device_guard;
+  if (!new_scale_pages.empty()) {
+    device_guard.reset_device(device_);
+  }
+#endif
+  if (!MappedVirtualMemoryRegion::map_pages(targets)) {
+    return false;
+  }
+#if defined(USE_NPU)
+  // Recycled INT8 bytes can represent NaNs as FP32 padding. Clear only
+  // fresh scale mappings. Synchronous completion precedes the mapping
+  // acknowledgement, including for consumers on a different stream.
+  for (size_t i = 0; i < new_scale_pages.size();) {
+    const auto& [region, offset] = targets[new_scale_pages[i++]];
+    size_t bytes = page_size_;
+    while (i < new_scale_pages.size()) {
+      const auto& [next, next_offset] = targets[new_scale_pages[i]];
+      if (next != region || static_cast<size_t>(next_offset) !=
+                                static_cast<size_t>(offset) + bytes) {
+        break;
+      }
+      ++i;
+      bytes += page_size_;
+    }
+    void* address =
+        add_vir_ptr_offset(region->vaddr(), static_cast<size_t>(offset));
+    CHECK_EQ(aclrtMemset(address, bytes, /*value=*/0, bytes), ACL_SUCCESS);
+  }
+#endif
   if (!offsets.empty()) {
     mark_mapping_started(model_id);
   }

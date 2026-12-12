@@ -100,6 +100,62 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
 }
 
 #if defined(USE_NPU)
+TEST(VmmKVLayoutTest, CountsInt8DataAndScalePagesAcrossDraftGroups) {
+  ModelArgs args;
+  args.n_layers(2).head_dim(128).n_heads(16).n_kv_heads(4);
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  options.kv_cache_dtype = "int8";
+  KVCacheCapacity capacity;
+  capacity.n_blocks(2048).block_size(128).n_layers(2);
+  capacity.model_layout(std::make_shared<const ModelCacheLayout>(args, options))
+      .scale_slot_size(2 * 4 * sizeof(float));
+  VmmKVLayout layout(capacity);
+  // 1024 blocks per group, 32 physical pages per data tensor and 1 per scale.
+  EXPECT_EQ(layout.physical_pages(kPageSize), 132U);
+  EXPECT_EQ(layout.block_capacity(131, kPageSize), 0U);
+  EXPECT_EQ(layout.block_capacity(132, kPageSize), 1024U);
+  args.n_layers(1).n_kv_heads(2);
+  capacity.n_layers(1)
+      .model_layout(std::make_shared<const ModelCacheLayout>(args, options))
+      .scale_slot_size(2 * 2 * sizeof(float));
+  layout.append(VmmKVLayout(capacity));
+  EXPECT_EQ(layout.physical_pages(kPageSize), 330U);
+  EXPECT_EQ(layout.block_capacity(329, kPageSize), 0U);
+  EXPECT_EQ(layout.block_capacity(330, kPageSize), 2048U);
+  layout.validate_pd_page_size(kPageSize);
+}
+
+TEST(VmmKVLayoutTest, RejectsPackedC8WithoutReinterpretingItsAliasedRows) {
+  ModelArgs args;
+  args.model_type("glm_moe_dsa")
+      .n_layers(2)
+      .enable_mla(true)
+      .n_heads(8)
+      .n_kv_heads(2)
+      .head_dim(576)
+      .kv_lora_rank(512)
+      .qk_rope_head_dim(64)
+      .index_n_heads(1)
+      .index_head_dim(128)
+      .index_topk(4)
+      .indexer_types({"full", "shared"});
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  options.kv_cache_dtype = "int8";
+  auto layout = std::make_shared<const ModelCacheLayout>(args, options);
+  EXPECT_TRUE(layout->enable_mla_kv_cache_quant());
+  EXPECT_EQ(layout->key_block_shape().back(), 656);
+  EXPECT_EQ(layout->scale_slot_size(), 0);
+  EXPECT_FALSE(layout->tensor_layout_context(0, 1).head_major_layout);
+
+  // The model descriptor alone must disallow VMM, even if a caller omits
+  // the packed flag from capacity metadata.
+  KVCacheCapacity capacity;
+  capacity.n_blocks(128).block_size(128).n_layers(2).model_layout(layout);
+  EXPECT_DEATH((void)VmmKVLayout(capacity), "separate FP32 scale budget");
+}
+
 TEST(VmmKVLayoutTest, SparseIndexerOwnershipChangesPagesWithoutChangingBlocks) {
   ModelArgs args;
   args.model_type("glm_moe_dsa")

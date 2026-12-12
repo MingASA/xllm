@@ -59,6 +59,7 @@ class StaticKVTensorAllocator final : public KVTensorAllocator {
 
   StaticKVLayout layout_;
   torch::Tensor arena_;
+  torch::Tensor scale_arena_;
   std::vector<uint64_t> initialized_full_block_epochs_;
   std::unordered_set<int64_t> started_layers_;
   int64_t current_layer_id_ = -1;

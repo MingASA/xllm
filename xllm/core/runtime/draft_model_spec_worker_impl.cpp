@@ -76,7 +76,8 @@ KVCacheCreateOptions DraftModelSpecWorkerImpl::build_draft_kv_cache_layout(
     CHECK_EQ(shared.static_layout()->draft_layer_count(), num_layers);
     CHECK(kv_transfer_ == nullptr && !shape.has_grouped_cache_layout() &&
           !shape.has_conv_cache_shape() && args.index_n_heads() == 0 &&
-          draft_impl_->options().kv_cache_dtype() != "int8" &&
+          (draft_impl_->options().kv_cache_dtype() == "int8") ==
+              (shared.static_layout()->full_scale_row_bytes() != 0) &&
           draft_impl_->options().indexer_cache_dtype() != "int8")
         << "Static shared draft storage requires ordinary Full-only layers";
     layout.static_layout(shared.static_layout())

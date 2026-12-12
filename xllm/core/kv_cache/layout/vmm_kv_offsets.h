@@ -26,6 +26,8 @@ struct VmmKVBlockGlobalOffsets {
   uint64_t k_offset = 0;
   uint64_t v_offset = 0;
   std::optional<uint64_t> index_offset;
+  std::optional<uint64_t> k_scale_offset = std::nullopt;
+  std::optional<uint64_t> v_scale_offset = std::nullopt;
 };
 
 }  // namespace xllm

@@ -479,8 +479,13 @@ void allocate_kv_caches(std::vector<KVCache>& kv_caches,
         << "key_cache_shape must be initialized for VirtualMemory mode.";
     CHECK(kv_cache_shape.has_value_cache_shape())
         << "value_cache_shape must be initialized for VirtualMemory mode.";
+#if defined(USE_NPU)
+    CHECK(!create_options.mla_packed_c8())
+        << "VirtualMemory does not support packed SFA C8.";
+#else
     CHECK(!create_options.enable_kv_cache_quant())
         << "VirtualMemory does not support quantized main KV cache.";
+#endif
     CHECK(!create_options.enable_indexer_cache_quant() &&
           !kv_cache_shape.has_index_cache_scale_shape())
         << "VirtualMemory does not support quantized indexer cache.";
