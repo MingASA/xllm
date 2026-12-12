@@ -1,0 +1,70 @@
+# Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
+"""Run on Ascend or with TRITON_INTERPRET=1 on a CPU developer host."""
+
+import os
+
+import pytest
+import torch
+
+
+@pytest.mark.parametrize(
+    ("widths", "causal", "window", "prefix_only", "ratio"),
+    [
+        ([1, 1], True, 0, False, 1),
+        ([3, 3], True, 0, False, 3),
+        ([5, 5], False, 0, False, 2),
+        ([4, 4], True, 17, False, 1),
+        ([5, 2], True, 4, True, 2),
+        ([2, 7], False, 0, False, 2),
+    ],
+)
+def test_live_int8_pages(widths: list[int], causal: bool, window: int, prefix_only: bool, ratio: int) -> None:
+    pytest.importorskip("triton")
+    if os.getenv("TRITON_INTERPRET") == "1":
+        device = torch.device("cpu")
+    else:
+        pytest.importorskip("torch_npu")
+        device = torch.device("npu")
+    from xllm_kernel.ops.attention.fia._triton.int8_paged import int8_paged_attention
+
+    rng = torch.Generator().manual_seed(2026)
+    dim, heads, page = 96, 2, 32
+    data = [torch.randint(-127, 128, (5, heads, page, dim), dtype=torch.int8, generator=rng) for _ in range(2)]
+    scales = [torch.rand((5, heads, page), generator=rng) * 0.025 for _ in range(2)]
+    for scale in scales:
+        scale[0] = float("nan")
+    table = torch.tensor([[3, 1, 0], [3, 2, 4]], dtype=torch.int32)
+    q = torch.randn((sum(widths), heads * ratio, dim), generator=rng)
+    ends = torch.tensor(widths, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    live = torch.empty(2, dtype=torch.int32, device=device)
+    operands = [t.to(device) for t in (q, *data, *scales, table[:, :2])]
+    for lengths in ([37, 51], [33, 9]):
+        live.copy_(torch.tensor(lengths, dtype=torch.int32))
+        actual, lse = int8_paged_attention(
+            *operands,
+            live,
+            dim**-0.5,
+            causal=causal,
+            window=window,
+            prefix_only=prefix_only,
+            query_ends=ends.to(device) if widths[0] != widths[1] else None,
+            return_lse=True,
+        )
+        assert lse is not None
+        for request, (length, width) in enumerate(zip(lengths, widths, strict=True)):
+            k, v = [
+                (tensor.float() * scale[..., None])[table[request].long()]
+                .transpose(1, 2)
+                .reshape(-1, heads, dim)
+                .repeat_interleave(ratio, 1)
+                for tensor, scale in zip(data, scales, strict=True)
+            ]
+            for i in range(width):
+                token = int(ends[request]) - width + i
+                visible = length - width + i + 1
+                start = max(0, visible - window) if window else 0
+                stop = length - width if prefix_only else visible if causal else length
+                logits = torch.einsum("hd,shd->hs", q[token], k[start:stop]) * dim**-0.5
+                expected = torch.einsum("hs,shd->hd", logits.softmax(-1), v[start:stop])
+                torch.testing.assert_close(actual[token].cpu(), expected, rtol=1e-4, atol=5e-6)
+                torch.testing.assert_close(lse[token, :, 0].cpu(), logits.logsumexp(-1), rtol=1e-4, atol=5e-6)
