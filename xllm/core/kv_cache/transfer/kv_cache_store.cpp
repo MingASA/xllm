@@ -110,6 +110,7 @@ void KVCacheStore::get_store_key_layout(proto::StoreKeyLayout* layout) const {
 void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
   CHECK(store_index_.empty()) << "KVCacheStore index is already initialized.";
   CHECK(!store_index.empty()) << "KVCacheStore requires Host caches.";
+  std::string quantized_target_schema;
   for (auto& [block_type, entries] : store_index) {
     CHECK(!entries.empty()) << "KVCacheStore block type has no entries.";
     std::unordered_set<uint32_t> cache_handles;
@@ -141,6 +142,9 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
       const auto tensors = entry.cache->get_block_type_tensors(block_type);
       const std::string schema_hash =
           build_schema_hash(block_type, tensors, is_tp_replicated);
+      if (entry.is_target && tensors.contains(KVCacheTensorRole::KEY_SCALE)) {
+        quantized_target_schema = schema_hash;
+      }
       std::string key_prefix = build_key_prefix(entry.key_component,
                                                 block_type,
                                                 schema_hash,
@@ -160,6 +164,16 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
                                             std::move(block_tensors),
                                             put_owner,
                                             std::move(local_read_indices)});
+    }
+  }
+  // Recurrent checkpoints and draft pages depend on the target's attention
+  // output even when their own byte layout is unchanged. Keep unquantized
+  // object keys stable and require a fresh match for a quantized target.
+  if (!quantized_target_schema.empty()) {
+    for (auto& [type, entries] : store_index_) {
+      for (auto& entry : entries) {
+        entry.key_prefix.append(quantized_target_schema);
+      }
     }
   }
 }

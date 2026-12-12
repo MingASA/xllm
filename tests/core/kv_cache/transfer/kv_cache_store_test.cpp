@@ -651,6 +651,30 @@ TEST(KVCacheStoreTest, Int8StoreBindsDataAndScalesToOneObject) {
   const auto keys = KVCacheStoreTestPeer::build_keys(store, block_info);
   ASSERT_EQ(keys.size(), 1U);
   EXPECT_NE(keys, KVCacheStoreTestPeer::build_keys(other, block_info));
+
+  KVCache linear = make_linear_cache(/*host_blocks=*/3, /*width=*/8);
+  KVCache draft = make_attention_cache(/*host_blocks=*/3, /*width=*/4);
+  const auto checkpoint_keys = [&](KVCache& target) {
+    HostCacheStoreIndex entries;
+    entries[BlockType::KV].emplace_back(
+        HostCacheStoreEntry{0, "main", &target});
+    entries[BlockType::KV].emplace_back(HostCacheStoreEntry{
+        1, "draft", &draft, /*enable_mla=*/false, /*is_target=*/false});
+    entries[BlockType::LINEAR].emplace_back(
+        HostCacheStoreEntry{0, "main", &linear});
+    KVCacheStore hybrid;
+    KVCacheStoreTestPeer::initialize_index(
+        &hybrid, make_store_config(), std::move(entries));
+    return KVCacheStoreTestPeer::build_keys(
+        hybrid, {make_block_info(12), make_block_info(12, BlockType::LINEAR)});
+  };
+  const auto compressed = checkpoint_keys(cache);
+  const auto ordinary = checkpoint_keys(unscaled);
+  ASSERT_EQ(compressed.size(), 3U);
+  ASSERT_EQ(ordinary.size(), 3U);
+  EXPECT_EQ(compressed[0], keys.front());
+  EXPECT_NE(compressed[1], ordinary[1]);
+  EXPECT_NE(compressed[2], ordinary[2]);
 }
 #endif
 
