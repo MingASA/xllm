@@ -355,10 +355,14 @@ TEST(HierarchyKVTransferTest, FabricRestoresValuesAfterSourceReuse) {
   check_host_restore_after_source_reuse(/*fabric=*/true);
 }
 
-TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
-  const auto available = fabric_available(12);
-  if (!available) {
-    GTEST_SKIP() << available.message();
+void check_hybrid_restore(bool fabric, bool quantized) {
+  if (fabric) {
+    const auto available = fabric_available(quantized ? 20 : 12);
+    if (!available) {
+      GTEST_SKIP() << available.message();
+    }
+  } else if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "An NPU is required for Host KV transfer.";
   }
   Device device(0);
   device.set_device();
@@ -368,7 +372,7 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
   constexpr int64_t kDraftWidth = 3;
   KVCacheCapacity capacity;
   capacity.n_blocks(kSlots)
-      .block_size(4)
+      .block_size(32)
       .num_linear_state_blocks(kSlots)
       .linear_conv_state_len(3 + kDraftWidth)
       .linear_ssm_checkpoint_stride(1 + kDraftWidth);
@@ -376,7 +380,7 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
   args.model_type("qwen3_5_text")
       .n_layers(2)
       .n_heads(2)
-      .n_kv_heads(1)
+      .n_kv_heads(2)
       .head_dim(16)
       .full_attention_interval(2)
       .linear_num_key_heads(1)
@@ -388,6 +392,7 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
   options.device(device.unwrap())
       .dtype(torch::kBFloat16)
       .ssm_dtype(torch::kFloat32)
+      .enable_kv_cache_quant(quantized)
       .num_layers(2)
       .linear_layer_ids({0});
   std::vector<KVCache> target, draft;
@@ -397,7 +402,7 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
   allocate_kv_caches(draft, shape, draft_options);
   HierarchyKVTransfer::Options transfer_options;
   transfer_options.host_blocks_factor(2.0)
-      .enable_fabric_host_kv(true)
+      .enable_fabric_host_kv(fabric)
       .layers_wise_copy_batchs(2);
   HierarchyKVTransfer transfer(transfer_options, device.unwrap(), *stream);
   transfer.register_cache({.role = HierarchyKVTransfer::CacheRole::TARGET,
@@ -412,16 +417,26 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
 
   // Flatten each physical slot into rows. Only the committed prefix of a
   // linear slot is transferable. Its speculative rows must remain untouched.
-  std::vector<torch::Tensor> slots = {
-      target[1].get_k_cache().view({kSlots, 1, -1}),
-      target[1].get_v_cache().view({kSlots, 1, -1}),
-      draft[0].get_k_cache().view({kSlots, 1, -1}),
-      draft[0].get_v_cache().view({kSlots, 1, -1}),
-      target[0].get_conv_cache().view({kSlots, 3 + kDraftWidth, -1}),
-      target[0].get_ssm_cache().view({kSlots, 1 + kDraftWidth, -1})};
-  const std::vector<int64_t> committed_rows{1, 1, 1, 1, 3, 1};
+  const size_t kv_roles = quantized ? 4 : 2;
+  const size_t linear_start = 2 * kv_roles;
+  std::vector<torch::Tensor> slots;
+  slots.reserve(linear_start + 2);
+  for (const auto* cache : {&target[1], &draft[0]}) {
+    const auto tensors = cache->get_block_type_tensors(BlockType::KV);
+    ASSERT_EQ(tensors.size(), kv_roles);
+    for (const auto& [role, tensor] : tensors) {
+      slots.emplace_back(tensor.view({kSlots, 1, -1}));
+    }
+  }
+  slots.emplace_back(
+      target[0].get_conv_cache().view({kSlots, 3 + kDraftWidth, -1}));
+  slots.emplace_back(
+      target[0].get_ssm_cache().view({kSlots, 1 + kDraftWidth, -1}));
+  std::vector<int64_t> committed_rows(slots.size(), 1);
+  committed_rows[linear_start] = 3;
   for (uint64_t round = 0; round < 3; ++round) {
     std::vector<torch::Tensor> expected;
+    expected.reserve(slots.size());
     for (size_t role = 0; role < slots.size(); ++role) {
       auto& slot = slots[role];
       auto source = torch::arange(slot[2].numel(), torch::kInt64)
@@ -446,7 +461,7 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
       read.block_type = type;
       read.transfer_type = TransferType::H2D;
     }
-    if (round < 2) {
+    if (!fabric || round < 2) {
       ASSERT_EQ(transfer.transfer_kv_blocks(round, backup), backup.size());
     } else {
       ModelParams input;
@@ -455,22 +470,22 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
                                     {2, 5, BlockType::LINEAR}};
       // The next forward changes the live recurrent slot and produces fresh
       // target/draft attention KV. Their snapshots have opposite dependencies.
-      for (size_t role = 0; role < 4; ++role) {
+      for (size_t role = 0; role < linear_start; ++role) {
         slots[role][2].zero_();
       }
       auto target_write = transfer.start_prefill_writeback(
           HierarchyKVTransfer::CacheRole::TARGET, params, *stream);
-      slots[4][2].fill_(-7);
-      slots[5][2].fill_(-7);
+      slots[linear_start][2].fill_(-7);
+      slots[linear_start + 1][2].fill_(-7);
       ASSERT_TRUE(target_write->record_event(0, device.index()));
-      for (size_t role = 0; role < 2; ++role) {
+      for (size_t role = 0; role < kv_roles; ++role) {
         slots[role][2].copy_(expected[role][0]);
       }
       ASSERT_TRUE(target_write->record_event(1, device.index()));
       target_write->finish();
       auto draft_write = transfer.start_prefill_writeback(
           HierarchyKVTransfer::CacheRole::DRAFT, params, *stream);
-      for (size_t role = 2; role < 4; ++role) {
+      for (size_t role = kv_roles; role < linear_start; ++role) {
         slots[role][2].copy_(expected[role][0]);
       }
       ASSERT_TRUE(draft_write->record_event(0, device.index()));
@@ -503,6 +518,19 @@ TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
           << "role=" << role << ", round=" << round;
     }
   }
+}
+
+TEST(HierarchyKVTransferTest, FabricRestoresHybridTargetAndDraftCheckpoints) {
+  check_hybrid_restore(/*fabric=*/true, /*quantized=*/false);
+}
+
+TEST(HierarchyKVTransferTest, RestoresHybridTargetAndDraftInt8WithScales) {
+  check_hybrid_restore(/*fabric=*/false, /*quantized=*/true);
+}
+
+TEST(HierarchyKVTransferTest,
+     FabricRestoresHybridTargetAndDraftInt8WithScales) {
+  check_hybrid_restore(/*fabric=*/true, /*quantized=*/true);
 }
 
 TEST(HierarchyKVTransferTest, FabricTransfersMoreThanOneBlockTable) {

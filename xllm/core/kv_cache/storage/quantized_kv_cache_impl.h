@@ -25,6 +25,12 @@ class QuantizedKVCacheImpl final : public KVCacheImpl {
   QuantizedKVCacheImpl(const KVCacheShape& kv_cache_shape,
                        const KVCacheCreateOptions& create_options);
 
+#if defined(USE_NPU)
+  QuantizedKVCacheImpl(const KVCacheShape& kv_cache_shape,
+                       const KVCacheCreateOptions& create_options,
+                       int64_t layer_count);
+#endif
+
   std::optional<torch::Tensor> get_k_cache_scale() const override;
   std::optional<torch::Tensor> get_v_cache_scale() const override;
 

@@ -45,7 +45,8 @@ from xllm.python.model_executor.cp_utils import cp_merge_rows, cp_shard_position
 from xllm.python.model_executor.forward_context import (
     get_forward_context,
     record_layer_event,
-)  # noqa: F401
+    wait_for_kv_layer,
+)
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
@@ -287,6 +288,7 @@ class Qwen3DecoderLayer(nn.Module):
 
 
 class Qwen3Model(nn.Module):
+    supports_layerwise_kv_load = True
     embedding_rotation: torch.Tensor | None = None
 
     def __init__(
@@ -355,6 +357,7 @@ class Qwen3Model(nn.Module):
         residual: torch.Tensor | None = None
         aux_hidden_buffer = self.aux_hidden_capture.create_buffer(hidden)
         for i, layer in enumerate(self.layers):
+            wait_for_kv_layer(i)
             hidden, residual = layer(
                 hidden,
                 residual,

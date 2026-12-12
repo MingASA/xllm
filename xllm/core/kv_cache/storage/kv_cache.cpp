@@ -111,7 +111,6 @@ std::unique_ptr<KVCacheImpl> create_host_kv_cache_impl(
     const KVCacheCreateOptions& create_options,
     BlockType type,
     int64_t layer_count) {
-  // Host offload currently allocates model-dtype rows, not packed bytes.
   CHECK(!create_options.mla_packed_c8())
       << "Host KV cache offload does not support the SFA C8 packed layout; "
          "set --host_blocks_factor=0 or --kv_cache_dtype=auto.";
@@ -125,6 +124,14 @@ std::unique_ptr<KVCacheImpl> create_host_kv_cache_impl(
       return std::make_unique<LinearAttentionKVCacheImpl>(
           kv_cache_shape, create_options, type, layer_count);
     case BlockType::KV:
+#if defined(USE_NPU)
+      if (create_options.enable_kv_cache_quant()) {
+        CHECK(!create_options.enable_indexer_cache())
+            << "INT8 Host KV requires separate K/V pages and scales.";
+        return std::make_unique<QuantizedKVCacheImpl>(
+            kv_cache_shape, create_options, layer_count);
+      }
+#endif
       if (create_options.enable_indexer_cache()) {
         return std::make_unique<IndexedKVCacheImpl>(
             kv_cache_shape, create_options, type, layer_count);

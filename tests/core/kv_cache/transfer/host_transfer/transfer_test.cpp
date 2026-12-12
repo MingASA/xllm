@@ -98,6 +98,43 @@ class TestHostKVTransfer final : public HostKVTransfer {
   bool load_success_ = true;
 };
 
+TEST(HostKVLayoutTest, RequiresBothScalesInEveryQuantizedLayer) {
+  HostKVGroupLayout group;
+  group.group_id = 0;
+  for (const auto role : {KVCacheTensorRole::KEY, KVCacheTensorRole::VALUE}) {
+    group.host_roles.emplace(role,
+                             torch::empty({4, 2, 2, 32, 64}, torch::kInt8));
+  }
+  for (const auto role :
+       {KVCacheTensorRole::KEY_SCALE, KVCacheTensorRole::VALUE_SCALE}) {
+    group.host_roles.emplace(role,
+                             torch::empty({4, 2, 2, 32}, torch::kFloat32));
+  }
+  group.layers.reserve(2);
+  for (int64_t slot = 0; slot < 2; ++slot) {
+    auto& layer = group.layers.emplace_back();
+    layer.absolute_layer_id = 2 * slot + 1;
+    layer.group_layer_slot = slot;
+    for (const auto& [role, host] : group.host_roles) {
+      layer.device_roles.emplace(role, torch::empty_like(host.select(1, slot)));
+    }
+  }
+  const HostKVLayout layout(/*num_layers=*/4, {group}, torch::kCPU);
+  EXPECT_EQ(layout.block_bytes(0, KVCacheTensorRole::KEY), 4096U);
+  EXPECT_EQ(layout.block_bytes(0, KVCacheTensorRole::VALUE_SCALE), 256U);
+  const auto tensors = layout.active_tensors(
+      0, KVCacheTensorRole::KEY_SCALE, /*begin_layer=*/2, /*end_layer=*/4);
+  ASSERT_EQ(tensors.size(), 1U);
+  EXPECT_EQ(tensors[0]->data_ptr(),
+            group.layers.back()
+                .device_roles.at(KVCacheTensorRole::KEY_SCALE)
+                .data_ptr());
+
+  group.layers.back().device_roles.erase(KVCacheTensorRole::VALUE_SCALE);
+  EXPECT_DEATH(HostKVLayout(/*num_layers=*/4, {group}, torch::kCPU),
+               "both scales");
+}
+
 TEST(HostKVTransferTest, RejectsInvalidRequestsBeforeSubmission) {
   TestHostKVTransfer transfer;
   HostKVLoadHandle handle{std::make_shared<TestSynchronizer>(/*size=*/1)};

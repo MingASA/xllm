@@ -182,14 +182,6 @@ class FabricHostKVTransfer final : public HostKVTransfer {
 
   ~FabricHostKVTransfer() override { drain(); }
 
-  HostKVLoadHandle prepare_load(const HostKVRequest& request) override {
-    HostKVLoadHandle handle = HostKVTransfer::prepare_load(request);
-    handle.producer_ready = compute_stream_.record_event();
-    CHECK(handle.producer_ready)
-        << "Could not record Fabric H2D producer event.";
-    return handle;
-  }
-
   void drain() override {
     if (!drained_) {
       CHECK_EQ(load_stream_.synchronize(), 0);

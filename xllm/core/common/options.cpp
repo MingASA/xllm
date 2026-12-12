@@ -144,10 +144,14 @@ void Options::validate(std::string_view model_type) const {
     CHECK(Platform::is_ascend_a3() && is_python &&
           !is_mla_model_type(model_type) && !is_deepseek_v4_family(model_type))
         << "GQA INT8 KV cache requires the Ascend 910C Python Executor.";
-    CHECK(!enable_kvcache_store() && host_blocks_factor() <= 1.0)
-        << "Ascend INT8 KV requires device pages and scales.";
+    const auto& cache = KVCacheConfig::get_instance();
+    CHECK(!enable_kvcache_store())
+        << "INT8 external cache requires a versioned Store schema.";
+    CHECK(host_blocks_factor() <= 1.0 ||
+          (!cache.enable_vmm_kvcache() && !cache.enable_shared_kv_cache() &&
+           cp_size() == 1 && kv_split_size_effective() == 1))
+        << "INT8 Host KV requires static per-layer pages without KV sharding.";
     if (enable_disagg_pd()) {
-      const auto& cache = KVCacheConfig::get_instance();
       CHECK(kv_split_size_effective() == 1 && layerwise_split_size() == 1 &&
             !cache.enable_shared_kv_cache())
           << "Ascend INT8 PD requires per-layer, unsharded KV pages.";

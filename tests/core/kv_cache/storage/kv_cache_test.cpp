@@ -2056,12 +2056,21 @@ TEST_F(HostKVCacheConfigTest, AcceptsDisaggregatedDecodeInstance) {
   EXPECT_FALSE(validate_host_cache_options(options).has_value());
 }
 
-TEST_F(HostKVCacheConfigTest, RejectsQuantizedKVCache) {
+TEST_F(HostKVCacheConfigTest, ChecksQuantizedKVCacheLayout) {
   HostCacheValidationOptions options;
   options.host_blocks_factor = 2.0;
   options.device_block_count = 128;
   options.supports_host_kv_offload = true;
   options.kv_cache_dtype = "int8";
+  options.model_type = "qwen3_5_text";
+#if defined(USE_NPU)
+  options.has_conv_cache_shape = true;
+  options.has_ssm_cache_shape = true;
+  EXPECT_FALSE(validate_host_cache_options(options).has_value());
+  options.enable_kvcache_store = true;
+  EXPECT_FALSE(validate_host_cache_options(options).has_value());
+  options.model_type = "glm_moe_dsa";
+#endif
 
   const std::optional<std::string> error = validate_host_cache_options(options);
 

@@ -475,6 +475,12 @@ uint32_t HierarchyKVTransfer::transfer_kv_blocks(
       HostKVLoadHandle handle = host_kv_transfer_->prepare_load(request);
       CHECK(handle.synchronizer != nullptr)
           << "Missing Host restore synchronizer at batch_id=" << batch_id;
+#if defined(USE_NPU)
+      // Snapshot the producer before exposing the layer-ready events. Both
+      // Basic and Fabric may overwrite slots from the preceding forward.
+      handle.producer_ready = producer_stream_.record_event();
+      CHECK(handle.producer_ready) << "Could not record H2D producer event.";
+#endif
       if (batch_id == 0) {
         CHECK(host_kv_transfer_->load(request, handle) &&
               handle.synchronizer->synchronize_all())
