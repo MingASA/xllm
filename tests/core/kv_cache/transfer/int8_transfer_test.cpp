@@ -143,6 +143,53 @@ TEST(Int8TransferTest, ReshardsHeadsAndScalesFromTwoWorkers) {
       planner.validate_destination_coverage(manifests, dst.manifest).ok());
 }
 
+TEST(Int8TransferTest, CpPushSelectsOneWriterForAllFourPlanes) {
+  std::vector<Int8Peer> workers;
+  std::vector<WorkerCacheLayoutManifest> sources;
+  for (int32_t cp = 0; cp < 2; ++cp) {
+    auto& worker = workers.emplace_back(make_peer(0, 1));
+    worker.manifest.coordinates.cp_size = 2;
+    worker.manifest.coordinates.cp_rank = cp;
+    worker.manifest.incarnation_id += "-" + std::to_string(cp);
+    worker.manifest.addr = worker.manifest.incarnation_id;
+    for (size_t role = 0; role < worker.buffers.size(); ++role) {
+      worker.buffers[role][1].fill_(1 + role + cp * 4);
+    }
+    sources.push_back(worker.manifest);
+  }
+  ReshardPlanner planner;
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.local_ids = {1};
+  mapping.remote_ids = {2};
+  for (int32_t cp_size : {1, 2}) {
+    auto dst = make_peer(0, 1);
+    dst.manifest.coordinates.cp_size = cp_size;
+    dst.manifest.coordinates.cp_rank = cp_size - 1;
+    std::vector<size_t> selected;
+    ASSERT_TRUE(planner.select_sources(sources, dst.manifest, &selected).ok());
+    ASSERT_EQ(selected, std::vector<size_t>{static_cast<size_t>(cp_size - 1)});
+    const auto& src = workers[selected.front()];
+    ReshardPlanTemplate plan;
+    ASSERT_TRUE(
+        planner.build_outgoing_plan(src.manifest, dst.manifest, &plan).ok());
+    std::vector<ByteRegion> regions;
+    ASSERT_TRUE(RequestRegionBinder()
+                    .bind(plan, {mapping}, CacheNamespace::MAIN, 0, &regions)
+                    .ok());
+    ASSERT_EQ(regions.size(), 4U);
+    for (const auto& region : regions) {
+      auto& target = dst.buffers.at(region.remote_buffer_id);
+      const auto& source = src.buffers.at(region.local_buffer_id);
+      ASSERT_EQ(region.length, source[1].nbytes());
+      ASSERT_EQ(region.remote_offset, 2 * target[0].nbytes());
+      ASSERT_EQ(region.local_offset, source[0].nbytes());
+      std::memcpy(target[2].data_ptr(), source[1].data_ptr(), region.length);
+      EXPECT_TRUE(torch::equal(target[2], source[1]));
+    }
+  }
+}
+
 TEST(Int8TransferTest, SameTpNegotiationRejectsOldFamilyAndWrongDtype) {
   const auto dst = make_peer(/*tp_rank=*/0, /*tp_size=*/1).manifest;
   auto src = dst;
