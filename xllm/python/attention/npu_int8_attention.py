@@ -9,7 +9,7 @@ import torch
 from xllm_kernel.ops.attention.fia._triton.int8_paged import int8_paged_attention
 from xllm_kernel.ops.attention.fia.int8_prefix import PrefixRows, extend_prefix_attention, prepare_prefix_rows
 from xllm_kernel.ops.kv_cache import write_int8_kv
-from xllm_kernel.ops.kv_cache.int8_npu import copy_quantized_kv, prepare_quantized_kv_runs
+from xllm_kernel.ops.kv_cache._triton.scatter_int8_kv import copy_quantized_kv, prepare_quantized_kv_runs
 from xllm_kernel.ops.quantization import dynamic_quant
 from xllm_kernel.platform import current_platform
 
@@ -55,13 +55,13 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
         super().bind_kv_caches(kv_caches)
         self._a3_mrope = current_platform.get_ascend_soc_generation() == "a3"
         self._prefix_rows: PrefixRows | None = None
-        self._bulk_indices: tuple[torch.Tensor | None, torch.Tensor, torch.Tensor] | None = None
+        self._bulk_runs: tuple[torch.Tensor, torch.Tensor] | None = None
         validate_int8_pages(kv_caches, self.num_kv_blocks, self.page_size, self.num_kv_heads, self.head_dim)
 
     def prepare(self, metadata: AttentionMetadata, *, graph_mode: bool = False) -> None:
         super().prepare(metadata, graph_mode=graph_mode)
         self._prefix_rows = None
-        self._bulk_indices = None
+        self._bulk_runs = None
         # Uniform verification and block-diffusion drafts use the same request
         # table as decode, including when the upstream dense backend would
         # select its packed prefill operator for grouped queries.
@@ -90,17 +90,8 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
         # At 4096 token/head rows CANN's bulk quantization overtakes the scalar scatter.
         if slots.numel() * self.num_kv_heads >= 4096:
             capacity = self.num_kv_blocks * self.page_size
-            live = torch.where((slots >= 0) & (slots < capacity))[0]
-            if live.numel() == slots.numel():
-                live = None
-            else:
-                slots = slots.index_select(0, live)
-            if capacity * self.num_kv_heads > 2**31 - 1:
-                slots = slots.long()
-            heads = torch.arange(self.num_kv_heads, device=slots.device, dtype=slots.dtype)
-            first = slots + (slots // self.page_size) * ((self.num_kv_heads - 1) * self.page_size)
-            indices = (first[:, None] + heads * self.page_size).reshape(-1)
-            self._bulk_indices = live, indices, prepare_quantized_kv_runs(indices, self.num_kv_heads, self.head_dim)
+            slots = slots.contiguous()
+            self._bulk_runs = slots, prepare_quantized_kv_runs(slots, self.page_size, capacity, self.head_dim)
 
     def _fia_options(self, cache: LayerCache) -> dict:
         return dict(
@@ -159,7 +150,7 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                 raise NotImplementedError("Ascend INT8 CP requires a fresh causal full-attention prompt")
             key = cp_gather_kv(key.contiguous(), cp)
             value = cp_gather_kv(value.contiguous(), cp)
-        if self._bulk_indices is None:
+        if self._bulk_runs is None:
             write_int8_kv(
                 key,
                 value,
@@ -170,14 +161,13 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                 cache.value_scale,
             )
         else:
-            live, indices, runs = self._bulk_indices
+            slots, runs = self._bulk_runs
             key, value = key.contiguous(), value.contiguous()
-            if indices.numel():
-                ki, ks = dynamic_quant(key if live is None else key.index_select(0, live))
-                vi, vs = dynamic_quant(value if live is None else value.index_select(0, live))
-                copy_quantized_kv(
-                    indices, ki, vi, ks, vs, key_pages, value_pages, cache.key_scale, cache.value_scale, runs=runs
-                )
+            ki, ks = dynamic_quant(key)
+            vi, vs = dynamic_quant(value)
+            copy_quantized_kv(
+                slots, ki, vi, ks, vs, key_pages, value_pages, cache.key_scale, cache.value_scale, runs=runs
+            )
 
         if cp is not None:
             return self._attend_cp_segments(query, key, value, cp)

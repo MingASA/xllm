@@ -31,7 +31,7 @@ WRITE_INT8_KV_OPERATION = Operation(
     WRITE_INT8_KV_CONTRACT,
     (
         BackendModule(
-            module="xllm_kernel.ops.kv_cache.int8_npu",
+            module="xllm_kernel.ops.kv_cache._triton.write_int8_kv",
             platform=PlatformEnum.NPU,
             requires=("torch_npu", "triton"),
             implementations=("npu.triton.write_int8_kv",),
