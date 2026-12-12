@@ -710,6 +710,40 @@ TEST(StaticKVTensorAllocatorTest, Int8LeasesClearTargetAndDraftScalesTogether) {
   }
 }
 
+TEST(StaticKVTensorAllocatorTest, Int8MirroredLanesAccountOnlyUsableStateRows) {
+  StaticKVLayoutSpec spec = make_spec();
+  spec.full_layer_ids = {0, 1, 2, 3};
+  spec.linear_layer_ids = {4, 5};
+  spec.draft_layer_count = 2;
+  const StaticKVLayout unscaled(spec);
+  spec.full_scale_row_bytes = sizeof(float);
+  const StaticKVLayout layout(spec);
+  ASSERT_EQ(layout.full_layers_per_bank(), 2u);
+  ASSERT_EQ(layout.bank_count(), 3u);
+  EXPECT_EQ(layout.bank_bytes(), unscaled.bank_bytes());
+  EXPECT_EQ(layout.bytes_used(), unscaled.bytes_used() * 5 / 4);
+  StaticKVBlockPool pool(/*logical_capacity=*/64, layout);
+  StaticKVBlockPool baseline(/*logical_capacity=*/64, unscaled);
+  // Extra scale memory cannot be leased as recurrent rows.
+  EXPECT_EQ(pool.num_free_blocks(BlockType::LINEAR),
+            baseline.num_free_blocks(BlockType::LINEAR));
+  const auto capacity = pool.num_free_blocks(BlockType::KV);
+  ASSERT_EQ(capacity, baseline.num_free_blocks(BlockType::KV));
+  const auto full = pool.allocate(capacity, BlockType::KV);
+  ASSERT_EQ(full.size(), capacity);
+  EXPECT_EQ(pool.num_free_slots(), 0u);
+  EXPECT_EQ(pool.num_used_slots(), pool.num_total_slots());
+  EXPECT_EQ(pool.num_free_blocks(BlockType::LINEAR), 0u);
+  for (const auto id : full) {
+    pool.release(id, BlockType::KV);
+  }
+  EXPECT_EQ(pool.num_free_slots(), pool.num_total_slots());
+  const auto states = pool.num_free_blocks(BlockType::LINEAR);
+  ASSERT_TRUE(layout.can_fit(0, states));
+  ASSERT_EQ(pool.allocate(states, BlockType::LINEAR).size(), states);
+  EXPECT_EQ(pool.num_free_blocks(BlockType::LINEAR), 0u);
+}
+
 TEST(StaticKVTensorAllocatorTest, DraftRejectsRecurrentRolesAndBadGeometry) {
   StaticKVLayoutSpec spec = make_spec();
   spec.draft_layer_count = 1;
