@@ -190,6 +190,8 @@ std::vector<TransferKVInfo> filter_kv_split_infos(
           filter_offsets(layer.k_offsets, /*optional=*/false);
           filter_offsets(layer.v_offsets, /*optional=*/false);
           filter_offsets(layer.index_offsets, /*optional=*/true);
+          filter_offsets(layer.k_scale_offsets, /*optional=*/true);
+          filter_offsets(layer.v_scale_offsets, /*optional=*/true);
         }
       }
       mapping.remote_ids.clear();

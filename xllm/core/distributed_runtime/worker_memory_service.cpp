@@ -352,6 +352,11 @@ void WorkerMemoryService::GetVirtualKVCacheOffsets(
         if (offsets->index_offset.has_value()) {
           layer_offsets_proto->add_index_offsets(offsets->index_offset.value());
         }
+        if (offsets->k_scale_offset.has_value()) {
+          layer_offsets_proto->add_k_scale_offsets(*offsets->k_scale_offset);
+          layer_offsets_proto->add_v_scale_offsets(
+              offsets->v_scale_offset.value());
+        }
       }
     }
 

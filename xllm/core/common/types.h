@@ -297,6 +297,9 @@ struct VirtualKVCacheLayerGlobalOffsets {
       v_offsets;  // V cache offsets in GlobalVirtualMemoryRegion
   // Empty for layers that do not own an INDEX cache.
   std::vector<uint64_t> index_offsets;
+  // Present together for layers with separate K/V scales.
+  std::vector<uint64_t> k_scale_offsets = {};
+  std::vector<uint64_t> v_scale_offsets = {};
 };
 
 // Transfer mapping for one cache group. group_id is an opaque, stable

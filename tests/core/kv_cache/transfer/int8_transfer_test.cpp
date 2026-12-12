@@ -157,6 +157,51 @@ TEST(Int8TransferTest, SameTpNegotiationRejectsOldFamilyAndWrongDtype) {
   EXPECT_FALSE(planner.validate_destination_coverage({src}, dst).ok());
 }
 
+TEST(Int8TransferTest, VirtualPullBindsFourIndependentArenaOffsets) {
+  auto dst = make_peer(/*tp_rank=*/0, /*tp_size=*/1).manifest;
+  dst.layout_family += "_virtual_memory_v2";
+  for (auto& tensor : dst.tensors) {
+    tensor.explicit_resource_offsets = true;
+    tensor.mooncake_buffer_id = 0;
+    tensor.buffer_bytes = 1U << 20;
+  }
+  auto src = dst;
+  src.incarnation_id = "prefill";
+  src.addr = "prefill";
+  ReshardPlanTemplate plan;
+  ASSERT_TRUE(ReshardPlanner().build_native_pull_plan(dst, src, &plan).ok());
+  std::vector<ExplicitResourceMapping> mappings;
+  mappings.reserve(dst.tensors.size());
+  constexpr std::array<uint64_t, 4> kLocal = {16384, 65536, 512, 3584};
+  constexpr std::array<uint64_t, 4> kRemote = {131072, 98304, 2048, 7680};
+  for (size_t i = 0; i < dst.tensors.size(); ++i) {
+    const auto& entry = dst.tensors[i];
+    mappings.emplace_back(ExplicitResourceMapping{
+        entry.group_id, entry.role, {1}, {2}, {kLocal[i]}, {kRemote[i]}});
+  }
+  std::vector<ByteRegion> regions;
+  const auto bind = [&]() {
+    return RequestRegionBinder().bind_explicit(
+        plan, mappings, CacheNamespace::MAIN, /*layer_id=*/0, &regions);
+  };
+  ASSERT_TRUE(bind().ok());
+  ASSERT_EQ(regions.size(), 4U);
+  for (size_t i = 0; i < dst.tensors.size(); ++i) {
+    EXPECT_TRUE(std::any_of(
+        regions.begin(), regions.end(), [&](const ByteRegion& region) {
+          return region.local_offset == kLocal[i] &&
+                 region.remote_offset == kRemote[i] &&
+                 region.length == dst.tensors[i].resource_stride_bytes;
+        }));
+  }
+  mappings.back().remote_offsets.front() = dst.tensors.back().buffer_bytes;
+  EXPECT_FALSE(bind().ok());
+  mappings.pop_back();
+  EXPECT_FALSE(bind().ok());
+  src.tensors.pop_back();
+  EXPECT_FALSE(ReshardPlanner().build_native_pull_plan(dst, src, &plan).ok());
+}
+
 TEST(Int8TransferTest, RejectsIncompleteAndReorderedScaleBuffers) {
   const auto peer = make_peer(/*tp_rank=*/0, /*tp_size=*/1);
   auto manifest = peer.manifest;

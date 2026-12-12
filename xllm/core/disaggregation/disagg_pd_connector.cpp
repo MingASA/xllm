@@ -143,6 +143,10 @@ void install_push_destination(Request& request,
                                layer_offsets.v_offsets().end());
         layer.index_offsets.assign(layer_offsets.index_offsets().begin(),
                                    layer_offsets.index_offsets().end());
+        layer.k_scale_offsets.assign(layer_offsets.k_scale_offsets().begin(),
+                                     layer_offsets.k_scale_offsets().end());
+        layer.v_scale_offsets.assign(layer_offsets.v_scale_offsets().begin(),
+                                     layer_offsets.v_scale_offsets().end());
         info.dst_virtual_kv_cache_layer_global_offsets.emplace_back(
             std::move(layer));
       }

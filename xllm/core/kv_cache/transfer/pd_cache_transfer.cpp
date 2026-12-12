@@ -52,21 +52,25 @@ void append_virtual_kv_cache_global_offsets(
        full_info.dst_virtual_kv_cache_layer_global_offsets) {
     CHECK_EQ(full_layer.k_offsets.size(), remote_id_count);
     CHECK_EQ(full_layer.v_offsets.size(), remote_id_count);
-    CHECK(full_layer.index_offsets.empty() ||
-          full_layer.index_offsets.size() == remote_id_count);
-    VirtualKVCacheLayerGlobalOffsets layer;
-    layer.k_offsets.reserve(remote_idxs.size());
-    layer.v_offsets.reserve(remote_idxs.size());
-    if (!full_layer.index_offsets.empty()) {
-      layer.index_offsets.reserve(remote_idxs.size());
-    }
-    for (size_t remote_idx : remote_idxs) {
-      layer.k_offsets.emplace_back(full_layer.k_offsets[remote_idx]);
-      layer.v_offsets.emplace_back(full_layer.v_offsets[remote_idx]);
-      if (!full_layer.index_offsets.empty()) {
-        layer.index_offsets.emplace_back(full_layer.index_offsets[remote_idx]);
+    CHECK_EQ(full_layer.k_scale_offsets.size(),
+             full_layer.v_scale_offsets.size());
+    const auto select_offsets = [&](const std::vector<uint64_t>& source) {
+      std::vector<uint64_t> selected;
+      if (!source.empty()) {
+        CHECK_EQ(source.size(), remote_id_count);
+        selected.reserve(remote_idxs.size());
+        for (size_t remote_idx : remote_idxs) {
+          selected.emplace_back(source[remote_idx]);
+        }
       }
-    }
+      return selected;
+    };
+    VirtualKVCacheLayerGlobalOffsets layer{
+        select_offsets(full_layer.k_offsets),
+        select_offsets(full_layer.v_offsets),
+        select_offsets(full_layer.index_offsets),
+        select_offsets(full_layer.k_scale_offsets),
+        select_offsets(full_layer.v_scale_offsets)};
     info->dst_virtual_kv_cache_layer_global_offsets.emplace_back(
         std::move(layer));
   }

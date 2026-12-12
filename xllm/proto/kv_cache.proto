@@ -27,6 +27,9 @@ message VirtualKVCacheLayerGlobalOffsets {
   repeated uint64 v_offsets = 2;
   // Empty for layers that do not own an INDEX cache.
   repeated uint64 index_offsets = 3;
+  // Present together for K/V with independent per-token scales.
+  repeated uint64 k_scale_offsets = 4;
+  repeated uint64 v_scale_offsets = 5;
 }
 
 message KVCacheShape {

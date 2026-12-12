@@ -161,17 +161,21 @@ bool same_logical_span(const LogicalSpan& lhs, const LogicalSpan& rhs) {
          lhs.owner_tp_rank == rhs.owner_tp_rank;
 }
 
-Status validate_native_pull_tensor(const CacheTensorManifest& tensor) {
-  const bool supported_role = tensor.role == KVCacheTensorRole::KEY ||
-                              tensor.role == KVCacheTensorRole::VALUE ||
-                              tensor.role == KVCacheTensorRole::INDEX;
+Status validate_native_pull_tensor(const CacheTensorManifest& tensor,
+                                   bool scaled) {
+  const bool supported_role =
+      tensor.role == KVCacheTensorRole::KEY ||
+      tensor.role == KVCacheTensorRole::VALUE ||
+      (scaled ? (tensor.role == KVCacheTensorRole::KEY_SCALE ||
+                 tensor.role == KVCacheTensorRole::VALUE_SCALE)
+              : tensor.role == KVCacheTensorRole::INDEX);
   if (tensor.cache_namespace != CacheNamespace::MAIN || !supported_role ||
       !tensor.explicit_resource_offsets || !tensor.contiguous ||
       tensor.physical_rows_per_resource != 1 ||
       tensor.block_token_capacity == 0 ||
       tensor.shard.resource_scope != CacheResourceScope::BLOCK) {
     return invalid(
-        "native PULL requires explicit MAIN block tensors with K/V/INDEX "
+        "native PULL requires explicit MAIN K/V blocks with matching auxiliary "
         "roles");
   }
   return Status();
@@ -1110,11 +1114,14 @@ Status ReshardPlanner::build_native_pull_plan(
     return invalid("native PULL source and destination tensor roles differ");
   }
 
-  std::unordered_map<int64_t, std::array<const CacheTensorManifest*, 3>>
-      remote_tensors;
+  const bool scaled =
+      remote_source.layout_family.starts_with(kHeadMajorInt8Layout);
+  using LayerRoles = std::array<const CacheTensorManifest*,
+                                KVCacheTensorRole::VALUE_SCALE + 1>;
+  std::unordered_map<int64_t, LayerRoles> remote_tensors;
   remote_tensors.reserve(remote_source.tensors.size());
   for (const CacheTensorManifest& tensor : remote_source.tensors) {
-    const Status tensor_status = validate_native_pull_tensor(tensor);
+    const Status tensor_status = validate_native_pull_tensor(tensor, scaled);
     if (!tensor_status.ok()) {
       return tensor_status;
     }
@@ -1144,7 +1151,8 @@ Status ReshardPlanner::build_native_pull_plan(
   candidate.destination_addr = local_destination.addr;
   candidate.regions.reserve(local_destination.tensors.size());
   for (const CacheTensorManifest& local_tensor : local_destination.tensors) {
-    const Status tensor_status = validate_native_pull_tensor(local_tensor);
+    const Status tensor_status =
+        validate_native_pull_tensor(local_tensor, scaled);
     if (!tensor_status.ok()) {
       return tensor_status;
     }

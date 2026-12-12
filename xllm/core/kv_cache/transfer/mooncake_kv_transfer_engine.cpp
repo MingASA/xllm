@@ -104,6 +104,8 @@ struct VirtualLayerManifest {
   const CacheTensorManifest* key = nullptr;
   const CacheTensorManifest* value = nullptr;
   const CacheTensorManifest* index = nullptr;
+  const CacheTensorManifest* key_scale = nullptr;
+  const CacheTensorManifest* value_scale = nullptr;
 };
 
 Status virtual_layer_manifests(const WorkerCacheLayoutManifest& manifest,
@@ -129,12 +131,13 @@ Status virtual_layer_manifests(const WorkerCacheLayoutManifest& manifest,
         tensor.layer_id < 0 ||
         static_cast<uint64_t>(tensor.layer_id) >= manifest.tensors.size()) {
       return Status(StatusCode::INVALID_ARGUMENT,
-                    "virtual offsets require explicit MAIN K/V/INDEX blocks");
+                    "virtual offsets require explicit MAIN cache blocks");
     }
     layer_count =
         std::max(layer_count, static_cast<size_t>(tensor.layer_id) + 1);
   }
   layers->resize(layer_count);
+  const bool scaled = manifest.layout_family.starts_with(kHeadMajorInt8Layout);
   for (const CacheTensorManifest& tensor : manifest.tensors) {
     VirtualLayerManifest& layer = (*layers)[tensor.layer_id];
     const CacheTensorManifest** role = nullptr;
@@ -142,8 +145,12 @@ Status virtual_layer_manifests(const WorkerCacheLayoutManifest& manifest,
       role = &layer.key;
     } else if (tensor.role == static_cast<int32_t>(KVCacheTensorRole::VALUE)) {
       role = &layer.value;
-    } else if (tensor.role == static_cast<int32_t>(KVCacheTensorRole::INDEX)) {
+    } else if (!scaled && tensor.role == KVCacheTensorRole::INDEX) {
       role = &layer.index;
+    } else if (scaled && tensor.role == KVCacheTensorRole::KEY_SCALE) {
+      role = &layer.key_scale;
+    } else if (scaled && tensor.role == KVCacheTensorRole::VALUE_SCALE) {
+      role = &layer.value_scale;
     }
     if (role == nullptr || *role != nullptr) {
       return Status(StatusCode::INVALID_ARGUMENT,
@@ -152,9 +159,12 @@ Status virtual_layer_manifests(const WorkerCacheLayoutManifest& manifest,
     *role = &tensor;
   }
   for (const VirtualLayerManifest& layer : *layers) {
-    if (layer.key == nullptr || layer.value == nullptr) {
-      return Status(StatusCode::INVALID_ARGUMENT,
-                    "virtual layout must own K/V on each layer");
+    if (layer.key == nullptr || layer.value == nullptr ||
+        (scaled &&
+         (layer.key_scale == nullptr || layer.value_scale == nullptr))) {
+      return Status(
+          StatusCode::INVALID_ARGUMENT,
+          "virtual layout must own K/V and all required scales on each layer");
     }
   }
   return Status();
@@ -178,6 +188,54 @@ bool valid_virtual_offset(const CacheTensorManifest& tensor,
          offset % tensor.resource_stride_bytes == 0 &&
          offset % page_size_bytes <=
              page_size_bytes - tensor.resource_stride_bytes;
+}
+
+void reserve_virtual_offsets(const VirtualLayerManifest& layer,
+                             size_t count,
+                             VirtualKVCacheLayerGlobalOffsets* output) {
+  output->k_offsets.reserve(count);
+  output->v_offsets.reserve(count);
+  if (layer.index != nullptr) {
+    output->index_offsets.reserve(count);
+  }
+  if (layer.key_scale != nullptr) {
+    output->k_scale_offsets.reserve(count);
+    output->v_scale_offsets.reserve(count);
+  }
+}
+
+bool append_virtual_block(const VirtualLayerManifest& layer,
+                          uint64_t page_size_bytes,
+                          uint64_t block_id,
+                          const VmmKVBlockGlobalOffsets& block,
+                          VirtualKVCacheLayerGlobalOffsets* output) {
+  const auto valid_optional = [&](const CacheTensorManifest* tensor,
+                                  std::optional<uint64_t> offset) {
+    return tensor == nullptr
+               ? !offset.has_value()
+               : offset.has_value() &&
+                     valid_virtual_offset(
+                         *tensor, page_size_bytes, block_id, *offset);
+  };
+  if (!valid_virtual_offset(
+          *layer.key, page_size_bytes, block_id, block.k_offset) ||
+      !valid_virtual_offset(
+          *layer.value, page_size_bytes, block_id, block.v_offset) ||
+      !valid_optional(layer.index, block.index_offset) ||
+      !valid_optional(layer.key_scale, block.k_scale_offset) ||
+      !valid_optional(layer.value_scale, block.v_scale_offset)) {
+    return false;
+  }
+  output->k_offsets.emplace_back(block.k_offset);
+  output->v_offsets.emplace_back(block.v_offset);
+  if (block.index_offset.has_value()) {
+    output->index_offsets.emplace_back(*block.index_offset);
+  }
+  if (block.k_scale_offset.has_value()) {
+    output->k_scale_offsets.emplace_back(*block.k_scale_offset);
+    output->v_scale_offsets.emplace_back(*block.v_scale_offset);
+  }
+  return true;
 }
 
 Status validate_virtual_region(const WorkerCacheLayoutManifest& manifest,
@@ -344,11 +402,7 @@ Status MooncakeKVTransferState::get_virtual_offsets(
   for (size_t layer_id = 0; layer_id < layers.size(); ++layer_id) {
     const VirtualLayerManifest& layer = layers[layer_id];
     VirtualKVCacheLayerGlobalOffsets& layer_output = offsets[layer_id];
-    layer_output.k_offsets.reserve(block_ids.size());
-    layer_output.v_offsets.reserve(block_ids.size());
-    if (layer.index != nullptr) {
-      layer_output.index_offsets.reserve(block_ids.size());
-    }
+    reserve_virtual_offsets(layer, block_ids.size(), &layer_output);
     for (uint64_t block_id : block_ids) {
       if (block_id >= layer.key->resource_count ||
           block_id >= layer.value->resource_count ||
@@ -359,25 +413,10 @@ Status MooncakeKVTransferState::get_virtual_offsets(
       const auto block = provider->get_global_offsets_for_block(
           model_id, static_cast<int64_t>(layer_id), block_id);
       if (!block.has_value() ||
-          block->index_offset.has_value() != (layer.index != nullptr) ||
-          !valid_virtual_offset(
-              *layer.key, region.page_size_bytes, block_id, block->k_offset) ||
-          !valid_virtual_offset(*layer.value,
-                                region.page_size_bytes,
-                                block_id,
-                                block->v_offset) ||
-          (layer.index != nullptr &&
-           !valid_virtual_offset(*layer.index,
-                                 region.page_size_bytes,
-                                 block_id,
-                                 *block->index_offset))) {
+          !append_virtual_block(
+              layer, region.page_size_bytes, block_id, *block, &layer_output)) {
         return Status(StatusCode::INVALID_ARGUMENT,
                       "virtual source block is unmapped or has invalid roles");
-      }
-      layer_output.k_offsets.emplace_back(block->k_offset);
-      layer_output.v_offsets.emplace_back(block->v_offset);
-      if (layer.index != nullptr) {
-        layer_output.index_offsets.emplace_back(*block->index_offset);
       }
     }
   }
@@ -739,41 +778,35 @@ bool MooncakeKVTransferEngine::get_remote_virtual_offsets(
     if (seen[layer_id] ||
         static_cast<size_t>(wire_layer.k_offsets_size()) != block_ids.size() ||
         static_cast<size_t>(wire_layer.v_offsets_size()) != block_ids.size() ||
+        wire_layer.k_scale_offsets_size() !=
+            wire_layer.v_scale_offsets_size() ||
+        static_cast<size_t>(wire_layer.k_scale_offsets_size()) !=
+            (layer.key_scale == nullptr ? 0 : block_ids.size()) ||
         static_cast<size_t>(wire_layer.index_offsets_size()) !=
             (layer.index == nullptr ? 0 : block_ids.size())) {
       return false;
     }
     seen[layer_id] = true;
     VirtualKVCacheLayerGlobalOffsets& layer_output = offsets[layer_id];
-    layer_output.k_offsets.reserve(block_ids.size());
-    layer_output.v_offsets.reserve(block_ids.size());
-    if (layer.index != nullptr) {
-      layer_output.index_offsets.reserve(block_ids.size());
-    }
+    reserve_virtual_offsets(layer, block_ids.size(), &layer_output);
     for (size_t index = 0; index < block_ids.size(); ++index) {
       const int32_t wire_index = static_cast<int32_t>(index);
-      const uint64_t key_offset = wire_layer.k_offsets(wire_index);
-      const uint64_t value_offset = wire_layer.v_offsets(wire_index);
-      if (!valid_virtual_offset(*layer.key,
-                                response.physical_page_size_bytes(),
-                                block_ids[index],
-                                key_offset) ||
-          !valid_virtual_offset(*layer.value,
-                                response.physical_page_size_bytes(),
-                                block_ids[index],
-                                value_offset) ||
-          (layer.index != nullptr &&
-           !valid_virtual_offset(*layer.index,
-                                 response.physical_page_size_bytes(),
-                                 block_ids[index],
-                                 wire_layer.index_offsets(wire_index)))) {
-        return false;
-      }
-      layer_output.k_offsets.emplace_back(key_offset);
-      layer_output.v_offsets.emplace_back(value_offset);
+      VmmKVBlockGlobalOffsets block;
+      block.k_offset = wire_layer.k_offsets(wire_index);
+      block.v_offset = wire_layer.v_offsets(wire_index);
       if (layer.index != nullptr) {
-        layer_output.index_offsets.emplace_back(
-            wire_layer.index_offsets(wire_index));
+        block.index_offset = wire_layer.index_offsets(wire_index);
+      }
+      if (layer.key_scale != nullptr) {
+        block.k_scale_offset = wire_layer.k_scale_offsets(wire_index);
+        block.v_scale_offset = wire_layer.v_scale_offsets(wire_index);
+      }
+      if (!append_virtual_block(layer,
+                                response.physical_page_size_bytes(),
+                                block_ids[index],
+                                block,
+                                &layer_output)) {
+        return false;
       }
     }
   }
@@ -1392,6 +1425,10 @@ void MooncakeKVTransferService::GetVirtualKVCacheOffsets(
                                         offsets.v_offsets.end());
     output->mutable_index_offsets()->Assign(offsets.index_offsets.begin(),
                                             offsets.index_offsets.end());
+    output->mutable_k_scale_offsets()->Assign(offsets.k_scale_offsets.begin(),
+                                              offsets.k_scale_offsets.end());
+    output->mutable_v_scale_offsets()->Assign(offsets.v_scale_offsets.begin(),
+                                              offsets.v_scale_offsets.end());
   }
   response->set_ok(true);
 }

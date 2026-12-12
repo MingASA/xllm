@@ -141,6 +141,8 @@ TEST(PDCacheTransferTest, PushResendsPartialTailAndAdvancesOnlyStableBlocks) {
       {BlockType::KV, blocks}};
   TransferKVInfo info;
   info.request_id = "chunked-tail";
+  info.dst_virtual_kv_cache_layer_global_offsets = {
+      {{1, 2, 3}, {4, 5, 6}, {}, {7, 8, 9}, {10, 11, 12}}};
   info.mappings = {{.group_id = cache_group_id(BlockType::KV),
                     .remote_ids = {100, 101, 102}}};
   PDCacheTransfer operation(std::move(info));
@@ -165,6 +167,11 @@ TEST(PDCacheTransferTest, PushResendsPartialTailAndAdvancesOnlyStableBlocks) {
   EXPECT_EQ(tail.info.mappings.front().local_ids,
             std::vector<uint64_t>{static_cast<uint64_t>(blocks[1].id())});
   EXPECT_EQ(tail.info.mappings.front().remote_ids, std::vector<uint64_t>{101});
+  ASSERT_EQ(tail.info.dst_virtual_kv_cache_layer_global_offsets.size(), 1U);
+  const auto& offsets =
+      tail.info.dst_virtual_kv_cache_layer_global_offsets.front();
+  EXPECT_EQ(offsets.k_scale_offsets, std::vector<uint64_t>{8});
+  EXPECT_EQ(offsets.v_scale_offsets, std::vector<uint64_t>{11});
   auto last = prepare(12);
   ASSERT_EQ(last.info.mappings.size(), 1u);
   EXPECT_EQ(last.info.mappings.front().remote_ids,

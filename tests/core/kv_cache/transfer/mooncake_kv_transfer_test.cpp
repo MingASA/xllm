@@ -1623,6 +1623,41 @@ TEST(MooncakeVmmKVTransferTest,
       transfer.build_explicit_mappings(mapping, destination, 1, &mappings));
 }
 
+TEST(MooncakeVmmKVTransferTest, PairsScaleOffsetsAndRejectsIncompleteRoles) {
+  auto state = std::make_shared<SharedTransferMemoryState>();
+  state->role_offsets = {{3, {16, 80, std::nullopt, 144, 208}},
+                         {4, {32, 96, std::nullopt, 160, 224}}};
+  MooncakeVmmKVTransfer transfer(
+      /*device_id=*/0,
+      /*listen_port=*/0,
+      torch::Device(torch::kCPU),
+      std::make_unique<RecordingVmmKVTransferProvider>(state));
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.local_ids = {4, 3};
+  mapping.remote_ids = {21, 22};
+  VirtualKVCacheLayerGlobalOffsets dst{
+      {1000, 2000}, {3000, 4000}, {}, {5000, 6000}, {7000, 8000}};
+  std::vector<ExplicitResourceMapping> bindings;
+  const auto bind = [&]() {
+    return transfer.build_explicit_mappings(
+        mapping, dst, /*layer_id=*/0, &bindings);
+  };
+  ASSERT_TRUE(bind());
+  ASSERT_EQ(bindings.size(), 4U);
+  EXPECT_EQ(bindings[2].role, KVCacheTensorRole::KEY_SCALE);
+  EXPECT_EQ(bindings[3].role, KVCacheTensorRole::VALUE_SCALE);
+  EXPECT_EQ(bindings[2].local_offsets, (std::vector<uint64_t>{160, 144}));
+  EXPECT_EQ(bindings[3].local_offsets, (std::vector<uint64_t>{224, 208}));
+  EXPECT_EQ(bindings[2].remote_offsets, dst.k_scale_offsets);
+  EXPECT_EQ(bindings[3].remote_offsets, dst.v_scale_offsets);
+  dst.v_scale_offsets.pop_back();
+  EXPECT_FALSE(bind());
+  dst.v_scale_offsets.emplace_back(8000);
+  state->role_offsets[3].k_scale_offset.reset();
+  EXPECT_FALSE(bind());
+}
+
 TEST(MooncakeVmmKVTransferTest, MergePreservesSparseIndexOffsets) {
   auto state = std::make_shared<SharedTransferMemoryState>();
   MooncakeVmmKVTransfer transfer(
@@ -1652,7 +1687,7 @@ TEST(MooncakeVmmKVTransferTest, KvSplitFiltersAllRoleOffsetsWithRemoteIds) {
   info.mappings[0].remote_ids = {20, 21, 22};
   info.dst_virtual_kv_cache_layer_global_offsets = {
       {{10, 11, 12}, {20, 21, 22}, {30, 31, 32}},
-      {{40, 41, 42}, {50, 51, 52}, {}}};
+      {{40, 41, 42}, {50, 51, 52}, {}, {60, 61, 62}, {70, 71, 72}}};
   const auto filtered = filter_kv_split_infos(1, 2, {info});
   ASSERT_EQ(filtered.size(), 1U);
   EXPECT_EQ(filtered[0].mappings[0].local_ids, (std::vector<uint64_t>{3}));
@@ -1663,6 +1698,8 @@ TEST(MooncakeVmmKVTransferTest, KvSplitFiltersAllRoleOffsetsWithRemoteIds) {
   EXPECT_EQ(layers[0].v_offsets, (std::vector<uint64_t>{21}));
   EXPECT_EQ(layers[0].index_offsets, (std::vector<uint64_t>{31}));
   EXPECT_TRUE(layers[1].index_offsets.empty());
+  EXPECT_EQ(layers[1].k_scale_offsets, (std::vector<uint64_t>{61}));
+  EXPECT_EQ(layers[1].v_scale_offsets, (std::vector<uint64_t>{71}));
 }
 
 TEST(MooncakeVmmKVTransferTest, MergeAllowsEmptyKvSplitOffsets) {

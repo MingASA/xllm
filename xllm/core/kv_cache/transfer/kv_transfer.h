@@ -80,9 +80,7 @@ class KVTransfer {
     std::vector<KVTransferMapping> mappings;
 
     // Destination byte offsets in the D-node's GlobalVirtualMemoryRegion
-    // (per-layer). dst_virtual_kv_cache_layer_global_offsets[layer_id] =
-    // {k_offsets, v_offsets, index_offsets}; INDEX is empty on non-owner
-    // layers.
+    // (per layer). Optional roles only carry offsets on owning layers.
     std::vector<VirtualKVCacheLayerGlobalOffsets>
         dst_virtual_kv_cache_layer_global_offsets;
 

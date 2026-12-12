@@ -683,6 +683,14 @@ bool DistributedVmmCoordinator::get_vmm_kv_offsets(
         if (offsets->index_offset.has_value()) {
           layer.index_offsets.emplace_back(offsets->index_offset.value());
         }
+        if (offsets->k_scale_offset.has_value()) {
+          if (layer.k_scale_offsets.empty()) {
+            layer.k_scale_offsets.reserve(block_ids.size());
+            layer.v_scale_offsets.reserve(block_ids.size());
+          }
+          layer.k_scale_offsets.emplace_back(*offsets->k_scale_offset);
+          layer.v_scale_offsets.emplace_back(offsets->v_scale_offset.value());
+        }
       }
     }
     layer_offsets = std::move(local_layer_offsets);

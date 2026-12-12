@@ -214,21 +214,16 @@ bool PDServiceImpl::append_vmm_kv_offsets(int32_t dp_rank,
   layers->Reserve(layers->size() + static_cast<int32_t>(layer_offsets.size()));
   for (const auto& offsets : layer_offsets) {
     auto* layer = layers->Add();
-    layer->mutable_k_offsets()->Reserve(
-        static_cast<int32_t>(offsets.k_offsets.size()));
-    layer->mutable_v_offsets()->Reserve(
-        static_cast<int32_t>(offsets.v_offsets.size()));
-    layer->mutable_index_offsets()->Reserve(
-        static_cast<int32_t>(offsets.index_offsets.size()));
-    for (uint64_t offset : offsets.k_offsets) {
-      layer->add_k_offsets(offset);
-    }
-    for (uint64_t offset : offsets.v_offsets) {
-      layer->add_v_offsets(offset);
-    }
-    for (uint64_t offset : offsets.index_offsets) {
-      layer->add_index_offsets(offset);
-    }
+    layer->mutable_k_offsets()->Assign(offsets.k_offsets.begin(),
+                                       offsets.k_offsets.end());
+    layer->mutable_v_offsets()->Assign(offsets.v_offsets.begin(),
+                                       offsets.v_offsets.end());
+    layer->mutable_index_offsets()->Assign(offsets.index_offsets.begin(),
+                                           offsets.index_offsets.end());
+    layer->mutable_k_scale_offsets()->Assign(offsets.k_scale_offsets.begin(),
+                                             offsets.k_scale_offsets.end());
+    layer->mutable_v_scale_offsets()->Assign(offsets.v_scale_offsets.begin(),
+                                             offsets.v_scale_offsets.end());
   }
   VLOG(5) << "VirtualMemory offsets added for request " << request_id
           << ", num_blocks=" << block_ids.size()

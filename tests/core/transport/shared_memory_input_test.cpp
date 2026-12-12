@@ -39,7 +39,11 @@ LayerOffsets make_sparse_role_offsets() {
   constexpr uint64_t kLargeOffset = uint64_t{1} << 34;
   return {{{0, kLargeOffset, 128}, {64, kLargeOffset + 64, 256}, {}},
           {{512, 768, 1024}, {576, 832, 1088}, {640, kLargeOffset + 128, 1152}},
-          {{1280, 1536, 1792}, {1344, 1600, 1856}, {}}};
+          {{1280, 1536, 1792},
+           {1344, 1600, 1856},
+           {},
+           {64, 0, kLargeOffset + 256},
+           {128, 512, kLargeOffset + 512}}};
 }
 
 void expect_role_offsets(const LayerOffsets& actual,
@@ -50,6 +54,10 @@ void expect_role_offsets(const LayerOffsets& actual,
     EXPECT_EQ(actual[layer_id].k_offsets, expected[layer_id].k_offsets);
     EXPECT_EQ(actual[layer_id].v_offsets, expected[layer_id].v_offsets);
     EXPECT_EQ(actual[layer_id].index_offsets, expected[layer_id].index_offsets);
+    EXPECT_EQ(actual[layer_id].k_scale_offsets,
+              expected[layer_id].k_scale_offsets);
+    EXPECT_EQ(actual[layer_id].v_scale_offsets,
+              expected[layer_id].v_scale_offsets);
   }
 }
 
