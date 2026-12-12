@@ -100,6 +100,11 @@ class KVCacheStoreTestPeer final {
     return KVCacheStore::get_store_device_names(config);
   }
 
+  static std::optional<std::vector<StoreBufferRange>> registered_ranges(
+      const KVCacheStore& store) {
+    return store.collect_ranges();
+  }
+
   static std::optional<StoreBuffer> multi_buffer(
       const KVCacheStore& store,
       std::vector<BlockTransferInfo> block_transfer_info) {
@@ -593,6 +598,85 @@ TEST(KVCacheStoreTest, BuildsMultiBufferForRequestedHostBlock) {
   ++tensor_it;
   EXPECT_EQ(buffer->addresses[1], tensor_it->second[1].data_ptr());
 }
+
+#if defined(USE_NPU)
+TEST(KVCacheStoreTest, Int8StoreBindsDataAndScalesToOneObject) {
+  const auto pages = torch::empty({4, 2, 2, 32, 64}, torch::kInt8);
+  const auto scales = torch::empty({4, 2, 2, 32}, torch::kFloat32);
+  // Start after block zero to verify offsets from each registered view.
+  const QuantizedKVCacheTensors tensors{
+      {pages.narrow(0, 1, 3), torch::empty_like(pages).narrow(0, 1, 3)},
+      scales.narrow(0, 1, 3),
+      torch::empty_like(scales).narrow(0, 1, 3)};
+  KVCache cache(tensors);
+  KVCacheStore store;
+  HostCacheStoreIndex index;
+  index[BlockType::KV].emplace_back(HostCacheStoreEntry{0, "main", &cache});
+  KVCacheStoreTestPeer::initialize_index(
+      &store, make_store_config(), std::move(index));
+
+  const std::vector<BlockTransferInfo> block_info = {
+      make_block_info(12, BlockType::KV, /*destination_block_id=*/2)};
+  const auto ranges = KVCacheStoreTestPeer::registered_ranges(store);
+  const auto buffer = KVCacheStoreTestPeer::multi_buffer(store, block_info);
+  ASSERT_TRUE(ranges.has_value());
+  ASSERT_TRUE(buffer.has_value());
+  const std::array<torch::Tensor, 4> ordered{
+      tensors.kv_cache_tensors.key_cache,
+      tensors.kv_cache_tensors.value_cache,
+      tensors.key_cache_scale,
+      tensors.value_cache_scale};
+  ASSERT_EQ(ranges->size(), ordered.size());
+  ASSERT_EQ(buffer->addresses.size(), ordered.size());
+  ASSERT_EQ(buffer->sizes.size(), ordered.size());
+  for (size_t i = 0; i < ordered.size(); ++i) {
+    EXPECT_EQ((*ranges)[i].address, ordered[i].data_ptr());
+    EXPECT_EQ((*ranges)[i].bytes, ordered[i].nbytes());
+    EXPECT_EQ(buffer->addresses[i], ordered[i][2].data_ptr());
+    EXPECT_EQ(buffer->sizes[i], ordered[i][2].nbytes());
+  }
+  EXPECT_FALSE(
+      KVCacheStoreTestPeer::multi_buffer(
+          store,
+          {make_block_info(12, BlockType::KV, /*destination_block_id=*/3)})
+          .has_value());
+
+  KVCache unscaled(tensors.kv_cache_tensors);
+  KVCacheStore other;
+  HostCacheStoreIndex other_index;
+  other_index[BlockType::KV].emplace_back(
+      HostCacheStoreEntry{0, "main", &unscaled});
+  KVCacheStoreTestPeer::initialize_index(
+      &other, make_store_config(), std::move(other_index));
+  const auto keys = KVCacheStoreTestPeer::build_keys(store, block_info);
+  ASSERT_EQ(keys.size(), 1U);
+  EXPECT_NE(keys, KVCacheStoreTestPeer::build_keys(other, block_info));
+
+  KVCache linear = make_linear_cache(/*host_blocks=*/3, /*width=*/8);
+  KVCache draft = make_attention_cache(/*host_blocks=*/3, /*width=*/4);
+  const auto checkpoint_keys = [&](KVCache& target) {
+    HostCacheStoreIndex entries;
+    entries[BlockType::KV].emplace_back(
+        HostCacheStoreEntry{0, "main", &target});
+    entries[BlockType::KV].emplace_back(HostCacheStoreEntry{
+        1, "draft", &draft, /*enable_mla=*/false, /*is_target=*/false});
+    entries[BlockType::LINEAR].emplace_back(
+        HostCacheStoreEntry{0, "main", &linear});
+    KVCacheStore hybrid;
+    KVCacheStoreTestPeer::initialize_index(
+        &hybrid, make_store_config(), std::move(entries));
+    return KVCacheStoreTestPeer::build_keys(
+        hybrid, {make_block_info(12), make_block_info(12, BlockType::LINEAR)});
+  };
+  const auto compressed = checkpoint_keys(cache);
+  const auto ordinary = checkpoint_keys(unscaled);
+  ASSERT_EQ(compressed.size(), 3U);
+  ASSERT_EQ(ordinary.size(), 3U);
+  EXPECT_EQ(compressed[0], keys.front());
+  EXPECT_NE(compressed[1], ordinary[1]);
+  EXPECT_NE(compressed[2], ordinary[2]);
+}
+#endif
 
 TEST(KVCacheStoreTest, OnlySharedHostOwnerAdvertisesAndReadsReplicatedRows) {
   KVCache cache = make_attention_cache(2, 8);
