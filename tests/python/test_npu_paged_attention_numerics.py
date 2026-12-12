@@ -1961,10 +1961,12 @@ def test_qwen_mrope_decode_graph_matches_eager(int8: bool, monkeypatch: pytest.M
         torch.testing.assert_close(getattr(graph_cache, name), getattr(eager_cache, name), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(("width", "causal"), [(1, True), (3, True), (5, False)])
+@pytest.mark.parametrize(("width", "causal", "window"), [(1, True, 0), (3, True, 0), (5, False, 0), (3, True, 2)])
 @pytest.mark.parametrize("graph", [False, True])
 @torch.inference_mode()
-def test_int8_repair_uses_accepted_lengths_and_overwrites_scales(width: int, causal: bool, graph: bool) -> None:
+def test_int8_repair_uses_accepted_lengths_and_overwrites_scales(
+    width: int, causal: bool, window: int, graph: bool
+) -> None:
     from xllm.python.attention.backend import LayerCache
     from xllm.python.attention.npu_int8_attention import NpuInt8AttentionBackend
     from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata
@@ -1974,7 +1976,7 @@ def test_int8_repair_uses_accepted_lengths_and_overwrites_scales(width: int, cau
         pytest.skip("requires Ascend 910C")
     device = torch.device("npu:0")
     page, dim = 128, 128
-    backend = NpuInt8AttentionBackend(2, 1, dim, dim**-0.5, 0, False, device, torch.bfloat16, causal=causal)
+    backend = NpuInt8AttentionBackend(2, 1, dim, dim**-0.5, window, False, device, torch.bfloat16, causal=causal)
     key, value = [torch.zeros(3, page, 1, dim, device=device, dtype=torch.int8) for _ in range(2)]
     ks, vs = [torch.ones(3, 1, page, device=device) for _ in range(2)]
     backend.bind_kv_caches([LayerCache(key, value, key_scale=ks, value_scale=vs)])
@@ -2018,7 +2020,10 @@ def test_int8_repair_uses_accepted_lengths_and_overwrites_scales(width: int, cau
         else:
             captured.replay()
         visible = torch.arange(1, width + 1) if causal else torch.full((width,), width)
-        expected = magnitude * visible.float() / (start + visible)
+        if window:
+            expected = magnitude * visible.float().clamp_max(window) / window
+        else:
+            expected = magnitude * visible.float() / (start + visible)
         torch.testing.assert_close(output.float().cpu(), expected[:, None].expand(width, 2 * dim), rtol=0.01, atol=1e-4)
         for scale, peak in ((ks, magnitude * 2), (vs, magnitude)):
             actual = scale.flatten()[page + start : page + start + width].cpu()

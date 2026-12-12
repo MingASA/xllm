@@ -92,6 +92,14 @@ def extend_prefix_attention(
     # tokens are written back when the batch also contains fresh requests.
     current = out if plan.active is None else out.index_select(0, plan.active)
     current_lse = lse if plan.active is None else lse.index_select(0, plan.active)
+    merged = merge_prefix_attention(current, current_lse, prefix, prefix_lse)
+    return merged if plan.active is None else out.index_copy_(0, plan.active, merged)
+
+
+def merge_prefix_attention(
+    current: torch.Tensor, current_lse: torch.Tensor, prefix: torch.Tensor, prefix_lse: torch.Tensor
+) -> torch.Tensor:
+    d = current.size(-1)
     if 8 <= d <= 512 and d % 8 == 0:
         merged, _ = torch.ops.npu.npu_attention_update(
             [current_lse.reshape(-1), prefix_lse.reshape(-1)], [current.reshape(-1, d), prefix.reshape(-1, d)], 0
@@ -100,4 +108,4 @@ def extend_prefix_attention(
     else:
         weight = torch.sigmoid(prefix_lse - current_lse.view_as(prefix_lse))
         merged = torch.lerp(current.float(), prefix.float(), weight).to(current.dtype)
-    return merged if plan.active is None else out.index_copy_(0, plan.active, merged)
+    return merged

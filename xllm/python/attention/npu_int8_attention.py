@@ -7,7 +7,12 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from xllm_kernel.ops.attention.fia._triton.int8_paged import int8_paged_attention
-from xllm_kernel.ops.attention.fia.int8_prefix import PrefixRows, extend_prefix_attention, prepare_prefix_rows
+from xllm_kernel.ops.attention.fia.int8_prefix import (
+    PrefixRows,
+    extend_prefix_attention,
+    merge_prefix_attention,
+    prepare_prefix_rows,
+)
 from xllm_kernel.ops.kv_cache import write_int8_kv
 from xllm_kernel.ops.kv_cache._triton.scatter_int8_kv import copy_quantized_kv, prepare_quantized_kv_runs
 from xllm_kernel.ops.quantization import dynamic_quant
@@ -80,7 +85,16 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
         if graph_mode:
             raise ValueError("INT8 KV supports ACL graphs for decode only")
         slots = self._full_slot_mapping(metadata)
-        if self._block_table_i32 is not None:
+        if self.sliding_window > 0 and self._block_table_i32 is not None:
+            ends = self._actual_seq_lens or [slots.numel()]
+            if any(
+                length > end - start
+                for length, start, end in zip(self._actual_seq_kv, [0, *ends[:-1]], ends, strict=True)
+            ):
+                self._query_ends = self._query_sequence_ends(metadata.q_cu_seq_lens, len(ends))
+                if self._query_ends is None or metadata.kv_seq_lens is None:
+                    raise ValueError("windowed INT8 continuation requires packed query ends and device lengths")
+        elif self._block_table_i32 is not None:
             self._prefix_rows = prepare_prefix_rows(
                 self._actual_seq_lens or [slots.numel()],
                 self._actual_seq_kv,
@@ -112,6 +126,7 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
         # kernel and need neither a dummy FIA workspace nor Host task updates.
         if (
             self._actual_seq_q[-1] != len(self._actual_seq_q)
+            or self.sliding_window > 0
             or not self.causal
             or not getattr(self._metadata, "is_causal", True)
         ):
@@ -182,12 +197,32 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                 num_heads=self.num_heads,
                 num_key_value_heads=self.num_kv_heads,
                 scale=self.scale,
-                **self._fia_visibility.packed(causal=self._causal),
+                **self._fia_visibility.packed(causal=self._causal, sliding_window=self.sliding_window),
                 actual_seq_lengths=ends,
                 actual_seq_lengths_kv=ends,
-                softmax_lse_flag=self._prefix_rows is not None,
+                softmax_lse_flag=self._prefix_rows is not None or self._query_ends is not None,
             )
-            if self._prefix_rows is not None:
+            if self._query_ends is not None:
+                # Each successive token evicts one more prefix key. Retain
+                # full precision within the current chunk and only stream
+                # the still-visible part of each compressed history.
+                prefix, prefix_lse = int8_paged_attention(
+                    query,
+                    key_pages,
+                    value_pages,
+                    cache.key_scale,
+                    cache.value_scale,
+                    self._block_table_i32,
+                    metadata.kv_seq_lens,
+                    self.scale,
+                    causal=self._causal,
+                    window=self.sliding_window,
+                    query_ends=self._query_ends,
+                    prefix_only=True,
+                    return_lse=True,
+                )
+                output = merge_prefix_attention(output, lse, prefix, prefix_lse)
+            elif self._prefix_rows is not None:
                 output = extend_prefix_attention(
                     self._fused_attention,
                     query,
@@ -254,6 +289,7 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
         if (
             live_lengths is not None
             or query.size(0) != len(self._actual_seq_kv)
+            or self.sliding_window > 0
             or not self._causal
             or self._query_ends is not None
         ):
@@ -270,6 +306,7 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                 metadata.kv_seq_lens if live_lengths is None else live_lengths,
                 self.scale,
                 causal=self._causal,
+                window=self.sliding_window,
                 query_ends=self._query_ends,
             )
             return output.flatten(1)
