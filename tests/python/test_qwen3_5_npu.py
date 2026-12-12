@@ -1485,6 +1485,7 @@ def test_npu_slab_gdn_verify_refreshes_each_layers_role_rows(monkeypatch: pytest
     assert persistent.packed_state_indices.data_ptr() == packed_pointer
     previous = packed.clone()
     source.linear_state_indices = torch.tensor([1, 2, 0], dtype=torch.int32)
+    source.num_requests = 3
     source.num_accepted_tokens = torch.ones(3, dtype=torch.int32)
     with pytest.raises(ValueError, match="packed state indices changed shape"):
         builder.update_persistent(persistent, _input_batch(9, (3, 3, 3)), source)
