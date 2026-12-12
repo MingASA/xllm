@@ -128,7 +128,7 @@ Run `xllm serve` once. The launcher assigns ranks and per-rank ports, writes `lo
 
 ### INT8 KV cache on Ascend 910C
 
-For autoregressive models with ordinary causal GQA, use these options in the launch command above. The Python executor stores K/V in signed INT8 pages. During chunked prefill, each query attends to the preceding pages and to its causal prefix within the current chunk. The current chunk uses the original K/V precision.
+For autoregressive models with causal GQA or MHA, use these options in the launch command above. The Python executor stores K/V in signed INT8 pages. During chunked prefill, each query attends to the preceding pages and to its causal prefix within the current chunk. The current chunk uses the original K/V precision.
 
 ```bash
 --model_impl=python --npu_kernel_backend=TORCH --kv_cache_dtype=int8 \
@@ -141,7 +141,18 @@ Prefix hits reuse the existing page table for K, V and both scales. Hybrid GDN m
 
 For ACL Graph, set `--acl_graph_decode_batch_size_limit` to cover the expected active decode batch per rank. For example, with `--max_seqs_per_batch=64`, use `--acl_graph_decode_batch_size_limit=64` when memory allows. The default covers 16 sequences. An INT8 page pool can admit more long requests at the same cache budget, and batches above the graph limit fall back to eager execution.
 
-CANN 9.3 and Triton-Ascend are required. When TileLang is installed, the registry can select its ACL Graph writer. The BF16 and FP16 cache paths use the existing writer. Supported page sizes are multiples of 32 up to 512. The INT8 path uses resident per-layer pages and supports ordinary autoregressive decoding. PD disaggregation, host offload, external KV Store, VMM, shared KV storage, and speculative decoding are outside this path.
+CANN 9.3 and Triton-Ascend are required. When TileLang is installed, the registry can select its ACL Graph writer. The BF16 and FP16 cache paths use the existing writer. Supported page sizes are multiples of 32 up to 512. Each layer uses `2 × (head_dim + 4)` bytes per token per KV head, including both FP32 scales. Budget separately for page alignment, workspaces and hybrid states. GLM-5.2 SFA keeps its packed C8 format.
+
+These extensions are experimental. Check accuracy, replay and throughput on the target hardware before deployment.
+
+| Path | Execution constraints |
+| --- | --- |
+| Continuous batching and speculative decode | Ordinary single-query decode uses FIA. Triton reads compressed pages directly for wider queries, sliding windows and live acceptance lengths. Live lengths hide rejected tails until repair overwrites both data and scales. |
+| Compilation | Use `--enable_torch_compile=true --enable_graph=false` for ordinary unsharded decode. Inductor traces a read-only decode operator. In-place writes and prefill FIA execute outside the graph. |
+| VMM and shared storage | Fixed and elastic VMM map K, V and both scales together. Static shared storage is local to Qwen hybrids and excludes VMM, PD, Host and Store. Shared MTP requires matching Qwen3.5 Full-only draft rows. |
+| PD | Run matching builds on Mooncake peers and workers using packed input schema v18. Direct PULL requires matching TP layouts. Fixed VMM supports Full layers without a draft. Replicated CP prefill requires static PUSH. |
+| Host and Store | Use per-layer pages and set `--host_blocks_factor` above 1. Store requires prefix caching. Use a distinct model identifier when replacing weights. |
+| CP and DCP | CP prefill uses replicated KV and fresh causal prompts. Qwen3.5 dense DCP uses local replicated KV-head groups and excludes speculative decode, PD, VMM and offload. |
 
 Bulk INT8 prefill on 910C uses CANN DynamicQuant and checks physical cache slots for continuity once per step. Full-attention layers write contiguous runs per KV head and scatter fragmented slots individually. [DeepInfer paged store design](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/layers/tilelang_ops/asc/store_kv_cache.py)
 
