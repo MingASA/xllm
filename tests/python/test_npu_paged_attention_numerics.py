@@ -1611,7 +1611,7 @@ def test_int8_gqa_eager_paged_decode(dimension: int, ratio: int) -> None:
             is_prefill=prefill,
             is_chunked_prefill=chunk,
             has_kv_shard=False,
-            expanded_decode_metadata=None,
+            max_query_len=max(counts),
         )
         backend.prepare(metadata)
         packed = torch.randn((sum(counts), heads + 2 * kv_heads, dimension), generator=rng).bfloat16()
@@ -1692,7 +1692,6 @@ def test_int8_gqa_eager_paged_decode(dimension: int, ratio: int) -> None:
 def test_int8_decode_graph_refreshes_pages_and_scales(monkeypatch: pytest.MonkeyPatch) -> None:
     from xllm.python.attention.backend import LayerCache
     from xllm.python.attention.npu_int8_attention import NpuInt8AttentionBackend
-    from xllm.python.attention.paged_kv_metadata import build_row_aligned_paged_kv_metadata
     from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata
     from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
     from xllm.python.platform import current_platform
@@ -1741,7 +1740,6 @@ def test_int8_decode_graph_refreshes_pages_and_scales(monkeypatch: pytest.Monkey
         n = len(rows)
         ids = torch.zeros(n, dtype=torch.int32, device=device)
         qkv = torch.randn(n, (heads + 2 * kv_heads) * dim, generator=rng).bfloat16().to(device)
-        indptr, indices, last = build_row_aligned_paged_kv_metadata(table, lengths, page)
         meta = StaticGraphAttentionMetadata(
             slot_mapping=torch.tensor(slots, dtype=torch.int32, device=device),
             block_table=table,
@@ -1750,9 +1748,8 @@ def test_int8_decode_graph_refreshes_pages_and_scales(monkeypatch: pytest.Monkey
             q_seq_lens=torch.ones_like(ids),
             q_cu_seq_lens=torch.arange(n + 1, dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=list(range(n + 1)),
-            paged_kv_indptr=indptr,
-            paged_kv_indices=indices,
-            paged_kv_last_page_len=last,
+            num_requests=n,
+            max_query_len=1,
         )
         return ids, qkv, meta
 
