@@ -128,7 +128,7 @@ NNODES=2
 
 ### Ascend 910C 上的 INT8 KV Cache
 
-对于使用普通因果 GQA 的自回归模型，在上述启动命令中设置以下选项。Python 执行器将 K/V 常驻存为有符号 INT8。分块 prefill 时，每个查询读取已缓存的历史页，并在当前块内按因果顺序读取原始精度的 K/V。
+对于使用因果 GQA 或 MHA 的自回归模型，在上述启动命令中设置以下选项。Python 执行器将 K/V 分页存为有符号 INT8。分块 prefill 时，每个查询读取已缓存的历史页，并在当前块内按因果顺序读取原始精度的 K/V。
 
 ```bash
 --model_impl=python --npu_kernel_backend=TORCH --kv_cache_dtype=int8 \
@@ -141,7 +141,18 @@ NNODES=2
 
 使用 ACL Graph 时，将 `--acl_graph_decode_batch_size_limit` 设到能够覆盖每个 rank 预期的解码并发。例如，使用 `--max_seqs_per_batch=64` 且显存充足时，可以设置 `--acl_graph_decode_batch_size_limit=64`。默认上限为 16。相同缓存预算下，INT8 可以同时容纳更多长请求，超过图上限的批次会回退到 Eager。
 
-需要 CANN 9.3 和 Triton-Ascend。安装 TileLang 后，算子注册表可为 ACL Graph 选择 TileLang 写入实现。BF16 和 FP16 缓存沿用原有写入算子。页大小支持 32 的整数倍，上限为 512。INT8 路径使用常驻的逐层页，支持普通自回归解码。当前范围不含 PD 分离、Host Offload、外部 KV Store、VMM、共享 KV 存储或推测解码。
+需要 CANN 9.3 和 Triton-Ascend。安装 TileLang 后，算子注册表可为 ACL Graph 选择 TileLang 写入实现。BF16 和 FP16 缓存沿用原有写入算子。页大小支持 32 的整数倍，上限为 512。每层每个 token 的每个 KV head 占用 `2 × (head_dim + 4)` 字节。这个数字包含两份 FP32 尺度，未计入页对齐、工作区及混合模型状态。GLM-5.2 SFA 继续使用独立的打包 C8 格式。
+
+以下扩展路径处于实验阶段，部署前请在目标设备验证精度、回放和吞吐。
+
+| 路径 | 运行约束 |
+| --- | --- |
+| 连续批处理与推测解码 | 普通单查询使用 FIA。宽查询、滑动窗口和动态接受长度通过 Triton 直接读取量化页。拒绝的尾部由有效长度屏蔽，修复时同时覆盖数据和尺度。 |
+| 编译 | `--enable_torch_compile=true --enable_graph=false` 适用于普通未分片解码。Inductor 追踪只读解码算子，原地写入和预填充 FIA 在图外执行。 |
+| VMM 与共享存储 | 固定或弹性 VMM 按整组映射 K、V 和两份尺度。共享静态布局仅用于本地 Qwen 混合模型，不能同时配置 VMM、PD、Host 或 Store。共享 MTP 仅限行宽匹配的 Qwen3.5 Full 草稿层。 |
+| PD | Mooncake 两端及同集群 Worker 应使用相同版本，打包输入协议为 v18。直接 PULL 要求匹配的 TP 布局。固定 VMM 仅允许无草稿的 Full 层。带 CP 副本的预填充仅使用静态 PUSH。 |
+| Host 与 Store | 使用独立逐层页并设置 `--host_blocks_factor` 大于 1。Store 需要前缀缓存。更换权重时应更换模型标识。 |
+| CP 与 DCP | CP 预填充使用 KV 副本及无历史的因果提示。Qwen3.5 Dense DCP 沿用本地复制头分组条件，禁用推测解码、PD、VMM 和卸载。 |
 
 910C 上的批量 INT8 Prefill 使用 CANN DynamicQuant，每步检查一次物理缓存槽的连续性。各全注意力层按 KV 头连续写入有序区段，并逐个写入分散的缓存槽。[DeepInfer 分页写入设计](https://github.com/deepseek-ai/DeepInfer/blob/700814822b63fd04b73146b7deb346380cd90351/deepinfer/model_executor/layers/tilelang_ops/asc/store_kv_cache.py)
 

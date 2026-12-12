@@ -35,21 +35,28 @@ if TYPE_CHECKING:
 def validate_int8_pages(
     kv_caches: list[LayerCache], num_kv_blocks: int, page_size: int, num_kv_heads: int, head_dim: int
 ) -> None:
+    expected = (num_kv_blocks, page_size, num_kv_heads, head_dim)
+    scale_shape = (num_kv_blocks, num_kv_heads, page_size)
     for cache in kv_caches:
         if cache.key is None:
+            if cache.value is not None or cache.key_scale is not None or cache.value_scale is not None:
+                raise ValueError("INT8 cache components must be bound together")
             continue
-        expected = (num_kv_blocks, page_size, num_kv_heads, head_dim)
         if any(
             page is None
+            or page.device != cache.key.device
             or page.dtype != torch.int8
             or page.shape != expected
             or not page.transpose(1, 2).is_contiguous()
             for page in (cache.key, cache.value)
         ):
             raise ValueError("INT8 GQA requires head-major signed INT8 K/V pages")
-        scale_shape = (num_kv_blocks, num_kv_heads, page_size)
         if any(
-            scale is None or scale.dtype != torch.float32 or scale.shape != scale_shape or not scale.is_contiguous()
+            scale is None
+            or scale.device != cache.key.device
+            or scale.dtype != torch.float32
+            or scale.shape != scale_shape
+            or not scale.is_contiguous()
             for scale in (cache.key_scale, cache.value_scale)
         ):
             raise ValueError("INT8 GQA requires contiguous FP32 scale pages shaped [block, head, token]")
