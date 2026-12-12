@@ -42,6 +42,7 @@ from xllm.python.layers import (
     RotaryEmbedding,
     RowParallelLinear,
 )
+from xllm.python.model_executor.forward_context import record_layer_event, wait_for_kv_layer
 from xllm.python.model_executor.runners.vision_acl_graph import (
     VisionAclGraphRunner,
     build_vision_graph_runner,
@@ -653,6 +654,8 @@ class Qwen3VLModel(nn.Module):
     corresponding deepstack embedding is added to the hidden states.
     """
 
+    supports_layerwise_kv_load = True
+
     def __init__(self, cfg: Qwen3Config, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
@@ -723,7 +726,9 @@ class Qwen3VLModel(nn.Module):
 
         residual: torch.Tensor | None = None
         for i, layer in enumerate(self.layers):
+            wait_for_kv_layer(i)
             hidden, residual = layer(hidden, residual, positions, cos_sin_cache, cos, sin, mrope_sec)
+            record_layer_event(i)
             # Deepstack injection: add deepstack embeds after the first
             # N layers.
             if i < len(deepstack_input_embeds):

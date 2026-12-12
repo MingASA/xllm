@@ -15,14 +15,17 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 import torch.nn as nn
 
 import xllm.python.models.qwen3 as qwen3_module
+from xllm.python.model_executor.forward_context import ForwardContext, KVLoadContext, forward_context
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.qwen3 import Qwen3Config, Qwen3Model
+from xllm.python.models.qwen3_vl import Qwen3VLModel
 
 
 class _Embedding(nn.Module):
@@ -121,3 +124,35 @@ def test_aux_hidden_capture_snapshots_hidden_without_residual() -> None:
     _, aux_hidden = capture.finalize(hidden, buffer)
 
     torch.testing.assert_close(aux_hidden, torch.tensor([[1.0, 2.0]]))
+
+
+@pytest.mark.parametrize("model_type", [Qwen3Model, Qwen3VLModel])
+def test_host_kv_groups_complete_before_decoder_reads(model_type: type[Qwen3Model] | type[Qwen3VLModel]) -> None:
+    model = model_type(_config(layers_to_capture=()), torch.device("cpu"))
+    assert model.supports_layerwise_kv_load
+    model.embed_tokens = _Embedding()
+    model.layers = nn.ModuleList(_ResidualLayer(0.0) for _ in range(3))
+    model.norm = _FinalNorm()
+    trace: list[tuple[str, int]] = []
+
+    def restore(group: int) -> bool:
+        trace.append(("load", group))
+        for index in range(2 * group, min(2 * group + 2, len(model.layers))):
+            model.layers[index].delta = float(index + 1)
+        return True
+
+    def publish(layer: int) -> bool:
+        trace.append(("export", layer))
+        return True
+
+    events = MagicMock()
+    events.size.return_value = 3  # Two target groups and one draft completion.
+    events.wait_group.side_effect = restore
+    events.record_event.side_effect = publish
+    load = KVLoadContext(events, layers_per_event=2, num_layers=3)
+    context = ForwardContext(MagicMock(), torch.device("cpu"), MagicMock(), [], layer_synchronizer=events, kv_load=load)
+    with forward_context(context):
+        output = model(torch.tensor([1, 2]), torch.tensor([0, 1]))
+    load.check_consumed()
+    assert trace == [("load", 0), ("export", 0), ("export", 1), ("load", 1), ("export", 2)]
+    torch.testing.assert_close(output, torch.tensor([[7.0, 17.0], [8.0, 18.0]]))
