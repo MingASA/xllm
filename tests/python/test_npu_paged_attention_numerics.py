@@ -1959,3 +1959,67 @@ def test_qwen_mrope_decode_graph_matches_eager(int8: bool, monkeypatch: pytest.M
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     for name in ("key", "value", "key_scale", "value_scale") if int8 else ("key", "value"):
         torch.testing.assert_close(getattr(graph_cache, name), getattr(eager_cache, name), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("width", "causal"), [(1, True), (3, True), (5, False)])
+@pytest.mark.parametrize("graph", [False, True])
+@torch.inference_mode()
+def test_int8_repair_uses_accepted_lengths_and_overwrites_scales(width: int, causal: bool, graph: bool) -> None:
+    from xllm.python.attention.backend import LayerCache
+    from xllm.python.attention.npu_int8_attention import NpuInt8AttentionBackend
+    from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata
+    from xllm.python.platform import current_platform
+
+    if current_platform.get_ascend_soc_generation() != "a3":
+        pytest.skip("requires Ascend 910C")
+    device = torch.device("npu:0")
+    page, dim = 128, 128
+    backend = NpuInt8AttentionBackend(2, 1, dim, dim**-0.5, 0, False, device, torch.bfloat16, causal=causal)
+    key, value = [torch.zeros(3, page, 1, dim, device=device, dtype=torch.int8) for _ in range(2)]
+    ks, vs = [torch.ones(3, 1, page, device=device) for _ in range(2)]
+    backend.bind_kv_caches([LayerCache(key, value, key_scale=ks, value_scale=vs)])
+    lengths = torch.tensor([page + width], dtype=torch.int32, device=device)
+    slots = torch.arange(width, dtype=torch.int32, device=device) + 2 * page
+    meta = StaticGraphAttentionMetadata(
+        slot_mapping=slots,
+        q_seq_lens=torch.full_like(lengths, width),
+        q_cu_seq_lens_host_values=[0, width],
+        block_table=torch.tensor([[1, 2]], dtype=torch.int32, device=device),
+        kv_seq_lens=lengths,
+        kv_seq_lens_host_values=[2 * page],
+        num_requests=1,
+        max_query_len=width,
+        is_causal=causal,
+    )
+    meta.prepared_attention_state = backend.prepare_metadata(meta, device_kv_lengths=True)
+    backend.prepare(meta, graph_mode=graph)
+    q = torch.zeros(width, 2 * dim, dtype=torch.bfloat16, device=device)
+    k = torch.ones(width, dim, dtype=q.dtype, device=device)
+    v = k.clone()
+    layer = SimpleNamespace(layer_id=0)
+    captured = None
+    if graph:
+        backend.execute(q, k, v, layer)
+        torch.npu.synchronize()
+        captured = torch.npu.NPUGraph()
+        with torch.npu.graph(captured):
+            output = backend.execute(q, k, v, layer)
+
+    for start, magnitude in ((page, 64), (page - 1, 2), (page - 2, 4)):
+        # Reuse the previous candidate slots after rejection. Poison every
+        # rejected scale beyond the replacement so even one stale read fails.
+        lengths.fill_(start + width)
+        slots.copy_(torch.arange(width, dtype=torch.int32, device=device) + page + start)
+        vs.flatten()[page + start + width :].fill_(float("nan"))
+        k.fill_(magnitude * 2)
+        v.fill_(magnitude)
+        if captured is None:
+            output = backend.execute(q, k, v, layer)
+        else:
+            captured.replay()
+        visible = torch.arange(1, width + 1) if causal else torch.full((width,), width)
+        expected = magnitude * visible.float() / (start + visible)
+        torch.testing.assert_close(output.float().cpu(), expected[:, None].expand(width, 2 * dim), rtol=0.01, atol=1e-4)
+        for scale, peak in ((ks, magnitude * 2), (vs, magnitude)):
+            actual = scale.flatten()[page + start : page + start + width].cpu()
+            torch.testing.assert_close(actual, torch.full((width,), peak / 127.0))

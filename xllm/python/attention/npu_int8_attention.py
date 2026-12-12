@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 import torch
+from xllm_kernel.ops.attention.fia._triton.int8_paged import int8_paged_attention
 from xllm_kernel.ops.attention.fia.int8_prefix import PrefixRows, extend_prefix_attention, prepare_prefix_rows
 from xllm_kernel.ops.kv_cache import write_int8_kv
 from xllm_kernel.ops.kv_cache.int8_npu import copy_quantized_kv, prepare_quantized_kv_runs
@@ -54,7 +55,20 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
         super().prepare(metadata, graph_mode=graph_mode)
         self._prefix_rows = None
         self._bulk_indices = None
+        # Uniform verification and block-diffusion drafts use the same request
+        # table as decode, including when the upstream dense backend would
+        # select its packed prefill operator for grouped queries.
+        self._paged_prefill = metadata.is_prefill or metadata.is_chunked_prefill or getattr(metadata, "is_mixed", False)
+        self._causal = self.causal and getattr(metadata, "is_causal", True)
+        self._query_ends = None
         if not self._paged_prefill:
+            if self._block_table_i32 is None or metadata.kv_seq_lens is None:
+                raise ValueError("INT8 decode requires request pages and device KV lengths")
+            ends = self._actual_seq_q
+            if ends and any(end != (i + 1) * ends[0] for i, end in enumerate(ends)):
+                self._query_ends = self._query_sequence_ends(metadata.q_cu_seq_lens, len(ends))
+                if self._query_ends is None:
+                    raise ValueError("ragged INT8 decode requires packed query ends")
             return
         if graph_mode:
             raise ValueError("INT8 KV supports ACL graphs for decode only")
@@ -93,6 +107,19 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
             key_antiquant_mode=5,
             value_antiquant_mode=5,
         )
+
+    def _prepare_paged_graph(self, *, workspace_kv_length: int | None = None) -> None:
+        # FIA antiquant mode 5 is used only for ordinary one-query decode.
+        # Live lengths, wider groups and non-causal queries use the device
+        # kernel and need neither a dummy FIA workspace nor Host task updates.
+        if (
+            self._actual_seq_q[-1] != len(self._actual_seq_q)
+            or not self.causal
+            or not getattr(self._metadata, "is_causal", True)
+        ):
+            self._paged_graph_state = None
+            return
+        super()._prepare_paged_graph(workspace_kv_length=workspace_kv_length)
 
     def _allocate_graph_workspace(
         self, graph_batch_size: int, block_table: torch.Tensor, *, actual_seq_kv: list[int] | torch.Tensor | None = None
@@ -149,7 +176,7 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
                 num_heads=self.num_heads,
                 num_key_value_heads=self.num_kv_heads,
                 scale=self.scale,
-                **self._fia_visibility.packed(causal=True),
+                **self._fia_visibility.packed(causal=self._causal),
                 actual_seq_lengths=ends,
                 actual_seq_lengths_kv=ends,
                 softmax_lse_flag=self._prefix_rows is not None,
@@ -214,6 +241,32 @@ class NpuInt8AttentionBackend(NpuPagedAttentionBackend):
     def _decode_stored(
         self, query: torch.Tensor, cache: LayerCache, key_pages: torch.Tensor, value_pages: torch.Tensor
     ) -> torch.Tensor:
+        metadata = self._metadata
+        assert metadata is not None
+        prepared = getattr(metadata, "prepared_attention_state", None)
+        live_lengths = getattr(prepared, "device_kv_lengths", None)
+        if (
+            live_lengths is not None
+            or query.size(0) != len(self._actual_seq_kv)
+            or not self._causal
+            or self._query_ends is not None
+        ):
+            # The accepted length can shrink after Host preparation. Every
+            # query reads the live bound, so rejected bytes and scales remain
+            # unreachable until the writer replaces them together.
+            output, _ = int8_paged_attention(
+                query,
+                key_pages,
+                value_pages,
+                cache.key_scale,
+                cache.value_scale,
+                self._block_table_i32,
+                metadata.kv_seq_lens if live_lengths is None else live_lengths,
+                self.scale,
+                causal=self._causal,
+                query_ends=self._query_ends,
+            )
+            return output.flatten(1)
         query = query.unsqueeze(2)
         options = self._fia_options(cache)
         context = get_forward_context_or_none()

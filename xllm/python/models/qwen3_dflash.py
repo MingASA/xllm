@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from xllm_kernel.ops.kv_cache import reshape_paged_cache
+from xllm_kernel.ops.kv_cache import reshape_paged_cache, write_int8_kv
 
 from xllm.python import distributed
 from xllm.python.layers import ColumnParallelLinear, HiddenParallelEmbedding, RMSNorm
@@ -250,19 +250,32 @@ class DFlashQwen3Model(Qwen3Model):
         rotated = torch.cat((-second, first), dim=-1)
         all_keys = (flat_keys * cos + rotated * sin).view_as(keys)
         del keys, flat_keys, repeated_positions, cos_sin, cos_half, sin_half, cos, sin, first, second, rotated
-        all_values = all_kv[1].contiguous()
+        all_values = all_kv[1]
+        if kv_caches[0].key_scale is None:
+            all_values = all_values.contiguous()
 
         for layer_id, cache in enumerate(kv_caches):
             key_cache, value_cache = cache.key, cache.value
             if key_cache is None or value_cache is None:
                 raise RuntimeError(f"draft KV cache is missing for layer {layer_id}")
-            reshape_paged_cache(
-                cache_slots,
-                all_keys[layer_id].contiguous(),
-                all_values[layer_id],
-                key_cache,
-                value_cache,
-            )
+            if cache.key_scale is not None:
+                write_int8_kv(
+                    all_keys[layer_id],
+                    all_values[layer_id],
+                    cache_slots,
+                    key_cache.transpose(1, 2),
+                    value_cache.transpose(1, 2),
+                    cache.key_scale,
+                    cache.value_scale,
+                )
+            else:
+                reshape_paged_cache(
+                    cache_slots,
+                    all_keys[layer_id].contiguous(),
+                    all_values[layer_id],
+                    key_cache,
+                    value_cache,
+                )
             if layer_synchronizer is not None and layer_synchronizer.record_event(layer_id) is False:
                 return None
         return projected_hidden
