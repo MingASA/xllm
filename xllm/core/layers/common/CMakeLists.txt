@@ -27,13 +27,11 @@ cc_library(
     attention_metadata_builder.h
     kv_shard_batch_metadata.h
     dcp_attention_merge.h
-    expanded_decode_metadata_builder.h
     dsa_metadata.h
     dsa_metadata_builder.h
     dsa_topk_share_plan.h
     dp_utils.h
     add_matmul.h
-    dflash2_grouped_conv.h
     moe_fused_topk.h
   SRCS
     oxygen_vision_attention.cpp
@@ -58,11 +56,9 @@ cc_library(
     attention_metadata_builder.cpp
     kv_shard_batch_metadata.cpp
     dcp_attention_merge.cpp
-    expanded_decode_metadata_builder.cpp
     dsa_metadata_builder.cpp
     dp_utils.cpp
     add_matmul.cpp
-    dflash2_grouped_conv.cpp
     moe_fused_topk.cpp
   DEPS
     :util

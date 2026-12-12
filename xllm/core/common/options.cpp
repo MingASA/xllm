@@ -54,17 +54,6 @@ void Options::resolve_prefill_options() {
   }
 }
 
-void Options::validate(std::string_view model_type,
-                       std::string_view model_impl) {
-  const auto& execution = ExecutionConfig::get_instance();
-  if (execution.enable_attn_dp_weight_sharding() &&
-      ModelConfig::is_python_model_impl(model_impl)) {
-    CHECK(is_glm5_2_family(model_type))
-        << "--enable_attn_dp_weight_sharding only supports Python GLM MLA "
-           "models";
-  }
-}
-
 void Options::validate() const {
   CHECK(!enable_graph() || !enable_torch_compile())
       << "enable_graph and enable_torch_compile cannot be enabled together";
@@ -108,8 +97,10 @@ void Options::validate() const {
 
 void Options::validate(std::string_view model_type) const {
   const auto& model_impl = ModelConfig::get_instance().model_impl();
-  validate(model_type, model_impl);
   const bool is_python = ModelConfig::is_python_model_impl(model_impl);
+  CHECK(!is_python || !enable_attn_dp_weight_sharding() ||
+        is_glm5_2_family(model_type))
+      << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
   if (is_python) {
     ExecutionConfig::validate_python_graph_model(model_type,
                                                  layerwise_split_size(),
@@ -160,17 +151,6 @@ void Options::validate(std::string_view model_type) const {
   }
   const auto& algorithm = speculative_algorithm();
   if (num_speculative_tokens() > 0) {
-#if defined(USE_NPU)
-    if (SpeculativeConfig::is_eagle_family(algorithm)) {
-      CHECK(npu_kernel_backend() == "TORCH" ||
-            SpeculativeConfig::classify_target_spec_verify_mode(
-                model_type, is_python) != TargetVerifyMode::EXPANDED_VERIFY)
-          << "Expanded speculative verification requires the NPU Torch "
-             "backend, "
-          << "model_type=" << model_type
-          << ", backend=" << npu_kernel_backend();
-    }
-#endif
     if (is_python && (model_type == "qwen3_5" ||
                       model_type.starts_with(/*prefix=*/"qwen3_5_"))) {
       bool supported = false;
@@ -292,6 +272,7 @@ std::string Options::to_string() const {
      << ", enable_graph: " << enable_graph()
      << ", enable_torch_compile: " << enable_torch_compile()
      << ", enable_dsa_multi_stream: " << enable_dsa_multi_stream()
+     << ", enable_attn_dp_weight_sharding: " << enable_attn_dp_weight_sharding()
      << ", disable_graph_warmup: " << disable_graph_warmup()
      << ", enable_fia_decode: " << enable_fia_decode()
      << ", enable_graph_vmm_pool: " << enable_graph_vmm_pool()

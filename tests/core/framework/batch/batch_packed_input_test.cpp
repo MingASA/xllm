@@ -782,7 +782,7 @@ TEST(BatchPackedInputTest, NativeDomainsRejectUnsupportedPackedSchemas) {
 
   for (const auto& packed_input : packed_inputs) {
     ASSERT_GE(packed_input.payload().size(), 40u);
-    for (int32_t version : {0, 2, 4, 6, 127}) {
+    for (int32_t version : {0, 2, 4, 6, 16, 127}) {
       SCOPED_TRACE(version);
       std::string payload = packed_input.payload();
       payload[8] = static_cast<char>(version);
@@ -1166,13 +1166,6 @@ TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
   params.embedding.mtp_bootstrap_embeddings = values;
   params.embedding.extra_token_ids = {3};
   params.embedding.mtp_bootstrap_row_idxes = {4};
-  params.graph.expanded_kv_seq_lens = values;
-  params.graph.expanded_block_tables = values;
-  params.graph.expanded_paged_kv_indptr = values;
-  params.graph.expanded_paged_kv_indices = values;
-  params.graph.expanded_paged_kv_last_page_len = values;
-  params.graph.expanded_tiling_data = values;
-  params.graph.expanded_kv_seq_lens_vec = {5};
   params.graph.input_tokens_override = values;
   params.multi_block_tables = {values};
   params.num_accepted_tokens = values;
@@ -1184,12 +1177,6 @@ TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
 
   const std::vector<torch::Tensor> transferred_tensors = {
       converted.embedding.mtp_bootstrap_embeddings,
-      converted.graph.expanded_kv_seq_lens,
-      converted.graph.expanded_block_tables,
-      converted.graph.expanded_paged_kv_indptr,
-      converted.graph.expanded_paged_kv_indices,
-      converted.graph.expanded_paged_kv_last_page_len,
-      converted.graph.expanded_tiling_data,
       converted.graph.input_tokens_override,
       converted.num_accepted_tokens};
   for (const auto& tensor : transferred_tensors) {
@@ -1207,8 +1194,6 @@ TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {
   ASSERT_EQ(converted.multi_block_tables.size(), 1u);
   EXPECT_TRUE(converted.multi_block_tables[0].device().is_cpu());
   EXPECT_TRUE(torch::equal(converted.multi_block_tables[0], values));
-  converted.graph.expanded_kv_seq_lens_vec[0] = 9;
-  EXPECT_EQ(params.graph.expanded_kv_seq_lens_vec, (std::vector<int32_t>{5}));
   EXPECT_TRUE(params.num_accepted_tokens.device().is_cpu());
   EXPECT_TRUE(params.mtp_topk_state->device().is_cpu());
 }
@@ -1339,12 +1324,6 @@ TEST(BatchPackedInputTest,
   params.seconds = 7;
   params.boundary_ratio = 0.8f;
   params.flow_shift = 1.25f;
-  params.max_new_tokens = 96;
-  params.diffusion_steps = 12;
-  params.temperature = 0.6f;
-  params.top_k = 32;
-  params.top_p = 0.85f;
-  params.repetition_penalty = 1.2f;
 
   proto::PackedForwardInput packed_input;
   ASSERT_TRUE(dit_input.to_packed_proto(&packed_input));

@@ -12,11 +12,11 @@ text-to-video-and-audio (T2VA) when no image conditions are supplied.
 ## Environment
 
 Prepare the xLLM [Ascend NPU development environment](/en/hardware/ascend_npu/),
-then build from the xLLM repository root:
+then build and install from the xLLM repository root:
 
 ```bash
 git submodule update --init --recursive
-python setup.py build --device npu
+python setup.py install --device npu
 ```
 
 Before starting the service, load the Ascend environment and dependency library
@@ -66,16 +66,15 @@ from another model, or mismatched tags are not valid substitutes.
 
 ## Start the service
 
-Start on four available NPUs. Set `XLLM_BINARY` to the built xLLM executable:
+Start the installed xLLM server on four available NPUs:
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export MODEL_PATH=/path/to/MiniMax-H3
-export XLLM_BINARY=/path/to/xllm
 export OMP_NUM_THREADS=8
 export HCCL_BUFFSIZE=256
 
-python -m xllm.launch_server serve --binary-path="$XLLM_BINARY" \
+xllm serve \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
   --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=4 \
   --text_encoder_tp_size=1 --dit_h3_task_type=fl2va \
@@ -96,7 +95,7 @@ following arguments:
 not contribute to the `TP * SP * CFG * DP` product. It must be positive and
 divide `--nnodes`. The layouts above distribute spatial video tiles across
 all NPUs for decoding, then gather and stitch the results. This setting does
-not parallelize audio VAE decoding. The VAE remains in FP32. Each
+not parallelize audio VAE decoding. This example uses FP32 video decoding. Each
 participating NPU loads the complete video VAE weights and
 holds the gathered tiles; allow device memory for these weights and decode
 intermediates before enabling this configuration.
@@ -133,6 +132,15 @@ Attention from the matching xllm-kernel package.
 | Eight | `2` | `4` | `8` |
 | Eight | `4` | `2` | `8` |
 | Eight | `8` | `1` | `8` |
+
+For the four-NPU Python eager layout on Ascend 910B, set
+`--tp_size=4 --sp_size=1 --vae_size=4` and export `HCCL_DETERMINISTIC=true`
+before starting the workers. With the standard MiniMax-H3 checkpoint and
+Triton-Ascend and the TorchNPU fused collectives available, xLLM distributes
+the feed-forward work by token when the padded sequence has 8,192 to 65,536
+rows. xLLM handles padding internally. Video VAE decoding defaults to FP32.
+To use FP16 video decoding, set `--dit_minimax_h3_video_vae_fp16=true` and
+keep `--dit_minimax_h3_vae_decoder_partition=false`.
 
 TP1 keeps the full Transformer on each NPU. Its standard BF16 weights alone
 occupy about 61.7 GiB; allow additional HBM for the VAE and activations.

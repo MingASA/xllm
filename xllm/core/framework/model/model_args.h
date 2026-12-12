@@ -246,7 +246,6 @@ class ModelArchitectureArgs final {
   PROPERTY(int64_t, n_layers) = 0;
   PROPERTY(int64_t, n_encoder_layers) = 0;
   PROPERTY(int64_t, max_position_embeddings) = 0;
-  PROPERTY(int64_t, block_size) = 0;
   PROPERTY(bool, use_absolute_position_embedding) = false;
   PROPERTY(float, initializer_range) = 0.02f;
   PROPERTY(float, rms_norm_eps) = 0.0f;
@@ -472,28 +471,6 @@ class ImageVideoArgs final {
   PROPERTY(int64_t, mm_pad_token_id) = 0;
 };
 
-// Audio encoder and CTC configuration used by multimodal models.
-class AudioArgs final {
- public:
-  REFLECT_PROPERTIES(AudioArgs);
-
-  PROPERTY(int64_t, mm_audio_sampling_rate) = 16000;
-  PROPERTY(int64_t, mm_audio_num_mel_bins) = 80;
-  PROPERTY(int64_t, mm_audio_frame_length) = 400;
-  PROPERTY(int64_t, mm_audio_frame_shift) = 160;
-  PROPERTY(int64_t, mm_audio_max_frames) = 3000;
-  PROPERTY(int64_t, mm_audio_downsample_rate) = 2;
-  PROPERTY(std::vector<double>, mm_audio_cmvn_means) = {};
-  PROPERTY(std::vector<double>, mm_audio_cmvn_inverse_std) = {};
-  PROPERTY(int64_t, mm_audio_idim) = 80;
-  PROPERTY(int64_t, mm_audio_d_model) = 1280;
-  PROPERTY(int64_t, mm_audio_n_layers) = 16;
-  PROPERTY(int64_t, mm_audio_n_head) = 20;
-  PROPERTY(int64_t, mm_audio_kernel_size) = 33;
-  PROPERTY(int64_t, mm_audio_pe_maxlen) = 5000;
-  PROPERTY(int64_t, mm_audio_ctc_pad_token_id) = 151643;
-};
-
 // VAE architecture and codec-specific configuration.
 class VaeArgs final {
  public:
@@ -518,18 +495,7 @@ class VaeArgs final {
   PROPERTY(float, batch_norm_eps) = 1e-4f;
   PROPERTY(float, batch_norm_momentum) = 0.1f;
   PROPERTY(std::vector<int64_t>, ae_patch_size) = {};
-  PROPERTY(int64_t, vae_dim) = 0;
-  PROPERTY(int64_t, vae_num_heads) = 0;
-  PROPERTY(int64_t, encoder_num_blocks) = 0;
   PROPERTY(int64_t, decoder_num_blocks) = 0;
-  PROPERTY(int64_t, shared_heads_kv) = 0;
-  PROPERTY(int64_t, vae_rope_theta) = 0;
-  PROPERTY(int64_t, vae_block_size) = 0;
-  PROPERTY(int64_t, vae_patch_size) = 0;
-  PROPERTY(bool, encoder_last_ln) = true;
-  PROPERTY(float, shifting_factor) = 0.0f;
-  PROPERTY(float, scaling_factor) = 0.0f;
-  PROPERTY(bool, use_variation) = true;
   PROPERTY(int64_t, base_dim) = 0;
   PROPERTY(int64_t, z_dim) = 0;
   PROPERTY(std::vector<int64_t>, dim_mult) = {};
@@ -591,23 +557,12 @@ class DitArgs final {
   PROPERTY(int64_t, rope_freq_dim) = 0;
   PROPERTY(float, qk_norm_eps) = 1e-5f;
   PROPERTY(float, final_norm_eps) = 1e-5f;
-  PROPERTY(int64_t, txt_dim) = 0;
-  PROPERTY(int64_t, txt_in_channels) = 0;
-  PROPERTY(int64_t, txt_out_channels) = 0;
-  PROPERTY(int64_t, emb_dim) = 0;
-  PROPERTY(int64_t, heads) = 0;
-  PROPERTY(int64_t, rope_dim) = 0;
-  PROPERTY(int64_t, expand_ratio) = 0;
   PROPERTY(int64_t, latent_dim) = 0;
-  PROPERTY(bool, qk_bias) = false;
   PROPERTY(float, norm_eps) = 1e-5f;
   PROPERTY(bool, zero_cond_t) = false;
   PROPERTY(bool, use_additional_t_cond) = false;
   PROPERTY(bool, use_layer3d_rope) = false;
-  PROPERTY(double, mlp_width_ratio) = 4.0;
   PROPERTY(int64_t, text_dim) = 4096;
-  PROPERTY(std::vector<int64_t>, rope_dim_list) = { 16, 56, 56 };
-  PROPERTY(int64_t, rope_theta_dit) = 10000;
 };
 
 // T5 encoder architecture and relative-position configuration.
@@ -679,7 +634,6 @@ struct ModelArgs {
   FORWARD_PROPERTY(int64_t, n_layers, model_architecture_args);
   FORWARD_PROPERTY(int64_t, n_encoder_layers, model_architecture_args);
   FORWARD_PROPERTY(int64_t, max_position_embeddings, model_architecture_args);
-  FORWARD_PROPERTY(int64_t, block_size, model_architecture_args);
   FORWARD_PROPERTY(bool,
                    use_absolute_position_embedding,
                    model_architecture_args);
@@ -1036,24 +990,6 @@ struct ModelArgs {
   FORWARD_PROPERTY(int64_t, mm_image_token_index, image_video_args);
   FORWARD_PROPERTY(int64_t, mm_pad_token_id, image_video_args);
 
-  PROPERTY(AudioArgs, audio_args);
-
-  FORWARD_PROPERTY(int64_t, mm_audio_sampling_rate, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_num_mel_bins, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_frame_length, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_frame_shift, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_max_frames, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_downsample_rate, audio_args);
-  FORWARD_PROPERTY(std::vector<double>, mm_audio_cmvn_means, audio_args);
-  FORWARD_PROPERTY(std::vector<double>, mm_audio_cmvn_inverse_std, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_idim, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_d_model, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_n_layers, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_n_head, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_kernel_size, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_pe_maxlen, audio_args);
-  FORWARD_PROPERTY(int64_t, mm_audio_ctc_pad_token_id, audio_args);
-
   PROPERTY(SlidingWindowArgs, sliding_window_args);
 
   FORWARD_PROPERTY(int32_t, sliding_window, sliding_window_args);
@@ -1087,18 +1023,7 @@ struct ModelArgs {
   FORWARD_PROPERTY(float, batch_norm_eps, vae_args);
   FORWARD_PROPERTY(float, batch_norm_momentum, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, ae_patch_size, vae_args);
-  FORWARD_PROPERTY(int64_t, vae_dim, vae_args);
-  FORWARD_PROPERTY(int64_t, vae_num_heads, vae_args);
-  FORWARD_PROPERTY(int64_t, encoder_num_blocks, vae_args);
   FORWARD_PROPERTY(int64_t, decoder_num_blocks, vae_args);
-  FORWARD_PROPERTY(int64_t, shared_heads_kv, vae_args);
-  FORWARD_PROPERTY(int64_t, vae_rope_theta, vae_args);
-  FORWARD_PROPERTY(int64_t, vae_block_size, vae_args);
-  FORWARD_PROPERTY(int64_t, vae_patch_size, vae_args);
-  FORWARD_PROPERTY(bool, encoder_last_ln, vae_args);
-  FORWARD_PROPERTY(float, shifting_factor, vae_args);
-  FORWARD_PROPERTY(float, scaling_factor, vae_args);
-  FORWARD_PROPERTY(bool, use_variation, vae_args);
   FORWARD_PROPERTY(int64_t, base_dim, vae_args);
   FORWARD_PROPERTY(int64_t, z_dim, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, dim_mult, vae_args);
@@ -1156,23 +1081,12 @@ struct ModelArgs {
   FORWARD_PROPERTY(int64_t, rope_freq_dim, dit_args);
   FORWARD_PROPERTY(float, qk_norm_eps, dit_args);
   FORWARD_PROPERTY(float, final_norm_eps, dit_args);
-  FORWARD_PROPERTY(int64_t, txt_dim, dit_args);
-  FORWARD_PROPERTY(int64_t, txt_in_channels, dit_args);
-  FORWARD_PROPERTY(int64_t, txt_out_channels, dit_args);
-  FORWARD_PROPERTY(int64_t, emb_dim, dit_args);
-  FORWARD_PROPERTY(int64_t, heads, dit_args);
-  FORWARD_PROPERTY(int64_t, rope_dim, dit_args);
-  FORWARD_PROPERTY(int64_t, expand_ratio, dit_args);
   FORWARD_PROPERTY(int64_t, latent_dim, dit_args);
-  FORWARD_PROPERTY(bool, qk_bias, dit_args);
   FORWARD_PROPERTY(float, norm_eps, dit_args);
   FORWARD_PROPERTY(bool, zero_cond_t, dit_args);
   FORWARD_PROPERTY(bool, use_additional_t_cond, dit_args);
   FORWARD_PROPERTY(bool, use_layer3d_rope, dit_args);
-  FORWARD_PROPERTY(double, mlp_width_ratio, dit_args);
   FORWARD_PROPERTY(int64_t, text_dim, dit_args);
-  FORWARD_PROPERTY(std::vector<int64_t>, rope_dim_list, dit_args);
-  FORWARD_PROPERTY(int64_t, rope_theta_dit, dit_args);
 
   PROPERTY(T5Args, t5_args);
 
