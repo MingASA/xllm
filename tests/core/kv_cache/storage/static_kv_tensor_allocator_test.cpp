@@ -662,6 +662,22 @@ TEST(StaticKVTensorAllocatorTest, Int8LeasesClearTargetAndDraftScalesTogether) {
   arena->begin_layer(spec.linear_layer_ids.front());
   const auto conv = arena->allocate(
       KVCacheTensorRole::CONV, {slots, 4}, torch::kBFloat16, torch::kCPU);
+  const auto ssm =
+      arena->allocate(KVCacheTensorRole::SSM,
+                      {slots * static_cast<int64_t>(spec.checkpoint_stride), 8},
+                      torch::kFloat32,
+                      torch::kCPU);
+  for (const auto& view : views) {
+    EXPECT_TRUE(view[layout.scratch_full_page()].eq(0).all().item<bool>());
+    view[layout.scratch_full_page()].fill_(7);
+  }
+  // Graph padding can write to row zero through any of these aliases.
+  conv[0].fill_(std::numeric_limits<float>::quiet_NaN());
+  ssm.narrow(0, 0, spec.checkpoint_stride)
+      .fill_(std::numeric_limits<float>::quiet_NaN());
+  for (const auto& view : views) {
+    EXPECT_TRUE(view[pool.full_read_padding_page()].eq(0).all().item<bool>());
+  }
   EXPECT_TRUE(conv.is_alias_of(views.front()));
   EXPECT_FALSE(conv.is_alias_of(views.back()));
   EXPECT_EQ(conv.storage().nbytes() + views.back().storage().nbytes(),
