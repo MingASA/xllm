@@ -188,9 +188,7 @@ def test_mtp_forward_uses_dummy_flag_from_graph_metadata() -> None:
     model.compress_rotary = model.rotary
     metadata = StaticGraphAttentionMetadata(
         slot_mapping=torch.zeros(1, dtype=torch.int32),
-        paged_kv_indptr=torch.zeros(2, dtype=torch.int32),
-        paged_kv_indices=torch.zeros(1, dtype=torch.int32),
-        paged_kv_last_page_len=torch.ones(1, dtype=torch.int32),
+        num_requests=1,
         is_dummy=True,
     )
     backend = SimpleNamespace(
