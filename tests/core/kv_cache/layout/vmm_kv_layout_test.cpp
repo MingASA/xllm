@@ -100,6 +100,32 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
 }
 
 #if defined(USE_NPU)
+TEST(VmmKVLayoutTest, CountsInt8DataAndScalePagesAcrossDraftGroups) {
+  ModelArgs args;
+  args.n_layers(2).head_dim(128).n_heads(16).n_kv_heads(4);
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  options.kv_cache_dtype = "int8";
+  KVCacheCapacity capacity;
+  capacity.n_blocks(2048).block_size(128).n_layers(2);
+  capacity.model_layout(std::make_shared<const ModelCacheLayout>(args, options))
+      .scale_slot_size(2 * 4 * sizeof(float));
+  VmmKVLayout layout(capacity);
+  // 1024 blocks per group, 32 physical pages per data tensor and 1 per scale.
+  EXPECT_EQ(layout.physical_pages(kPageSize), 132U);
+  EXPECT_EQ(layout.block_capacity(131, kPageSize), 0U);
+  EXPECT_EQ(layout.block_capacity(132, kPageSize), 1024U);
+  args.n_layers(1).n_kv_heads(2);
+  capacity.n_layers(1)
+      .model_layout(std::make_shared<const ModelCacheLayout>(args, options))
+      .scale_slot_size(2 * 2 * sizeof(float));
+  layout.append(VmmKVLayout(capacity));
+  EXPECT_EQ(layout.physical_pages(kPageSize), 330U);
+  EXPECT_EQ(layout.block_capacity(329, kPageSize), 0U);
+  EXPECT_EQ(layout.block_capacity(330, kPageSize), 2048U);
+  layout.validate_pd_page_size(kPageSize);
+}
+
 TEST(VmmKVLayoutTest, SparseIndexerOwnershipChangesPagesWithoutChangingBlocks) {
   ModelArgs args;
   args.model_type("glm_moe_dsa")

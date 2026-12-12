@@ -193,6 +193,37 @@ std::vector<torch::Tensor> VmmKVRegions::create_tensors(
   return tensors;
 }
 
+std::pair<std::vector<torch::Tensor>, std::vector<torch::Tensor>>
+VmmKVRegions::create_scale_tensors(const std::vector<int64_t>& dims,
+                                   const torch::Device& device) {
+  CHECK(!k_regions_.empty() && k_regions_.size() == v_regions_.size());
+  CHECK_EQ(k_block_bytes_, v_block_bytes_);
+  CHECK(index_regions_.empty());
+  std::vector<bool> owned;
+  owned.reserve(k_regions_.size());
+  for (size_t layer = 0; layer < k_regions_.size(); ++layer) {
+    CHECK_EQ(k_regions_[layer] != nullptr, v_regions_[layer] != nullptr);
+    owned.emplace_back(k_regions_[layer] != nullptr);
+  }
+  scale_block_bytes_ = VmmKVPageLayout::tensor_block_bytes(dims, sizeof(float));
+  return {create_tensors(dims,
+                         torch::kFloat32,
+                         num_layers_,
+                         device,
+                         page_size_,
+                         /*name=*/"KEY_SCALE",
+                         k_scale_regions_,
+                         owned),
+          create_tensors(dims,
+                         torch::kFloat32,
+                         num_layers_,
+                         device,
+                         page_size_,
+                         /*name=*/"VALUE_SCALE",
+                         v_scale_regions_,
+                         owned)};
+}
+
 size_t VmmKVRegions::mapping_block_bytes() const {
   if (k_regions_.empty() || v_regions_.empty()) {
     return 0;
@@ -209,6 +240,7 @@ size_t VmmKVRegions::mapping_block_bytes() const {
   include_role(k_regions_, k_block_bytes_);
   include_role(v_regions_, v_block_bytes_);
   include_role(index_regions_, index_block_bytes_);
+  include_role(k_scale_regions_, scale_block_bytes_);
   return common_bytes;
 }
 
@@ -251,6 +283,8 @@ bool VmmKVRegions::collect_page_targets(
   count_role_pages(k_regions_, k_block_bytes_);
   count_role_pages(v_regions_, v_block_bytes_);
   count_role_pages(index_regions_, index_block_bytes_);
+  count_role_pages(k_scale_regions_, scale_block_bytes_);
+  count_role_pages(v_scale_regions_, scale_block_bytes_);
   targets.reserve(targets.size() + offsets.size() * pages_per_offset);
 
   const auto append_role = [&offsets, &targets, this, common_block_bytes](
@@ -286,7 +320,9 @@ bool VmmKVRegions::collect_page_targets(
   };
   return append_role(k_regions_, k_block_bytes_) &&
          append_role(v_regions_, v_block_bytes_) &&
-         append_role(index_regions_, index_block_bytes_);
+         append_role(index_regions_, index_block_bytes_) &&
+         append_role(k_scale_regions_, scale_block_bytes_) &&
+         append_role(v_scale_regions_, scale_block_bytes_);
 }
 
 bool VmmKVRegions::can_prepare_mapping(
@@ -356,6 +392,19 @@ VmmKVRegions::get_global_offsets_for_block(int64_t layer_id,
       return std::nullopt;
     }
   }
+  if (!k_scale_regions_.empty()) {
+    offsets.k_scale_offset =
+        get_role_block_global_offset(*k_scale_regions_[layer_id],
+                                     static_cast<size_t>(block_id),
+                                     scale_block_bytes_);
+    offsets.v_scale_offset =
+        get_role_block_global_offset(*v_scale_regions_[layer_id],
+                                     static_cast<size_t>(block_id),
+                                     scale_block_bytes_);
+    if (!offsets.k_scale_offset || !offsets.v_scale_offset) {
+      return std::nullopt;
+    }
+  }
   return offsets;
 }
 
@@ -377,9 +426,10 @@ std::pair<uint64_t, uint64_t> VmmKVRegions::get_global_offsets_for_block(
       index_regions_.begin(), index_regions_.end(), [](const auto& region) {
         return region != nullptr;
       });
-  if (k_block_bytes_ != v_block_bytes_ || has_index_regions) {
+  if (k_block_bytes_ != v_block_bytes_ || has_index_regions ||
+      !k_scale_regions_.empty()) {
     LOG(ERROR) << "Virtual memory KV transfer requires equal key and value "
-                  "block sizes without INDEX cache";
+                  "block sizes without INDEX or scale tensors";
     return {kInvalidOffset, kInvalidOffset};
   }
 

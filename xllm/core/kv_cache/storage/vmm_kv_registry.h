@@ -56,6 +56,10 @@ class VmmKVRegistry final {
       int64_t num_layers,
       const std::vector<bool>& layer_owned = {});
 
+  std::pair<std::vector<torch::Tensor>, std::vector<torch::Tensor>>
+  create_scale_tensors(const std::string& model_id,
+                       const std::vector<int64_t>& dims);
+
   // Bind before mapping any member. All members share logical block IDs and
   // are mapped in one physical-page reservation; transfer queries remain local
   // to each member. The group ID must also be one of its members.

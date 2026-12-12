@@ -25,11 +25,20 @@ namespace xllm {
 
 VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
   const ModelCacheLayout& model_layout = *capacity.model_layout();
-  const torch::ScalarType dtype = model_layout.dtype();
+  const bool separate_scales = model_layout.scale_slot_size() != 0;
+  const torch::ScalarType dtype =
+      separate_scales ? torch::kInt8 : model_layout.dtype();
   const KVCacheShape shape(capacity, model_layout);
   CHECK(shape.has_value_cache_shape());
-  CHECK_EQ(capacity.scale_slot_size(), 0)
+  CHECK_EQ(capacity.scale_slot_size(), model_layout.scale_slot_size());
+#if defined(USE_NPU)
+  CHECK(!separate_scales ||
+        (!model_layout.enable_mla() && !shape.has_index_cache_shape() &&
+         shape.key_cache_shape() == shape.value_cache_shape()));
+#else
+  CHECK(!separate_scales)
       << "Virtual memory does not support quantized KV cache";
+#endif
   CHECK(!capacity.enable_mla_kv_cache_quant());
   CHECK(!shape.has_grouped_cache_layout());
   CHECK(!capacity.enable_indexer_cache_quant() &&
@@ -46,13 +55,22 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
   CHECK_GT(full_attention_layers, 0)
       << "Virtual memory requires at least one full-attention layer";
   const size_t element_size = torch::elementSize(dtype);
-  tensor_block_bytes_.reserve(3);
-  tensor_counts_.reserve(3);
+  tensor_block_bytes_.reserve(separate_scales ? 4 : 3);
+  tensor_counts_.reserve(separate_scales ? 4 : 3);
   tensor_block_bytes_.emplace_back(VmmKVPageLayout::tensor_block_bytes(
       shape.key_cache_shape(), element_size));
   tensor_block_bytes_.emplace_back(VmmKVPageLayout::tensor_block_bytes(
       shape.value_cache_shape(), element_size));
   tensor_counts_.assign(2, full_attention_layers);
+  if (separate_scales) {
+    // The two scale planes share the block IDs of K and V. Using their
+    // actual widths keeps the logical page geometry in sync with the mapper.
+    const size_t scale_bytes =
+        static_cast<size_t>(model_layout.scale_slot_size() / 2) *
+        static_cast<size_t>(model_layout.block_size());
+    tensor_block_bytes_.insert(tensor_block_bytes_.end(), 2, scale_bytes);
+    tensor_counts_.insert(tensor_counts_.end(), 2, full_attention_layers);
+  }
   if (shape.has_index_cache_shape()) {
     CHECK_EQ(dtype, torch::kBFloat16)
         << "Virtual memory indexer cache requires BF16";

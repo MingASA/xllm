@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -61,15 +62,7 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
                          const std::vector<int64_t>& shape,
                          torch::ScalarType dtype,
                          const torch::Device& device) override {
-    CHECK(role == KVCacheTensorRole::KEY || role == KVCacheTensorRole::VALUE ||
-          role == KVCacheTensorRole::INDEX)
-        << "Virtual memory KV cache supports only KEY, VALUE and INDEX tensors";
-    auto& tensors = role == KVCacheTensorRole::KEY     ? k_tensors_
-                    : role == KVCacheTensorRole::VALUE ? v_tensors_
-                                                       : index_tensors_;
-    size_t& layer_id = role == KVCacheTensorRole::KEY     ? next_k_layer_
-                       : role == KVCacheTensorRole::VALUE ? next_v_layer_
-                                                          : next_index_layer_;
+    auto& [tensors, layer_id] = layers_[role];
     if (tensors.empty()) {
       if (role == KVCacheTensorRole::KEY) {
         tensors = registry_.create_k_tensors(
@@ -77,9 +70,16 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
       } else if (role == KVCacheTensorRole::VALUE) {
         tensors = registry_.create_v_tensors(
             model_id_, shape, dtype, num_layers_, kv_layer_owned_);
-      } else {
+      } else if (role == KVCacheTensorRole::INDEX) {
         tensors = registry_.create_index_tensors(
             model_id_, shape, dtype, num_layers_, index_layer_owned_);
+      } else {
+        CHECK(role == KVCacheTensorRole::KEY_SCALE ||
+              role == KVCacheTensorRole::VALUE_SCALE);
+        auto scales = registry_.create_scale_tensors(model_id_, shape);
+        layers_[KVCacheTensorRole::KEY_SCALE].tensors = std::move(scales.first);
+        layers_[KVCacheTensorRole::VALUE_SCALE].tensors =
+            std::move(scales.second);
       }
     }
     while (layer_id < tensors.size() && !tensors[layer_id].defined()) {
@@ -100,12 +100,11 @@ class VmmKVTensorAllocator final : public KVTensorAllocator {
   int64_t num_layers_;
   std::vector<bool> index_layer_owned_;
   std::vector<bool> kv_layer_owned_;
-  size_t next_k_layer_ = 0;
-  size_t next_v_layer_ = 0;
-  size_t next_index_layer_ = 0;
-  std::vector<torch::Tensor> k_tensors_;
-  std::vector<torch::Tensor> v_tensors_;
-  std::vector<torch::Tensor> index_tensors_;
+  struct LayerTensors {
+    std::vector<torch::Tensor> tensors;
+    size_t next_layer = 0;
+  };
+  std::unordered_map<KVCacheTensorRole::Value, LayerTensors> layers_;
 };
 
 }  // namespace

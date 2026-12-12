@@ -74,6 +74,15 @@ std::vector<torch::Tensor> VmmKVRegistry::create_index_tensors(
       dims, dtype, num_layers, device_, page_size_, layer_owned);
 }
 
+std::pair<std::vector<torch::Tensor>, std::vector<torch::Tensor>>
+VmmKVRegistry::create_scale_tensors(const std::string& model_id,
+                                    const std::vector<int64_t>& dims) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  CHECK(!mapping_started_.contains(model_id));
+  CHECK(regions_.contains(model_id)) << "Allocate K and V before their scales";
+  return regions_.at(model_id).create_scale_tensors(dims, device_);
+}
+
 bool VmmKVRegistry::bind_mapping_group(const std::string& group_id,
                                        std::vector<std::string> member_ids) {
   std::lock_guard<std::mutex> lock(mutex_);

@@ -102,6 +102,10 @@ class VmmKVRegions final {
       std::vector<std::unique_ptr<MappedVirtualMemoryRegion>>& regions,
       const std::vector<bool>& layer_owned = {});
 
+  std::pair<std::vector<torch::Tensor>, std::vector<torch::Tensor>>
+  create_scale_tensors(const std::vector<int64_t>& dims,
+                       const torch::Device& device);
+
   bool collect_page_targets(
       const std::vector<offset_t>& offsets,
       size_t common_block_bytes,
@@ -112,6 +116,9 @@ class VmmKVRegions final {
   std::vector<std::unique_ptr<MappedVirtualMemoryRegion>> k_regions_;
   std::vector<std::unique_ptr<MappedVirtualMemoryRegion>> v_regions_;
   std::vector<std::unique_ptr<MappedVirtualMemoryRegion>> index_regions_;
+  std::vector<std::unique_ptr<MappedVirtualMemoryRegion>> k_scale_regions_;
+  std::vector<std::unique_ptr<MappedVirtualMemoryRegion>> v_scale_regions_;
+  size_t scale_block_bytes_ = 0;
   size_t k_block_bytes_ = 0;
   size_t v_block_bytes_ = 0;
   size_t index_block_bytes_ = 0;

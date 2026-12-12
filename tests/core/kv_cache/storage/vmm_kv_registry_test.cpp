@@ -802,6 +802,71 @@ TEST_F(VmmIndexedKVCacheRegistryTest,
   EXPECT_EQ(PhysicalPagePool::get_instance().num_available(), pool_pages());
 }
 
+TEST_F(VmmIndexedKVCacheRegistryTest, Int8ScalePagesMapAndRecycleWithKV) {
+  constexpr int64_t kHeads = 2;
+  constexpr int64_t kDim = 64;
+  constexpr size_t kScaleBytes = kBlockSize * kHeads * sizeof(float);
+  const int64_t blocks = static_cast<int64_t>(page_size_ / kScaleBytes);
+  KVCacheCapacity capacity;
+  capacity.n_blocks(2 * blocks).block_size(kBlockSize);
+  ModelArgs args;
+  args.n_layers(1).n_heads(4).n_kv_heads(kHeads).head_dim(kDim);
+  const KVCacheShape shape(capacity, args, /*world_size=*/1);
+  KVCacheCreateOptions options;
+  options.device(device_)
+      .dtype(torch::kBFloat16)
+      .num_layers(1)
+      .model_id("int8")
+      .enable_vmm_kvcache(true)
+      .enable_kv_cache_quant(true)
+      .tensor_allocator(
+          create_vmm_kv_tensor_allocator(registry_, "int8", /*num_layers=*/1));
+  std::vector<KVCache> caches;
+  allocate_kv_caches(caches, shape, options);
+  const auto& cache = caches.front();
+  ASSERT_TRUE(cache.get_k_cache_scale());
+  ASSERT_TRUE(cache.get_v_cache_scale());
+  const std::vector<torch::Tensor> tensors{cache.get_k_cache(),
+                                           cache.get_v_cache(),
+                                           *cache.get_k_cache_scale(),
+                                           *cache.get_v_cache_scale()};
+  auto& pool = PhysicalPagePool::get_instance();
+  EXPECT_EQ(pool.num_available(), pool_pages());
+  SharedPhysicalPageMapping mapping;
+  mapping.init(device_, pool.get_all_pages(), page_size_);
+  ASSERT_TRUE(registry_.map("int8", {0}));
+  // A second logical group cannot fit. No partially mapped role may remain.
+  EXPECT_EQ(pool.num_available(), pool_pages() - 34);
+  EXPECT_FALSE(registry_.map("int8", {static_cast<offset_t>(page_size_)}));
+  EXPECT_FALSE(registry_.get_global_offsets_for_block("int8", 0, blocks));
+  EXPECT_EQ(pool.num_available(), pool_pages() - 34);
+  const auto offsets =
+      registry_.get_global_offsets_for_block("int8", 0, blocks - 1);
+  ASSERT_TRUE(offsets);
+  ASSERT_TRUE(offsets->k_scale_offset);
+  ASSERT_TRUE(offsets->v_scale_offset);
+  const std::vector<uint64_t> addresses{offsets->k_offset,
+                                        offsets->v_offset,
+                                        *offsets->k_scale_offset,
+                                        *offsets->v_scale_offset};
+  for (size_t role = 0; role < tensors.size(); ++role) {
+    fill_block_pattern(
+        tensors[role], blocks - 1, static_cast<uint8_t>(11 + role));
+  }
+  for (size_t role = 0; role < tensors.size(); ++role) {
+    expect_global_block_pattern(mapping,
+                                addresses[role],
+                                tensors[role],
+                                static_cast<uint8_t>(11 + role));
+  }
+  ASSERT_TRUE(registry_.unmap("int8", {0}));
+  EXPECT_EQ(pool.num_available(), pool_pages());
+  EXPECT_FALSE(registry_.get_global_offsets_for_block("int8", 0, 0));
+  ASSERT_TRUE(registry_.map("int8", {static_cast<offset_t>(page_size_)}));
+  EXPECT_TRUE(registry_.get_global_offsets_for_block("int8", 0, blocks));
+  EXPECT_EQ(cache.get_v_cache_scale()->data_ptr(), tensors.back().data_ptr());
+}
+
 TEST_F(VmmIndexedKVCacheRegistryTest,
        AllocateKVCacheUsesSparseVirtualIndexRegions) {
   ASSERT_EQ(page_size_ % (kBlockSize * kRopeSize * sizeof(uint16_t)), 0);
