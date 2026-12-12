@@ -2693,6 +2693,59 @@ TEST(MooncakeKVTransferDefaultTest, RegistersCompressedIndexAndKpoolTail) {
   }
 }
 
+#if defined(USE_NPU)
+TEST(MooncakeKVTransferDefaultTest, PullUsesRegisteredInt8PagesAndScaleViews) {
+  auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
+      /*listen_port=*/0, torch::Device(torch::kCPU));
+  RecordingMooncakeTransferEngine* observer = engine.get();
+  MooncakeKVTransferDefault transfer(/*device_id=*/0,
+                                     /*listen_port=*/0,
+                                     torch::Device(torch::kCPU),
+                                     /*model_type=*/"qwen3",
+                                     std::move(engine));
+  transfer.addr_ = "int8-local";
+  ModelArgs args;
+  args.model_type("qwen3").n_layers(1).n_heads(4).n_kv_heads(2).head_dim(128);
+  CacheLayoutOptions options;
+  options.block_size = 32;
+  options.kv_cache_dtype = "int8";
+  transfer.configure_cache_layout(
+      make_args(/*rank=*/0, /*world_size=*/1, /*dp_size=*/1),
+      ModelCacheLayout::for_storage(args, options),
+      /*block_token_capacity=*/32,
+      /*is_spec_draft=*/false);
+  auto key = torch::zeros({4, 2, 32, 128}, torch::kInt8);
+  auto value = torch::zeros_like(key);
+  auto ks = torch::zeros({4, 2, 32}, torch::kFloat32);
+  auto vs = torch::zeros_like(ks);
+  std::vector<KVCache> caches;
+  caches.emplace_back(QuantizedKVCacheTensors{
+      KVCacheTensors{key.transpose(1, 2), value.transpose(1, 2)}, ks, vs});
+  transfer.register_kv_cache(caches, KVCacheShape(), torch::kBFloat16);
+  EXPECT_EQ(transfer.local_cache_layout_.layout_family, kHeadMajorInt8Layout);
+  ASSERT_EQ(observer->registered_addrs.size(), 1U);
+  EXPECT_EQ(
+      observer->registered_addrs.front(),
+      (std::vector<void*>{
+          key.data_ptr(), value.data_ptr(), ks.data_ptr(), vs.data_ptr()}));
+  EXPECT_EQ(observer->registered_block_bytes.front(),
+            (std::vector<uint64_t>{8192, 8192, 256, 256}));
+  KVTransferMapping mapping;
+  mapping.group_id = cache_group_id(BlockType::KV);
+  mapping.local_ids = {1, 0};
+  mapping.remote_ids = {2, 3};
+  ASSERT_TRUE(transfer.pull_kv_blocks(/*src_cluster_id=*/1, "peer", {mapping}));
+  ASSERT_EQ(observer->move_calls.size(), 1U);
+  const auto& moves = observer->move_calls.front().mappings;
+  ASSERT_EQ(moves.size(), 4U);
+  for (size_t index = 0; index < moves.size(); ++index) {
+    EXPECT_EQ(moves[index].buf_id, index);
+    EXPECT_EQ(moves[index].local_ids, mapping.local_ids);
+    EXPECT_EQ(moves[index].remote_ids, mapping.remote_ids);
+  }
+}
+#endif
+
 TEST(MooncakeKVTransferDefaultTest, RegistersTp1SpecDraftBesideTp2MainCache) {
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));

@@ -26,6 +26,7 @@ limitations under the License.
 namespace xllm {
 
 inline constexpr uint32_t kCacheLayoutSchemaVersion = 1;
+inline constexpr char kHeadMajorInt8Layout[] = "head_token_dim_int8_f32";
 
 enum class CacheNamespace : int8_t {
   MAIN = 0,

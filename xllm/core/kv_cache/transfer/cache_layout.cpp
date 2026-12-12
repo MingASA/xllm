@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <set>
 #include <string>
@@ -25,6 +26,8 @@ limitations under the License.
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "core/kv_cache/layout/kv_cache_tensor_role.h"
 
 namespace xllm {
 
@@ -181,6 +184,50 @@ Status validate_contiguous_shape(const CacheTensorManifest& tensor) {
   return Status();
 }
 
+// Default PULL uses the registration order as its buffer IDs. Validate the
+// entire page and its two scale buffers before accepting a peer or publishing
+// a local layout. Recurrent layers have independent sequence resources.
+Status validate_head_major_int8(const WorkerCacheLayoutManifest& manifest) {
+  constexpr std::array<int32_t, 4> kRoles = {KVCacheTensorRole::KEY,
+                                             KVCacheTensorRole::VALUE,
+                                             KVCacheTensorRole::KEY_SCALE,
+                                             KVCacheTensorRole::VALUE_SCALE};
+  size_t index = 0;
+  while (index < manifest.tensors.size()) {
+    const CacheTensorManifest& key = manifest.tensors[index];
+    if (key.shard.resource_scope == CacheResourceScope::SEQUENCE) {
+      ++index;
+      continue;
+    }
+    if (manifest.tensors.size() - index < kRoles.size() ||
+        key.shape.size() != 4 ||
+        static_cast<uint64_t>(key.shape[2]) != key.block_token_capacity) {
+      return invalid("incomplete head-major INT8 cache page");
+    }
+    for (size_t offset = 0; offset < kRoles.size(); ++offset) {
+      const CacheTensorManifest& tensor = manifest.tensors[index + offset];
+      const bool scale = offset >= 2;
+      if (tensor.role != kRoles[offset] || tensor.layer_id != key.layer_id ||
+          tensor.cache_namespace != key.cache_namespace ||
+          tensor.group_id != key.group_id ||
+          tensor.shard.resource_scope != CacheResourceScope::BLOCK ||
+          tensor.physical_rows_per_resource != 1 ||
+          tensor.block_token_capacity != key.block_token_capacity ||
+          tensor.explicit_resource_offsets != key.explicit_resource_offsets ||
+          (!tensor.explicit_resource_offsets &&
+           tensor.mooncake_buffer_id != static_cast<int64_t>(index + offset)) ||
+          tensor.element_bytes != (scale ? sizeof(float) : sizeof(int8_t)) ||
+          tensor.shape.size() != (scale ? 3U : 4U) ||
+          !std::equal(
+              tensor.shape.begin(), tensor.shape.end(), key.shape.begin())) {
+        return invalid("incompatible head-major INT8 K/V or scale buffer");
+      }
+    }
+    index += kRoles.size();
+  }
+  return Status();
+}
+
 void descriptor_to_proto(const LogicalShardDescriptor& descriptor,
                          proto::LogicalShardDescriptor* proto_descriptor) {
   proto_descriptor->set_kind(
@@ -320,6 +367,9 @@ Status validate_worker_cache_layout(const WorkerCacheLayoutManifest& manifest) {
     if (!coverage_status.ok()) {
       return coverage_status;
     }
+  }
+  if (manifest.layout_family.starts_with(kHeadMajorInt8Layout)) {
+    return validate_head_major_int8(manifest);
   }
   return Status();
 }

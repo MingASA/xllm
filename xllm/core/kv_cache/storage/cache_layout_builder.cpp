@@ -165,18 +165,29 @@ bool describe_attention_heads(const CacheTensorLayoutContext& context,
   const uint64_t physical_head_stride = tensor_stride_bytes(tensor, head_axis);
   const uint64_t token_count = static_cast<uint64_t>(tensor.size(token_axis));
 
+#if defined(USE_NPU)
+  // The INT8 layout uses the same head-major order on both peers. Keep all
+  // tokens of a head in a single span, including its FP32 scale page.
+  const bool whole_head = context.head_major_layout;
+#else
+  constexpr bool whole_head = false;
+#endif
+  const uint64_t region_bytes =
+      whole_head ? bytes_per_head * token_count : bytes_per_head;
   for (int64_t local_head = 0; local_head < local_head_count; ++local_head) {
     const int64_t global_head = first_global_head + local_head;
     LogicalSpan span;
     span.logical_tensor = cache_tensor->role.to_string();
     span.logical_offset_bytes =
-        static_cast<uint64_t>(global_head) * bytes_per_head;
+        static_cast<uint64_t>(global_head) * region_bytes;
     span.physical_offset_bytes =
         static_cast<uint64_t>(local_head) * physical_head_stride;
-    span.bytes_per_region = bytes_per_head;
-    span.repeat_count = token_count;
-    span.logical_stride_bytes = logical_token_stride;
-    span.physical_stride_bytes = physical_token_stride;
+    span.bytes_per_region = region_bytes;
+    if (!whole_head) {
+      span.repeat_count = token_count;
+      span.logical_stride_bytes = logical_token_stride;
+      span.physical_stride_bytes = physical_token_stride;
+    }
     span.owner_tp_rank = replicated
                              ? static_cast<int32_t>(global_head * replica_count)
                              : context.tp_rank;

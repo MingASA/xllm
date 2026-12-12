@@ -217,6 +217,9 @@ void MooncakeKVTransferBase::configure_cache_layout(
 
 #if defined(USE_NPU)
   context.backend = "npu";
+  if (model_layout.enable_kv_cache_quant() && !model_layout.enable_mla()) {
+    context.layout_family = kHeadMajorInt8Layout;
+  }
 #elif defined(USE_MLU)
   context.backend = "mlu";
 #elif defined(USE_DCU)
