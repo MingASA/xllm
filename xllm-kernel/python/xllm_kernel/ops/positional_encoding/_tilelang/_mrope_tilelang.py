@@ -90,6 +90,7 @@ def build_split_qkv_rmsnorm_mrope_kernel(
     vec_core_num: int,
     max_num_tokens: int = COMPILE_MAX_TOKENS,
     dynamic_launch: bool = False,
+    cache_page_size: int = 0,
 ) -> tvm.tir.PrimFunc:
     _validate_head_spec(head_size=head_size, rope_dim=rope_dim)
     if vec_core_num <= 0:
@@ -113,6 +114,16 @@ def build_split_qkv_rmsnorm_mrope_kernel(
     m_num = task_num // VEC_NUM
     gather_pad_dim = ((3 * rope_dim + 127) // 128) * 128
     E = SyncEvent
+    blocks = T.symbolic("blocks") if cache_page_size else 1
+
+    # The paged writer adds vector-to-scalar and scalar-to-DMA dependencies.
+    # Its compiler pass owns the event IDs. The original kernel keeps its hand schedule.
+    @T.macro
+    def automatic_event(src, dst, event):
+        T.evaluate(0)
+
+    set_event = automatic_event if cache_page_size else T.set_flag
+    wait_event = automatic_event if cache_page_size else T.wait_flag
 
     @T.macro
     def batch_rmsnorm(
@@ -146,7 +157,7 @@ def build_split_qkv_rmsnorm_mrope_kernel(
         sin_neg_tmp_ub,
     ):
         """V-pipe: gather from axes_ub then construct cos/sin."""
-        T.wait_flag("mte2", "v", E.COS_SIN_AXES)
+        wait_event("mte2", "v", E.COS_SIN_AXES)
         T.tile.gather(gathered_ub, axes_ub, gather_offset_ub, 0)
         T.tile.cast(assembled_cos_sin_ub, gathered_ub, "CAST_NONE", rope_dim)
         # cos_full = [cos, cos]
@@ -193,23 +204,68 @@ def build_split_qkv_rmsnorm_mrope_kernel(
         for head_idx in T.serial(num_heads):
             T.copy(rope_orig_ub[head_idx, :], heads_fp32_ub[head_idx, 0])
 
-    @T.prim_func
-    def split_qkv_rmsnorm_mrope_kernel(
-        # Redeclare the flat QKVG input row as (total_heads, head_size) so
-        # T.copy can issue per-tensor bulk DMA instead of treating the first
-        # UB dimension as a cross-token repeat.
-        qkvg_in: T.Tensor((COMPILE_MAX_TOKENS, qkv_head_slots, head_size), input_dtype),
-        q_weight: T.Tensor((1, head_size), input_dtype),
-        k_weight: T.Tensor((1, head_size), input_dtype),
-        cos_sin: T.Tensor((COMPILE_MAX_TOKENS, 3 * rope_dim), input_dtype),
-        gather_pattern: T.Tensor((gather_pad_dim,), "uint32"),
-        q_out: T.Tensor((COMPILE_MAX_TOKENS, num_q_heads, head_size), input_dtype),
-        k_out: T.Tensor((COMPILE_MAX_TOKENS, num_kv_heads, head_size), input_dtype),
-        v_out: T.Tensor((COMPILE_MAX_TOKENS, num_kv_heads, head_size), input_dtype),
-        gate_out: T.Tensor((COMPILE_MAX_TOKENS, num_q_heads, head_size), input_dtype),
-        num_tokens: T.int32,
-        eps: T.float32,
-    ):
+    @T.macro
+    def store_pair(key, value, kp, vp, ks, vs, slot, divisor):
+        data = T.alloc_shared((num_kv_heads, head_size), "float32")
+        magnitude = T.alloc_shared((num_kv_heads, head_size), "float32")
+        scale = T.alloc_shared((num_kv_heads, 1), "float32")
+        safe = T.alloc_shared((num_kv_heads, 1), "float32")
+        denominator = T.alloc_shared((num_kv_heads, head_size), "float32")
+        rounded = T.alloc_shared((num_kv_heads, head_size), "int32")
+        fp16 = T.alloc_shared((num_kv_heads, head_size), "float16")
+        quantized = T.alloc_shared((num_kv_heads, head_size), "int8")
+        # MTE3 requires 32-byte alignment even for a single FP32 scale.
+        dma_scale = T.alloc_shared((8,), "float32")
+        for component in T.serial(2):
+            if component == 0:
+                T.tile.cast(data, key, "CAST_NONE", num_kv_heads * head_size)
+            else:
+                T.tile.cast(data, value, "CAST_NONE", num_kv_heads * head_size)
+            T.tile.abs(magnitude, data)
+            T.reduce_max(magnitude, scale, dim=-1)
+            for head in T.serial(num_kv_heads):
+                # A runtime scalar division preserves IEEE rounding of peak/127.
+                s = scale[head, 0] / divisor
+                scale[head, 0] = s
+                safe[head, 0] = T.if_then_else(s > 0.0, s, T.float32(1.0))
+            T.tile.broadcast(denominator, safe)
+            T.tile.div(data, data, denominator)
+            T.tile.cast(rounded, data, "CAST_RINT", num_kv_heads * head_size)
+            # The A3 S32-to-F16 cast also applies a dequantization register.
+            T.tile.cast(data, rounded, "CAST_NONE", num_kv_heads * head_size)
+            T.tile.cast(fp16, data, "CAST_RINT", num_kv_heads * head_size)
+            T.tile.cast(quantized, fp16, "CAST_RINT", num_kv_heads * head_size)
+            for head in T.serial(num_kv_heads):
+                dma_scale[0] = scale[head, 0]
+                if component == 0:
+                    T.copy(quantized[head, :], kp[slot // cache_page_size, head, slot % cache_page_size, 0])
+                    T.copy(dma_scale[0:1], ks[slot // cache_page_size, head, slot % cache_page_size])
+                else:
+                    T.copy(quantized[head, :], vp[slot // cache_page_size, head, slot % cache_page_size, 0])
+                    T.copy(dma_scale[0:1], vs[slot // cache_page_size, head, slot % cache_page_size])
+
+    @T.macro
+    def store_pages(key, value, row, row_local, num_rows_per_vec, outputs):
+        slot = outputs[0][row]
+        if slot >= 0 and slot < blocks * cache_page_size:
+            store_pair(key, value, outputs[1], outputs[2], outputs[3], outputs[4], slot, outputs[5])
+
+    @T.macro
+    def store_bf16(key, value, row, row_local, num_rows_per_vec, outputs):
+        wait_event("v", "mte3", E.K_CAST)
+        T.copy(key, outputs[0][row, 0, 0])
+        with T.If(row_local < num_rows_per_vec - 1), T.Then():
+            set_event("mte3", "mte2", E.K_FREE)
+
+        wait_event("mte2", "mte3", E.V_READY)
+        T.copy(value, outputs[1][row, 0, 0])
+        with T.If(row_local < num_rows_per_vec - 1), T.Then():
+            set_event("mte3", "mte2", E.V_FREE)
+
+    store_kv = store_pages if cache_page_size else store_bf16
+
+    @T.macro
+    def project(qkvg_in, q_weight, k_weight, cos_sin, gather_pattern, q_out, gate_out, num_tokens, eps, outputs):
         with T.Kernel(T.min(m_num, T.ceildiv(num_tokens, VEC_NUM)) if dynamic_launch else m_num, is_npu=True) as (
             cid,
             vid,
@@ -273,8 +329,8 @@ def build_split_qkv_rmsnorm_mrope_kernel(
                 T.copy(gather_pattern, gather_offset_ub)
                 T.copy(q_weight[0, 0], q_weight_half_ub[0, :])
                 T.copy(k_weight[0, 0], k_weight_half_ub[0, :])
-                T.set_flag("mte2", "v", E.INIT_WEIGHTS)
-                T.wait_flag("mte2", "v", E.INIT_WEIGHTS)
+                set_event("mte2", "v", E.INIT_WEIGHTS)
+                wait_event("mte2", "v", E.INIT_WEIGHTS)
                 T.tile.cast(q_weight_fp32_ub, q_weight_half_ub, "CAST_NONE", head_size)
                 T.tile.cast(k_weight_fp32_ub, k_weight_half_ub, "CAST_NONE", head_size)
                 T.tile.broadcast(q_weight_2d_fp32_ub, q_weight_fp32_ub)
@@ -285,20 +341,20 @@ def build_split_qkv_rmsnorm_mrope_kernel(
                     # === Load phase: cos_sin load needs axes_ub free (skip
                     # wait on first iter since axes_ub starts free).
                     with T.If(row_local > 0), T.Then():
-                        T.wait_flag("v", "mte2", E.AXES_FREE)
+                        wait_event("v", "mte2", E.AXES_FREE)
                     T.copy(cos_sin[row, 0], axes_ub[0, 0 : 3 * rope_dim])
-                    T.set_flag("mte2", "v", E.COS_SIN_AXES)
+                    set_event("mte2", "v", E.COS_SIN_AXES)
 
                     # Load/store order: Q→G→K→V (matches [Q|G|K|V] layout).
 
                     # load q
                     with T.If(row_local > 0), T.Then():
-                        T.wait_flag("mte3", "mte2", E.Q_FREE)
+                        wait_event("mte3", "mte2", E.Q_FREE)
                     T.copy(qkvg_in[row, 0:num_q_heads, 0:head_size], q_heads_half_ub)
-                    T.set_flag("mte2", "v", E.HEAD_ROW_Q)
+                    set_event("mte2", "v", E.HEAD_ROW_Q)
                     # load g
                     with T.If(row_local > 0), T.Then():
-                        T.wait_flag("mte3", "mte2", E.G_FREE)
+                        wait_event("mte3", "mte2", E.G_FREE)
                     T.copy(
                         qkvg_in[
                             row,
@@ -307,11 +363,11 @@ def build_split_qkv_rmsnorm_mrope_kernel(
                         ],
                         gate_heads_half_ub,
                     )
-                    T.set_flag("mte2", "mte3", E.GATE_READY)
+                    set_event("mte2", "mte3", E.GATE_READY)
 
                     # load k
                     with T.If(row_local > 0), T.Then():
-                        T.wait_flag("mte3", "mte2", E.K_FREE)
+                        wait_event("mte3", "mte2", E.K_FREE)
                     T.copy(
                         qkvg_in[
                             row,
@@ -320,11 +376,11 @@ def build_split_qkv_rmsnorm_mrope_kernel(
                         ],
                         k_heads_half_ub,
                     )
-                    T.set_flag("mte2", "v", E.HEAD_ROW_K)
+                    set_event("mte2", "v", E.HEAD_ROW_K)
 
                     # load v
                     with T.If(row_local > 0), T.Then():
-                        T.wait_flag("mte3", "mte2", E.V_FREE)
+                        wait_event("mte3", "mte2", E.V_FREE)
                     T.copy(
                         qkvg_in[
                             row,
@@ -333,7 +389,7 @@ def build_split_qkv_rmsnorm_mrope_kernel(
                         ],
                         v_heads_half_ub,
                     )
-                    T.set_flag("mte2", "mte3", E.V_READY)
+                    set_event("mte2", "mte3", E.V_READY)
 
                     # === cos/sin assembly (V pipe): gather + release axes_ub,
                     # then construct cos/sin vectors for rope. axes_ub is freed
@@ -351,10 +407,10 @@ def build_split_qkv_rmsnorm_mrope_kernel(
                     # Release axes_ub after gather (skip on last iter —
                     # keeps SetFlag/WaitFlag counts balanced).
                     with T.If(row_local < num_rows_per_vec - 1), T.Then():
-                        T.set_flag("v", "mte2", E.AXES_FREE)
+                        set_event("v", "mte2", E.AXES_FREE)
 
                     # === Q compute (V pipe) ===
-                    T.wait_flag("mte2", "v", E.HEAD_ROW_Q)
+                    wait_event("mte2", "v", E.HEAD_ROW_Q)
                     batch_rmsnorm(
                         q_heads_fp32_ub,
                         q_heads_half_ub,
@@ -376,10 +432,10 @@ def build_split_qkv_rmsnorm_mrope_kernel(
                         q_rope_sin_2d_ub,
                     )
                     T.tile.cast(q_heads_half_ub, q_heads_fp32_ub, "CAST_RINT", q_size)
-                    T.set_flag("v", "mte3", E.Q_CAST)
+                    set_event("v", "mte3", E.Q_CAST)
 
                     # === K compute (V pipe) ===
-                    T.wait_flag("mte2", "v", E.HEAD_ROW_K)
+                    wait_event("mte2", "v", E.HEAD_ROW_K)
                     batch_rmsnorm(
                         k_heads_fp32_ub,
                         k_heads_half_ub,
@@ -401,28 +457,77 @@ def build_split_qkv_rmsnorm_mrope_kernel(
                         k_rope_sin_2d_ub,
                     )
                     T.tile.cast(k_heads_half_ub, k_heads_fp32_ub, "CAST_RINT", kv_size)
-                    T.set_flag("v", "mte3", E.K_CAST)
+                    set_event("v", "mte3", E.K_CAST)
 
                     # === Store phase (MTE3 pipe, Q→G→K→V order matching
                     # load order). Each store signals buffer free immediately.
-                    T.wait_flag("v", "mte3", E.Q_CAST)
+                    wait_event("v", "mte3", E.Q_CAST)
                     T.copy(q_heads_half_ub, q_out[row, 0, 0])
                     with T.If(row_local < num_rows_per_vec - 1), T.Then():
-                        T.set_flag("mte3", "mte2", E.Q_FREE)
+                        set_event("mte3", "mte2", E.Q_FREE)
 
-                    T.wait_flag("mte2", "mte3", E.GATE_READY)
+                    wait_event("mte2", "mte3", E.GATE_READY)
                     T.copy(gate_heads_half_ub, gate_out[row, 0, 0])
                     with T.If(row_local < num_rows_per_vec - 1), T.Then():
-                        T.set_flag("mte3", "mte2", E.G_FREE)
+                        set_event("mte3", "mte2", E.G_FREE)
 
-                    T.wait_flag("v", "mte3", E.K_CAST)
-                    T.copy(k_heads_half_ub, k_out[row, 0, 0])
-                    with T.If(row_local < num_rows_per_vec - 1), T.Then():
-                        T.set_flag("mte3", "mte2", E.K_FREE)
+                    store_kv(k_heads_half_ub, v_heads_half_ub, row, row_local, num_rows_per_vec, outputs)
 
-                    T.wait_flag("mte2", "mte3", E.V_READY)
-                    T.copy(v_heads_half_ub, v_out[row, 0, 0])
-                    with T.If(row_local < num_rows_per_vec - 1), T.Then():
-                        T.set_flag("mte3", "mte2", E.V_FREE)
+    if cache_page_size:
+
+        @T.prim_func
+        def split_qkv_store_int8(
+            # Redeclare the flat QKVG input row as (total_heads, head_size) so
+            # T.copy can issue per-tensor bulk DMA instead of treating the first
+            # UB dimension as a cross-token repeat.
+            qkvg_in: T.Tensor((COMPILE_MAX_TOKENS, qkv_head_slots, head_size), input_dtype),
+            q_weight: T.Tensor((1, head_size), input_dtype),
+            k_weight: T.Tensor((1, head_size), input_dtype),
+            cos_sin: T.Tensor((COMPILE_MAX_TOKENS, 3 * rope_dim), input_dtype),
+            gather_pattern: T.Tensor((gather_pad_dim,), "uint32"),
+            q_out: T.Tensor((COMPILE_MAX_TOKENS, num_q_heads, head_size), input_dtype),
+            gate_out: T.Tensor((COMPILE_MAX_TOKENS, num_q_heads, head_size), input_dtype),
+            num_tokens: T.int32,
+            eps: T.float32,
+            slots: T.Tensor((COMPILE_MAX_TOKENS,), "int32"),
+            kp: T.Tensor((blocks, num_kv_heads, cache_page_size, head_size), "int8"),
+            vp: T.Tensor((blocks, num_kv_heads, cache_page_size, head_size), "int8"),
+            ks: T.Tensor((blocks, num_kv_heads, cache_page_size), "float32"),
+            vs: T.Tensor((blocks, num_kv_heads, cache_page_size), "float32"),
+            divisor: T.float32,
+        ):
+            project(
+                qkvg_in,
+                q_weight,
+                k_weight,
+                cos_sin,
+                gather_pattern,
+                q_out,
+                gate_out,
+                num_tokens,
+                eps,
+                (slots, kp, vp, ks, vs, divisor),
+            )
+
+        return split_qkv_store_int8
+
+    @T.prim_func
+    def split_qkv_rmsnorm_mrope_kernel(
+        # Redeclare the flat QKVG input row as (total_heads, head_size) so
+        # T.copy can issue per-tensor bulk DMA instead of treating the first
+        # UB dimension as a cross-token repeat.
+        qkvg_in: T.Tensor((COMPILE_MAX_TOKENS, qkv_head_slots, head_size), input_dtype),
+        q_weight: T.Tensor((1, head_size), input_dtype),
+        k_weight: T.Tensor((1, head_size), input_dtype),
+        cos_sin: T.Tensor((COMPILE_MAX_TOKENS, 3 * rope_dim), input_dtype),
+        gather_pattern: T.Tensor((gather_pad_dim,), "uint32"),
+        q_out: T.Tensor((COMPILE_MAX_TOKENS, num_q_heads, head_size), input_dtype),
+        k_out: T.Tensor((COMPILE_MAX_TOKENS, num_kv_heads, head_size), input_dtype),
+        v_out: T.Tensor((COMPILE_MAX_TOKENS, num_kv_heads, head_size), input_dtype),
+        gate_out: T.Tensor((COMPILE_MAX_TOKENS, num_q_heads, head_size), input_dtype),
+        num_tokens: T.int32,
+        eps: T.float32,
+    ):
+        project(qkvg_in, q_weight, k_weight, cos_sin, gather_pattern, q_out, gate_out, num_tokens, eps, (k_out, v_out))
 
     return split_qkv_rmsnorm_mrope_kernel
