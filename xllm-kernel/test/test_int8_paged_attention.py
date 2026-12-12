@@ -68,3 +68,32 @@ def test_live_int8_pages(widths: list[int], causal: bool, window: int, prefix_on
                 expected = torch.einsum("hs,shd->hd", logits.softmax(-1), v[start:stop])
                 torch.testing.assert_close(actual[token].cpu(), expected, rtol=1e-4, atol=5e-6)
                 torch.testing.assert_close(lse[token, :, 0].cpu(), logits.logsumexp(-1), rtol=1e-4, atol=5e-6)
+
+
+@pytest.mark.parametrize("heads", [1, 3])
+def test_scatter_skips_invalid_slots_and_preserves_paired_scales(heads: int) -> None:
+    pytest.importorskip("triton")
+    if os.getenv("TRITON_INTERPRET") == "1":
+        device = torch.device("cpu")
+    else:
+        pytest.importorskip("torch_npu")
+        device = torch.device("npu")
+    from xllm_kernel.ops.kv_cache._triton.scatter_int8_kv import copy_quantized_kv, prepare_quantized_kv_runs
+
+    page, dim = 32, 96
+    slots = torch.tensor([*range(32), *range(49, 81), -1, 128, 117, 93], dtype=torch.int32)
+    rng = torch.Generator().manual_seed(8)
+    inputs = [torch.randint(-127, 128, (slots.numel(), heads, dim), dtype=torch.int8, generator=rng) for _ in range(2)]
+    inputs += [torch.rand((slots.numel(), heads), generator=rng) for _ in range(2)]
+    expected = [torch.full((4, heads, page, *x.shape[2:]), -1, dtype=x.dtype) for x in inputs]
+    targets = [t.clone().to(device) for t in expected]
+    for i, slot in enumerate(slots.tolist()):
+        if 0 <= slot < 4 * page:
+            for dest, src in zip(expected, inputs, strict=True):
+                dest[slot // page, :, slot % page] = src[i]
+    slots = slots.to(device)
+    runs = prepare_quantized_kv_runs(slots, page, 4 * page, dim)
+    assert runs.cpu().tolist() == [0, -1, -1]
+    copy_quantized_kv(slots, *(t.to(device) for t in inputs), *targets, runs=runs)
+    for page_tensor, reference in zip(targets, expected, strict=True):
+        torch.testing.assert_close(page_tensor.cpu(), reference, rtol=0, atol=0)

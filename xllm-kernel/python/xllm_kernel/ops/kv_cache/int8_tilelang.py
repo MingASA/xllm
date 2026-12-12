@@ -9,7 +9,7 @@ import torch
 from tilelang import language as T
 
 from xllm_kernel.ops.kv_cache import WRITE_INT8_KV_CONTRACT
-from xllm_kernel.ops.kv_cache.int8_npu import _write_int8_kv as _triton_write
+from xllm_kernel.ops.kv_cache._triton.write_int8_kv import _write_int8_kv as _triton_write
 from xllm_kernel.platform import PlatformEnum, current_platform
 from xllm_kernel.registry import register_kernel
 

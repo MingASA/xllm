@@ -1807,7 +1807,7 @@ def test_int8_graph_writer_preserves_eager_rounding(batch: int, heads: int, dim:
 
 @torch.inference_mode()
 def test_int8_bulk_scatter_mixes_contiguous_and_fragmented_pages() -> None:
-    from xllm_kernel.ops.kv_cache.int8_npu import copy_quantized_kv, prepare_quantized_kv_runs
+    from xllm_kernel.ops.kv_cache._triton.scatter_int8_kv import copy_quantized_kv, prepare_quantized_kv_runs
     from xllm_kernel.ops.quantization import dynamic_quant
 
     heads, page, dim = 3, 32, 96
@@ -1823,10 +1823,10 @@ def test_int8_bulk_scatter_mixes_contiguous_and_fragmented_pages() -> None:
     for buf, source in zip(expected, inputs, strict=True):
         buf.view(3 * heads * page, -1).index_copy_(0, indices, source.cpu().reshape(indices.numel(), -1))
 
-    device_indices = indices.int().npu()
-    runs = prepare_quantized_kv_runs(device_indices, heads, dim)
-    assert runs.cpu().tolist() == [0, -1, 103]
-    copy_quantized_kv(device_indices, *inputs, *pages, runs=runs)
+    device_slots = slots.int().npu()
+    runs = prepare_quantized_kv_runs(device_slots, page, 3 * page, dim)
+    assert runs.cpu().tolist() == [0, -1, 39]
+    copy_quantized_kv(device_slots, *inputs, *pages, runs=runs)
     for result, reference in zip(pages, expected, strict=True):
         torch.testing.assert_close(result.cpu(), reference, rtol=0, atol=0)
 
